@@ -35,7 +35,7 @@ mod host {
     use std::ptr::null_mut;
     use std::rc::Rc;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::{mpsc, Arc, Mutex};
+    use std::sync::{mpsc, Arc, Condvar, Mutex};
     use std::thread;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
     use tauri::{webview::PageLoadEvent, Manager, WebviewUrl, WebviewWindowBuilder};
@@ -1773,6 +1773,7 @@ mod host {
     // acknowledgement arms these claims, immediately before Navigate.
     struct ProductionOneUseSuccessor {
         destination: String,
+        approval_id: String,
         source_generation: u64,
         armed_at: Instant,
         navigation_claimed: bool,
@@ -1786,6 +1787,7 @@ mod host {
         document_claimed: AtomicBool,
         successor_armed_once: AtomicBool,
         successor: Mutex<Option<ProductionOneUseSuccessor>>,
+        successor_navigation: Condvar,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1816,6 +1818,7 @@ mod host {
             destination: &str,
             original: &str,
             page_generation: u64,
+            approval_id: &str,
         ) -> Result<(), &'static str> {
             let target = reqwest::Url::parse(destination)
                 .map_err(|_| "production-successor-url-invalid")?;
@@ -1830,6 +1833,10 @@ mod host {
                 || target.origin() != source.origin()
                 || target.as_str() != destination || target == source
                 || target.query().is_some() || target.fragment().is_some()
+                || approval_id.len() != 48
+                || !approval_id
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
             {
                 return Err("production-successor-original-page-or-destination-denied");
             }
@@ -1842,6 +1849,7 @@ mod host {
                 .map_err(|_| "production-successor-lock-failed")?;
             *pending = Some(ProductionOneUseSuccessor {
                 destination: destination.to_owned(),
+                approval_id: approval_id.to_owned(),
                 source_generation: page_generation,
                 armed_at: Instant::now(),
                 navigation_claimed: false,
@@ -1866,7 +1874,41 @@ mod host {
             };
             if *consumed { return false; }
             *consumed = true;
+            if navigation {
+                self.successor_navigation.notify_all();
+            }
             true
+        }
+
+        /// Resource admission alone cannot attest an original-link gesture.
+        /// Require its separately accepted native NavigationStarting event,
+        /// regardless of the order in which WebView2 invokes the two callbacks.
+        /// This bounded wait occurs only on the broker worker, not the COM UI.
+        fn attested_successor_action(
+            &self,
+            destination: &str,
+            generation: u64,
+            limit: Duration,
+        ) -> Option<String> {
+            let state = self.successor.lock().ok()?;
+            let (state, _) = self
+                .successor_navigation
+                .wait_timeout_while(state, limit, |current| {
+                    current.as_ref().is_some_and(|successor| {
+                        successor.destination == destination
+                            && successor.source_generation.checked_add(1) == Some(generation)
+                            && successor.document_claimed
+                            && !successor.navigation_claimed
+                    })
+                })
+                .ok()?;
+            let successor = state.as_ref()?;
+            (successor.destination == destination
+                && successor.source_generation.checked_add(1) == Some(generation)
+                && successor.document_claimed
+                && successor.navigation_claimed
+                && successor.armed_at.elapsed() < Duration::from_secs(18))
+            .then(|| successor.approval_id.clone())
         }
 
         fn revoke_unclaimed_successor(&self) {
@@ -4029,6 +4071,8 @@ mod host {
         resource_class: Option<&'static str>,
         #[serde(skip_serializing_if = "Option::is_none")]
         page_generation: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        causal_native_action_id: Option<&'a str>,
     }
 
     /// Completion is a separate native effect from the parent's response
@@ -4082,6 +4126,7 @@ mod host {
         session: String,
         page_generation: u64,
         resource_class: Option<&'static str>,
+        native_successor: bool,
         production_ready: Option<ProductionReady>,
     }
     /// This handshake is a child claim, never the authority. The parent must
@@ -5731,6 +5776,7 @@ mod host {
                             .ok_or("action-original-link-destination-unapproved")?,
                         initial_url,
                         request.page_generation,
+                        &request.approval_id,
                     )?;
                 }
                 let outcome = if matches!(request.action.as_str(), "click" | "popup-click") {
@@ -7221,6 +7267,37 @@ mod host {
                             }
                             break;
                         }
+                        let attested_successor = if ticket.native_successor {
+                            worker_network_admission.attested_successor_action(
+                                &ticket.url, ticket.page_generation, Duration::from_secs(2),
+                            )
+                        } else {
+                            None
+                        };
+                        if ticket.native_successor && attested_successor.is_none() {
+                            worker_trace.record(
+                                "production.successor.navigation-unattested",
+                                "successor denied without matching native NavigationStarting",
+                            );
+                            let trace = worker_trace.clone();
+                            let stats = worker_stats.clone();
+                            let generation = worker_generation.clone();
+                            let phase = worker_phase_a.clone();
+                            if handle.run_on_main_thread(move || {
+                                broker_drain_on_ui(
+                                    ticket.id,
+                                    BrokerPayload::denied(403),
+                                    &trace,
+                                    &stats,
+                                    &generation,
+                                    &phase,
+                                );
+                            }).is_err() {
+                                worker_stats.broken.store(true, Ordering::Release);
+                                break;
+                            }
+                            continue;
+                        }
                         let wire = BrokerRequest {
                             version: 1,
                             session: &worker_session,
@@ -7229,6 +7306,7 @@ mod host {
                             url: &ticket.url,
                             resource_class: ticket.resource_class,
                             page_generation: worker_production.then_some(ticket.page_generation),
+                            causal_native_action_id: attested_successor.as_deref(),
                         };
                         let mut finished_early = false;
                         let answer = (|| -> io::Result<BrokerPayload> {
@@ -8316,12 +8394,16 @@ mod host {
                                     );
                                     return Ok(());
                                 }
+                                let native_successor = event_production
+                                    && production_resource == Some(ProductionResource::Document)
+                                    && uri != event_document_url;
                                 if callback_tx.try_send(BrokerTicket {
                                     id,
                                     url: uri,
                                     session: callback_session.clone(),
                                     page_generation: request_generation,
                                     resource_class: production_resource.map(ProductionResource::wire_class),
+                                    native_successor,
                                     production_ready: None,
                                 }).is_err() {
                                     event_stats.denied.fetch_add(1, Ordering::Relaxed);
@@ -8352,6 +8434,7 @@ mod host {
                                 id: 0, url: callback_url.clone(),
                                 session: callback_session_for_ready.clone(), page_generation: 1,
                                 resource_class: None,
+                                native_successor: false,
                                 production_ready: Some(ready),
                             }).map_err(|_| windows::core::Error::new(
                                 windows::core::HRESULT(0x80004005u32 as i32),
@@ -11430,12 +11513,13 @@ mod host {
         fn production_successor_exact_url_is_independently_one_use_in_both_native_event_orders() {
             let original = "https://example.test/";
             let successor = "https://example.test/clicked";
+            let approved_action = "a".repeat(48);
             let doc = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT;
             let source = COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_DOCUMENT;
             for resource_first in [false, true] {
                 let admission = ProductionNetworkAdmission::default();
                 admission.armed.store(true, Ordering::Release);
-                assert!(admission.arm_one_use_successor(successor, original, 1).is_err());
+                assert!(admission.arm_one_use_successor(successor, original, 1, &approved_action).is_err());
                 assert!(admission.navigation(original, original));
                 assert_eq!(admission.resource("GET", original, original, doc, source), Some(ProductionResource::Document));
                 assert!(!admission.navigation(successor, original));
@@ -11446,22 +11530,33 @@ mod host {
                     "https://example.test/clicked#other",
                     "https://example.test:444/clicked",
                 ] {
-                    assert!(admission.arm_one_use_successor(denied, original, 1).is_err());
+                    assert!(admission.arm_one_use_successor(denied, original, 1, &approved_action).is_err());
                 }
-                assert!(admission.arm_one_use_successor(successor, original, 2).is_err());
-                admission.arm_one_use_successor(successor, original, 1).unwrap();
-                assert!(admission.arm_one_use_successor(successor, original, 1).is_err());
+                assert!(admission.arm_one_use_successor(successor, original, 2, &approved_action).is_err());
+                assert!(admission.arm_one_use_successor(successor, original, 1, "forged").is_err());
+                admission.arm_one_use_successor(successor, original, 1, &approved_action).unwrap();
+                assert!(admission.arm_one_use_successor(successor, original, 1, &approved_action).is_err());
                 assert!(!admission.navigation("https://example.test/unapproved", original));
                 assert_eq!(admission.resource("POST", successor, original, doc, source), None);
                 assert_eq!(admission.resource("GET", successor, original, doc,
                     COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_SERVICE_WORKER), None);
+                assert!(admission.attested_successor_action(successor, 2, Duration::ZERO).is_none());
                 if resource_first {
                     assert_eq!(admission.resource("GET", successor, original, doc, source), Some(ProductionResource::Document));
+                    assert!(admission.attested_successor_action(successor, 2, Duration::from_millis(1)).is_none(),
+                        "a resource callback alone is not a native navigation witness");
                     assert!(admission.navigation(successor, original));
                 } else {
                     assert!(admission.navigation(successor, original));
+                    assert!(admission.attested_successor_action(successor, 2, Duration::ZERO).is_none(),
+                        "a navigation callback alone is not a delivered document");
                     assert_eq!(admission.resource("GET", successor, original, doc, source), Some(ProductionResource::Document));
                 }
+                assert_eq!(admission.attested_successor_action(successor, 2, Duration::ZERO),
+                    Some(approved_action.clone()));
+                assert!(admission.attested_successor_action(original, 2, Duration::ZERO).is_none());
+                assert!(admission.attested_successor_action(successor, 1, Duration::ZERO).is_none());
+                assert!(admission.attested_successor_action(successor, 3, Duration::ZERO).is_none());
                 assert!(!admission.navigation(successor, original));
                 assert_eq!(admission.resource("GET", successor, original, doc, source), None);
                 assert_eq!(admission.resource("GET", original, original, doc, source), None);
@@ -12296,13 +12391,22 @@ mod host {
                 url: "https://example.test/resource",
                 resource_class: Some("image"),
                 page_generation: Some(3),
+                causal_native_action_id: None,
             };
             let production = serde_json::to_value(&request).unwrap();
             assert_eq!(production["pageGeneration"], 3);
             assert_eq!(production["resourceClass"], "image");
+            assert!(production.get("causalNativeActionId").is_none());
+            let attested = serde_json::to_value(BrokerRequest {
+                causal_native_action_id: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                ..request
+            }).unwrap();
+            assert_eq!(attested["causalNativeActionId"],
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
             let acceptance = serde_json::to_value(&BrokerRequest {
                 resource_class: None,
                 page_generation: None,
+                causal_native_action_id: None,
                 ..request
             })
             .unwrap();

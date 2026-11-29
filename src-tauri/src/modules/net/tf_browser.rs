@@ -1718,7 +1718,13 @@ fn native_link_navigation_observed(
     let Some(tf3) = receipt.tf3.as_ref() else {
         return false;
     };
-    if tf3.terminal != "completed"
+    if tf3.tool_id != super::tf_web::TOOL_ID
+        || tf3.operation != TfWebOperation::HttpGet
+        || tf3.actual_method != "GET"
+        || tf3.isolation != super::tf_web::ISOLATION
+        || tf3.retry != "NEVER_REPLAY"
+        || tf3.auto_retry
+        || tf3.terminal != "completed"
         || tf3.reason_code != "ok"
         || tf3.policy_decision != "allowed"
         || tf3.tls_state != "verified"
@@ -6964,7 +6970,7 @@ mod tests {
         };
         let make_resource = || tf_web::TfBrowserResource {
             receipt: tf_web::TfWebReceipt {
-                tool_id: "tf.web.v1",
+                tool_id: tf_web::TOOL_ID,
                 request_id: "one-source-verified-network".into(),
                 actor: "native-owner".into(),
                 operation: TfWebOperation::BrowserBoundDownload,
@@ -6994,7 +7000,7 @@ mod tests {
                 search_results: None,
                 search_source: None,
                 uncertainty: "http-response-observed-peer-ip-not-attested",
-                isolation: "tf3",
+                isolation: tf_web::ISOLATION,
                 dns_evidence: Vec::new(),
             },
             bytes: download_bytes.clone(),
@@ -8004,13 +8010,13 @@ mod tests {
             bytes: 40,
             causal_native_action_id: Some(ACTION_ID.into()),
             tf3: Some(tf_web::TfWebReceipt {
-                tool_id: "tf.web.v1",
+                tool_id: tf_web::TOOL_ID,
                 request_id: "one-broker-flight".into(),
                 actor: "fixture-actor".into(),
                 operation: TfWebOperation::HttpGet,
                 actual_method: "GET",
                 terminal: "completed",
-                effect_state: "Observed",
+                effect_state: "Unknown",
                 requested_url: Some(target.into()),
                 final_url: Some(target.into()),
                 redirect_chain: Vec::new(),
@@ -8034,7 +8040,7 @@ mod tests {
                 search_results: None,
                 search_source: None,
                 uncertainty: "transport-only",
-                isolation: "tf3",
+                isolation: tf_web::ISOLATION,
                 dns_evidence: Vec::new(),
             }),
         };
@@ -8204,6 +8210,49 @@ mod tests {
             1,
             &SemanticRole::Link
         ));
+        let mut altered = make_receipt();
+        altered.tf3.as_mut().unwrap().redirect_chain.push("https://example.org/clicked".into());
+        assert!(
+            !native_link_navigation_observed(&altered, source, 1, &SemanticRole::Link),
+            "even a same-origin redirect invalidates exact original-link navigation proof"
+        );
+        let mut altered = make_receipt();
+        altered.tf3.as_mut().unwrap().terminal = "timed_out";
+        assert!(
+            !native_link_navigation_observed(&altered, source, 1, &SemanticRole::Link),
+            "an uncertain timed-out TF3 document never confirms navigation"
+        );
+        let mut altered = make_receipt();
+        altered.tf3.as_mut().unwrap().operation = TfWebOperation::HttpHead;
+        assert!(!native_link_navigation_observed(
+            &altered, source, 1, &SemanticRole::Link
+        ), "a HEAD response cannot confirm a browser GET navigation");
+        let mut altered = make_receipt();
+        altered.tf3.as_mut().unwrap().actual_method = "POST";
+        assert!(!native_link_navigation_observed(
+            &altered, source, 1, &SemanticRole::Link
+        ), "a write receipt cannot impersonate a native document GET");
+        let mut altered = make_receipt();
+        altered.tf3.as_mut().unwrap().auto_retry = true;
+        assert!(!native_link_navigation_observed(
+            &altered, source, 1, &SemanticRole::Link
+        ), "a replay-capable network receipt cannot confirm the one-use action");
+        let mut altered = make_receipt();
+        altered.tf3.as_mut().unwrap().retry = "SAFE_RETRY";
+        assert!(!native_link_navigation_observed(
+            &altered, source, 1, &SemanticRole::Link
+        ));
+        let mut altered = make_receipt();
+        altered.tf3.as_mut().unwrap().isolation = "other";
+        assert!(!native_link_navigation_observed(
+            &altered, source, 1, &SemanticRole::Link
+        ), "only the original TF3 authority may confirm this native navigation");
+        let mut altered = make_receipt();
+        altered.tf3.as_mut().unwrap().tool_id = "unrelated.tool";
+        assert!(
+            !native_link_navigation_observed(&altered, source, 1, &SemanticRole::Link),
+            "a receipt from another tool cannot confirm the original TF3 document"
+        );
         let mut altered = make_receipt();
         altered.tf3 = None;
         assert!(!native_link_navigation_observed(

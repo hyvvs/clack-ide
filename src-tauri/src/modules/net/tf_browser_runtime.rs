@@ -288,10 +288,10 @@ pub(crate) struct BrokerResourceReceipt {
     pub reason: String,
     pub bytes: usize,
     pub tf3: Option<TfWebReceipt>,
-    /// An authenticated native navigation/dispatch edge, NOT a URL match or
-    /// broker sequence. The current WebResourceRequested contract has no
-    /// WebView2 causal proof, so the production parent MUST leave this None.
-    /// Consequently unrelated requests can never confirm a retained click.
+    /// Authenticated exact-action edge: the child observed BOTH independently
+    /// gated native NavigationStarting and WebResourceRequested for the same
+    /// one-use approved successor, and TF3 delivered its exact HTTPS response
+    /// through the native COM deferral. Never infer this from a URL alone.
     pub causal_native_action_id: Option<String>,
 }
 
@@ -321,6 +321,11 @@ struct ChildGet {
     /// Production requests must carry the actual native page epoch.
     /// The acceptance-only v1 fixture has its own unchanged wire contract.
     page_generation: u64,
+    /// Only the attested native host may attach this when its distinct
+    /// NavigationStarting AND document-resource callbacks have each consumed
+    /// the same exact original-link approval. A URL match is not proof.
+    #[serde(default)]
+    causal_native_action_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -883,6 +888,21 @@ fn successor_scope_matches(
         && request.request_id > scope.request_floor
         && Instant::now() < scope.deadline
         && resource_window_elapsed < RESOURCE_SCOPE_LIFETIME
+}
+
+/// An authenticated one-use URL reservation is necessary but insufficient.
+/// Only a trusted host witness for both native callbacks may identify the
+/// dispatched action on the completed broker document. This is checked before
+/// any TF3 token, DNS lookup or socket.
+fn attested_successor_scope_matches(
+    scope: &NativeSuccessorScope,
+    request: &ChildGet,
+    original_delivered: bool,
+    resource_window_elapsed: Duration,
+) -> bool {
+    successor_scope_matches(scope, request, original_delivered, resource_window_elapsed)
+        && request.causal_native_action_id.as_deref()
+            == Some(scope.consumed_action_id.as_str())
 }
 
 /// Neither the original page budget nor a separately approved successor may
@@ -1578,6 +1598,9 @@ fn validate_get(frame: &ChildGet, nonce: &str, last_id: u64) -> Result<(), &'sta
         || !matches!(frame.resource_class.as_str(), "document" | "stylesheet" | "image" | "font")
         || frame.url.len() > 2048
         || frame.page_generation == 0
+        || frame.causal_native_action_id.as_ref().is_some_and(|id| {
+            id.len() != 48 || !id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        })
     {
         return Err("browser-broker-request-invalid");
     }
@@ -4345,10 +4368,13 @@ mod windows_owner {
             // exact resource grant is single-use, expires with the page and
             // is burned even when the later network effect is uncertain.
             let successor_eligible = self.successor_scope.as_ref().is_some_and(|scope| {
-                successor_scope_matches(
+                attested_successor_scope_matches(
                     scope, &req, self.original_document_delivered,
                     self.resource_window_started.elapsed(),
                 )
+            });
+            let successor_action_id = successor_eligible.then(|| {
+                self.successor_scope.as_ref().expect("eligible successor").consumed_action_id.clone()
             });
             let successor_deadline = successor_eligible.then(||
                 self.successor_scope.as_ref().expect("eligible scope").deadline);
@@ -4362,7 +4388,9 @@ mod windows_owner {
                 // never replay this successor document grant.
                 self.successor_scope.as_mut().expect("eligible scope").claimed = true;
             }
-            let resource_claim = if successor_eligible {
+            let resource_claim = if req.causal_native_action_id.is_some() && !successor_eligible {
+                Err("browser-native-successor-attestation-denied")
+            } else if successor_eligible {
                 Ok(None)
             } else {
                 resource_scope_index(
@@ -4586,7 +4614,7 @@ mod windows_owner {
                         reason: receipt.reason_code.into(),
                         bytes: size,
                         tf3: Some(receipt),
-                        causal_native_action_id: None,
+                        causal_native_action_id: if delivered { successor_action_id } else { None },
                     })
                 }
                 Err(_) => {
@@ -5512,6 +5540,7 @@ mod tests {
             url: "https://example.org/a".into(),
             resource_class: "document".into(),
             page_generation: 1,
+            causal_native_action_id: None,
         };
         assert!(validate_get(&good, &nonce, 0).is_ok());
         assert!(validate_get(&good, &nonce, 1).is_err());
@@ -5646,6 +5675,7 @@ mod tests {
             version: 1, session: "a".repeat(48), request_id: 1,
             method: "GET".into(), url: original.into(),
             resource_class: "document".into(), page_generation: 1,
+            causal_native_action_id: None,
         };
         assert_eq!(
             resource_scope_index(&req, original, &manifest, &empty, 0, false, std::time::Duration::ZERO),
@@ -5797,15 +5827,26 @@ mod tests {
             claimed: false,
         };
         let mut req = ChildGet {
-            version:2, session: "s".repeat(48), request_id:4,
+            version:1, session: "s".repeat(48), request_id:4,
             method:"GET".into(),url:scope.destination.clone(),
             resource_class:"document".into(),page_generation:2,
+            causal_native_action_id: None,
         };
         assert!(successor_scope_matches(&scope,&req,true,Duration::from_secs(10)));
+        assert!(!attested_successor_scope_matches(&scope,&req,true,Duration::ZERO),
+            "one-use entitlement without native NavigationStarting proof is not sufficient");
+        req.causal_native_action_id = Some("b".repeat(48));
+        assert!(!attested_successor_scope_matches(&scope,&req,true,Duration::ZERO),
+            "another valid action identifier cannot borrow this authorization");
+        req.causal_native_action_id = Some(scope.consumed_action_id.clone());
+        assert!(validate_get(&req,&req.session,3).is_ok());
+        assert!(attested_successor_scope_matches(&scope,&req,true,Duration::ZERO),
+            "two native event claims and the consumed exact action admit this one document");
         assert!(!successor_scope_matches(&scope,&req,false,Duration::ZERO));
         assert!(!successor_scope_matches(&scope,&req,true,RESOURCE_SCOPE_LIFETIME));
         req.request_id=3;
         assert!(!successor_scope_matches(&scope,&req,true,Duration::ZERO));
+        assert!(!attested_successor_scope_matches(&scope,&req,true,Duration::ZERO));
         req.request_id=4;
         req.page_generation=1;
         assert!(!successor_scope_matches(&scope,&req,true,Duration::ZERO));
@@ -5818,6 +5859,7 @@ mod tests {
         req.url=scope.destination.clone();
         let spent = NativeSuccessorScope { claimed: true, ..scope };
         assert!(!successor_scope_matches(&spent,&req,true,Duration::ZERO));
+        assert!(!attested_successor_scope_matches(&spent,&req,true,Duration::ZERO));
         let expired = NativeSuccessorScope {
             deadline: Instant::now() - Duration::from_secs(1), ..spent
         };

@@ -32,9 +32,9 @@ const SEARCH_URL: &str = "https://api.search.brave.com/res/v1/web/search";
 const SEARCH_SERVICE: &str = "clack.tf.search";
 const SEARCH_ACCOUNT: &str = "brave";
 const CREDENTIAL_REF: &str = "credential:brave-web-search";
-const ISOLATION: &str =
+pub(super) const ISOLATION: &str =
     "dns_pinned_public_network_no_socket_peer_attestation_no_os_network_sandbox";
-const TOOL_ID: &str = "tf.web_operation.v1";
+pub(super) const TOOL_ID: &str = "tf.web_operation.v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
