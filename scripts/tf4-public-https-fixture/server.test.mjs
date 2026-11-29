@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
+import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -55,6 +56,28 @@ test('independent server oracle, original page fixture and denial boundaries', a
     assert.ok(!JSON.stringify(oracle).includes(credential));
     assert.ok(!JSON.stringify(oracle).includes(token));
   });
+});
+
+test('independent oracle rejects unknown POST event types instead of inferring zero traffic', () => {
+  const base = { eventId: randomUUID(), at: new Date().toISOString(),
+    runNonce: nonce, method: 'POST', path: `/case/${nonce}/form`, attemptId: randomUUID() };
+  assert.throws(() => summarizeOracle({ runNonce: nonce,
+    events: [{ ...base, disposition: 'unknown-post-outcome' }] }, nonce,
+  'https://fixture-owned.example'), /oracle-unclassified-post-event/);
+  assert.throws(() => summarizeOracle({ runNonce: nonce,
+    events: [base] }, nonce, 'https://fixture-owned.example'),
+  /oracle-unclassified-post-event/);
+});
+
+test('standalone oracle rejects mixed-run POST records before reporting zero traffic', () => {
+  const foreign = { eventId: randomUUID(), at: new Date().toISOString(),
+    runNonce: 'tf4-other-test-0123456789abcdef', method: 'POST',
+    path: `/case/${nonce}/form`, attemptId: randomUUID(), disposition: 'post-ingress' };
+  assert.throws(() => summarizeOracle({ runNonce: nonce, events: [foreign] },
+    nonce, 'https://fixture-owned.example'), /oracle-run-scope-mixed/);
+  assert.throws(() => summarizeOracle({ runNonce: nonce,
+    events: [{ ...foreign, disposition: 'unknown-post-outcome' }] },
+  nonce, 'https://fixture-owned.example'), /oracle-run-scope-mixed/);
 });
 test('one accepted form per nonce, durable replay rejection, wrong-body denial', async () => {
   await setup(async req => {

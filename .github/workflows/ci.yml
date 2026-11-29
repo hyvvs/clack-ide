@@ -11,6 +11,47 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  tf4-https-observer-security:
+    name: TF4 HTTPS observer security (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    steps:
+      - name: Checkout exact PR head
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Set up Node 24 (no npm install)
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: Syntax-check oracle and source-only test entrypoints
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --check scripts/tf4-public-https-fixture/verify.mjs
+          node --check scripts/tf4-public-https-fixture/server.test.mjs
+          node --check scripts/tf4-lifecycle-acceptance.test.mjs
+      - name: Fail closed on all 14 observer regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          report="$(mktemp)"
+          trap 'rm -f "$report"' EXIT
+          node --test --test-reporter=tap \
+            scripts/tf4-public-https-fixture/server.test.mjs \
+            scripts/tf4-lifecycle-acceptance.test.mjs | tee "$report"
+          grep -Fxq '# tests 14' "$report"
+          grep -Fxq '# pass 14' "$report"
+          grep -Fxq '# fail 0' "$report"
+          grep -Fxq '# skipped 0' "$report"
+
   frontend:
     # Keep PowerShell-AST acceptance tests on a stable image while
     # ubuntu-latest transitions to 26.04: the 26.04 hosted runner intermittently

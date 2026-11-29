@@ -4,12 +4,23 @@ import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
+// Each parsed POST must be accounted for by this exact server ledger protocol.
+// An unknown/missing disposition must never silently become a zero-POST proof.
+const postDispositions = new Set([
+  'post-ingress', 'one-write-accepted', 'replay-denied',
+  'held-response-disconnected', 'held-response-release',
+]);
+
 export function summarizeOracle(record, nonce, origin) {
   if (!/^[a-z0-9][a-z0-9-]{14,62}[a-z0-9]$/.test(nonce)
       || record?.runNonce !== nonce || !Array.isArray(record.events)
       || record.events.length > 100_000)
     throw new Error('oracle-run-scope-invalid');
-  const events = record.events.filter(e => e.runNonce === nonce);
+  // A mixed-run ledger is not fresh evidence. Silently filtering foreign
+  // POSTs could turn a contaminated record into a false zero-traffic result.
+  if (record.events.some(e => e?.runNonce !== nonce))
+    throw new Error('oracle-run-scope-mixed-not-fresh-run');
+  const events = record.events;
   const ids = new Set();
   for (const event of events) {
     if (!/^[a-f0-9-]{36}$/.test(event.eventId ?? '') || ids.has(event.eventId)
@@ -18,6 +29,10 @@ export function summarizeOracle(record, nonce, origin) {
       throw new Error('oracle-event-invalid-or-duplicate');
     }
     ids.add(event.eventId);
+    if (event.method === 'POST' && !postDispositions.has(event.disposition))
+      throw new Error('oracle-unclassified-post-event');
+    if (event.method === 'GET' && event.disposition !== undefined)
+      throw new Error('oracle-get-event-has-post-disposition');
     if (event.disposition === 'one-write-accepted'
         && (event.method !== 'POST' || event.status !== 201
             || !/^[a-f0-9]{64}$/.test(event.bodySha256 ?? '')

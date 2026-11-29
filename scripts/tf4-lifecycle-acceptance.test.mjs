@@ -47,6 +47,17 @@ test('observer rejects replay, unrelated ingress, wrong body, completed hold and
   assert.throws(() => inspect('baseline', [{ ...ingress, runNonce: 'different-run' }]), /fresh-run/);
 });
 
+test('zero-POST evidence fails closed on unclassified or missing POST dispositions', () => {
+  const unexpected = event('unclassified-post');
+  assert.throws(() => inspect('baseline', [unexpected]), /oracle-unclassified-post-event/);
+  assert.throws(() => inspect('zero-post', [{ ...unexpected, disposition: undefined }]),
+    /oracle-unclassified-post-event/);
+  assert.throws(() => inspect('baseline', [{ ...unexpected, method: 'GET', disposition: 'post-ingress' }]),
+    /oracle-get-event-has-post-disposition/);
+  assert.equal(inspect('baseline', [{ ...unexpected, method: 'GET', path: '/', disposition: undefined }])
+    .observerCondition, 'ZERO_RECORDED_POSTS');
+});
+
 test('existing ledger record must recover once as interrupted/unknown without promotion', () => {
   const digest = hash('test-only-consumed-action');
   const record = {
