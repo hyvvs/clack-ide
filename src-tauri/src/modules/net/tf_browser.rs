@@ -47,7 +47,7 @@ mod tf_browser_action_phase;
 #[cfg(all(windows, feature = "tf-browser-native-runtime"))]
 use self::tf_browser_action_phase::{
     admit_native_dispatch_after_write_ahead, cancel_native_action_phase,
-    commit_native_action_phase, NativeDispatchAdmission, NATIVE_CLICK_CANCELLED,
+    NativeDispatchAdmission, NATIVE_CLICK_CANCELLED,
     NATIVE_CLICK_DISPATCH_COMMITTED, NATIVE_CLICK_QUEUED,
 };
 
@@ -6613,6 +6613,8 @@ pub fn tf_browser_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(all(windows, feature = "tf-browser-native-runtime"))]
+    use super::tf_browser_action_phase::commit_native_action_phase;
     use serde_json::json;
 
     fn approval_fixture(state: &TfBrowserState, registry: &WorkspaceRegistry, root: &Path) -> ApprovalPresentation {
