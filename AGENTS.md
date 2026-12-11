@@ -1,4 +1,5 @@
 Read CLACK.md for the current project rules and architectural invariants.
+Apply the standing safe-storage lifecycle defined in CLACK_IMPLEMENTATION_PLAN.md before and after each substantial engineering milestone: inspect free space; reclaim only demonstrably obsolete, reproducible, inactive generated files within approved CLACK roots; retain all source, uncommitted changes, worktrees, stashes, historical evidence, qualified and rollback artifacts. Never repair a filesystem or enter an unapproved drive as part of routine cleanup. Record before/after free space, bytes reclaimed, deletions and remaining capacity risks.
 Read docs/AGENT_ENGINEERING_STATE.md for the current shared checkpoint, repository preservation boundary and handoff protocol.
 Read docs/COS_FULL_PLATFORM_AUDIT_2026-10-22.md for the full Chat On Steroids capability comparison and Clack's long-term Agent roadmap.
 If present, TERAX.md contains legacy implementation notes. Its ignored Git status means it may not exist in another checkout. Current source and verified tests are authoritative over outdated guidance.

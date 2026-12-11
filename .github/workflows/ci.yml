@@ -74,9 +74,10 @@ jobs:
 
       - run: npm ci
 
-      - name: Audit (advisory)
-        run: npm audit --omit=dev --audit-level high
-        continue-on-error: true
+      # This is a hard security gate, matching the source-pinned controlled
+      # Windows builder. Never continue on moderate/high/critical findings.
+      - name: Production dependency security audit (blocking)
+        run: npm audit --omit=dev --audit-level moderate
 
       - name: Lint
         run: npm run lint

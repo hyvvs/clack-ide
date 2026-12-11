@@ -1,5 +1,12 @@
 # Clack Implementation Plan
 
+## Standing Repository Storage Lifecycle (all future engineering milestones)
+
+- **Before and after** a substantial build, test, qualification or implementation milestone, inspect free space and filesystem health on the approved CLACK workspace and scratch volumes. Identify obsolete generated Rust incremental/output directories, frontend `dist`/Vite caches, npm caches, Python bytecode and temporary fixtures. Favor reuse of compatible caches and keep all writable build outputs, temporary files and caches on qualified healthy storage; preserve the controlled Windows builder's established **100 GiB free scratch minimum**.
+- Remove only files demonstrably owned by the approved CLACK project and reproducible, unnecessary, inactive and no longer needed for diagnostics, qualification, rollback or acceptance. Verify the absolute target and nested worktree/evidence ownership before any recursive deletion, check active processes and retain unique source-pinned artifacts and logs. A generated-looking directory is **not** by itself permission to remove it. Preserve all sources and uncommitted edits, registered Git worktrees and stashes, user files, qualified binaries, rollback artifacts, historical incidents and evidence.
+- Never weaken a build or security prerequisite to reclaim capacity; never repair, reformat or modify an unhealthy filesystem; do not enter an unapproved drive or change Windows security controls. If sufficient qualified scratch is unavailable, fail closed and report the exact blocker rather than improvising an alternate location.
+- At each substantial milestone, record free space **before and after**, actual bytes reclaimed, the exact safe generated items removed (or none), evidence and artifacts retained, and any remaining storage-health/capacity limitations. Keep cleanup proportional to the engineering task and do not duplicate administrative investigations.
+
 ## Preserved Terax Systems
 
 - Keep the Tauri 2 + Rust backend as the only authority for filesystem, shell, git, PTY, keychain, and provider-network access.
