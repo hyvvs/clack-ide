@@ -178,6 +178,20 @@ export function WorkspaceInputBar({
     </>
   ) : null;
 
+  const leadingChips = (
+    <>
+      {terminalChips}
+      {effectiveMode === "ai" ? (
+        <DispatcherTarget
+          sessions={sessions}
+          activeSessionId={activeSessionId}
+          onSelect={selectDispatcherSession}
+          onCreate={createDispatcherSession}
+        />
+      ) : null}
+    </>
+  );
+
   const content =
     !hasComposer && !isBlockTab ? (
       <AiInputBarConnect onAdd={onConnect} />
@@ -187,32 +201,12 @@ export function WorkspaceInputBar({
           <Suspense
             fallback={
               <div className="flex flex-wrap items-center gap-1.5">
-                {terminalChips}
-                {effectiveMode === "ai" ? (
-                  <DispatcherTarget
-                    sessions={sessions}
-                    activeSessionId={activeSessionId}
-                    onSelect={selectDispatcherSession}
-                    onCreate={createDispatcherSession}
-                  />
-                ) : null}
+                {leadingChips}
               </div>
             }
           >
             <ChipsRow
-              leading={
-                <>
-                  {terminalChips}
-                  {effectiveMode === "ai" ? (
-                    <DispatcherTarget
-                      sessions={sessions}
-                      activeSessionId={activeSessionId}
-                      onSelect={selectDispatcherSession}
-                      onCreate={createDispatcherSession}
-                    />
-                  ) : null}
-                </>
-              }
+              leading={leadingChips}
               files={c.files}
               attachmentCapabilities={c.attachmentCapabilities}
               modelLabel={c.modelLabel}

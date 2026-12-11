@@ -103,7 +103,20 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => ({
           if (id.includes("vite/preload-helper") || id.includes("/vite/dist/"))
             return "react";
 
-          if (!id.includes("node_modules")) return null;
+          if (!id.includes("node_modules")) {
+            // These attachment UI modules are reached by the same on-demand
+            // ChipsRow boundary. Packing their shared code together reduces
+            // per-file gzip overhead without eagerly loading archive controls.
+            // Do not include attachment normalization or native policy modules.
+            const sourceId = id.replaceAll("\\", "/");
+            if (
+              /\/src\/modules\/ai\/(?:components\/(?:ChipsRow|ArchiveAttachmentChip|AttachmentDetailsPopover)\.tsx|lib\/attachmentPresentation\.ts)$/.test(
+                sourceId,
+              )
+            )
+              return "attachment-chips";
+            return null;
+          }
 
           // Ubiquitous styling utils used by `cn()` on nearly every eager
           // component. Left unassigned, Rollup absorbs them into whichever
