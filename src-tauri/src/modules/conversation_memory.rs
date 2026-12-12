@@ -38,6 +38,7 @@ type Result<T> = std::result::Result<T, String>;
 pub struct MemoryState {
     owners: Arc<Mutex<HashMap<String, Weak<Mutex<()>>>>>,
     metadata: Arc<Mutex<()>>,
+    session_process_owner: Arc<session_file::SessionProcessOwner>,
     sessions: Arc<session_file::SessionFile>,
     peers: Arc<session_file::SessionFile>,
     custom_tools: Arc<session_file::SessionFile>,
@@ -1275,19 +1276,59 @@ async fn blocking<T: Send + 'static>(
 }
 
 fn session_path(app: &tauri::AppHandle) -> Result<PathBuf> {
-    Ok(app
-        .path()
-        .app_data_dir()
-        .map_err(|e| e.to_string())?
-        .join(SESSION_STORE))
+    let directory = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    app.state::<MemoryState>()
+        .session_process_owner
+        .acquire(&directory)?;
+    Ok(directory.join(SESSION_STORE))
+}
+
+/// Establish the native profile owner before production windows can invoke
+/// any mission, transcript or related store mutation.
+pub(crate) fn session_startup(app: &tauri::AppHandle) -> Result<()> {
+    let state = app.state::<MemoryState>();
+    let _metadata = state.metadata.lock().map_err(|e| e.to_string())?;
+    session_path(app)?;
+    reconcile_session_startup(app, &state)
+}
+
+// Caller holds the native metadata lock. Memory publication and tool checks
+// already use the same per-session owner locks.
+fn reconcile_session_startup(app: &tauri::AppHandle, state: &MemoryState) -> Result<()> {
+    if !state.sessions.startup_recovery_pending()? {
+        return Ok(());
+    }
+    let path = session_path(app)?;
+    let sessions = state.sessions.get(&path, "sessions")?.unwrap_or(json!([]));
+    let entries = sessions.as_array().ok_or("memory_invalid_sessions")?;
+    validate_session_entries(entries)?;
+    let ids: BTreeSet<_> = entries
+        .iter()
+        .filter(|entry| entry["run"]["state"] == "running")
+        .filter_map(|entry| entry["id"].as_str())
+        .collect();
+    let locks = ids
+        .iter()
+        .map(|id| state.owner(id))
+        .collect::<Result<Vec<_>>>()?;
+    let _guards = locks
+        .iter()
+        .map(|lock| lock.lock().map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>>>()?;
+    state.sessions.recover_startup(&path, now())?;
+    for id in ids {
+        let _ = app.emit("clack:conversation-memory", id);
+    }
+    Ok(())
 }
 
 #[tauri::command]
 pub async fn conversation_session_entries(app: tauri::AppHandle) -> Result<Vec<(String, Value)>> {
     blocking(move || {
-        app.state::<MemoryState>()
-            .sessions
-            .entries(&session_path(&app)?)
+        let state = app.state::<MemoryState>();
+        let _metadata = state.metadata.lock().map_err(|e| e.to_string())?;
+        reconcile_session_startup(&app, &state)?;
+        state.sessions.entries(&session_path(&app)?)
     })
     .await
 }
@@ -1565,6 +1606,7 @@ pub async fn conversation_source_set(
         };
         let path = session_path(&app)?;
         let ids: BTreeSet<String> = if key == "sessions" {
+            reconcile_session_startup(&app, &state)?;
             let old = state.sessions.get(&path, "sessions")?.unwrap_or(json!([]));
             if expected.as_ref() != Some(&old) {
                 return Err("session_source_stale: reload before changing session metadata".into());

@@ -40,7 +40,6 @@ import {
   saveMessages,
   saveSessionsList,
   validateConversationProfileForRun,
-  recoverInterruptedSessions,
   type SessionMeta,
   type SessionRunState,
 } from "../lib/sessions";
@@ -265,6 +264,7 @@ type StoreState = {
 
   // Sessions
   sessionsHydrated: boolean;
+  observedRunStarts: Record<string, number>;
   sessions: SessionMeta[];
   activeSessionId: string | null;
   hydrateSessions: () => Promise<void>;
@@ -393,7 +393,15 @@ export const seedMessages = new Map<string, UIMessage[]>();
 const runLoopTrackers = new Map<string, RunLoopTracker>();
 const runAdmissions = new Map<string, { startedAt: number; ready: Promise<void> }>();
 
+/** A native live run loaded by a renderer is observational, not owned. */
+export function isObservedRun(id: string): boolean {
+  const state = useChatStore.getState();
+  const run = state.sessions.find((session) => session.id === id)?.run;
+  return run?.state === "running" && state.observedRunStarts[id] === run.startedAt;
+}
+
 export async function awaitRunAdmission(id: string, startedAt: number): Promise<void> {
+  if (isObservedRun(id)) throw new Error("This run belongs to another renderer.");
   const admission = runAdmissions.get(id);
   if (admission?.startedAt === startedAt) await admission.ready;
 }
@@ -420,6 +428,7 @@ function flushPersistEntry(id: string) {
   if (!entry) return;
   clearTimeout(entry.timer);
   pendingPersist.delete(id);
+  if (isObservedRun(id)) return;
   const current = chats.get(id)?.messages;
   if (current && current !== entry.latest) return;
   void saveMessages(id, entry.latest);
@@ -437,6 +446,7 @@ export async function persistCompactionSource(
   id: string,
   messages: UIMessage[],
 ): Promise<void> {
+  if (isObservedRun(id)) throw new Error("This run belongs to another renderer.");
   const current = chats.get(id)?.messages;
   if (current && JSON.stringify(current) !== JSON.stringify(messages))
     throw new Error(
@@ -459,6 +469,7 @@ export async function chargeCompactionCall(
   const run = state.sessions.find((session) => session.id === id)?.run;
   const budget = run?.budget;
   if (
+    isObservedRun(id) ||
     run?.state !== "running" ||
     run.startedAt !== startedAt ||
     !budget ||
@@ -872,7 +883,7 @@ export const useChatStore = create<StoreState>((set, get) => ({
   startRunBatch: (id) => {
     const session = get().sessions.find((item) => item.id === id);
     const run = session?.run;
-    if (run?.state !== "running") {
+    if (isObservedRun(id) || run?.state !== "running") {
       return { isLogicalContinuation: false };
     }
     const mode = permissionModeForAgent(run.agentId ?? "builtin:coder");
@@ -907,6 +918,7 @@ export const useChatStore = create<StoreState>((set, get) => ({
   },
 
   recordRunStep: (id, observation) => {
+    if (isObservedRun(id)) return;
     const run = get().sessions.find((item) => item.id === id)?.run;
     if (run?.state !== "running") return;
     const current = runLoopTrackers.get(id) ?? createRunLoopTracker();
@@ -914,6 +926,7 @@ export const useChatStore = create<StoreState>((set, get) => ({
   },
 
   recordRunStepCompletion: (id) => {
+    if (isObservedRun(id)) return;
     const run = get().sessions.find((item) => item.id === id)?.run;
     const batch = chargedBatchSteps.get(id);
     if (run?.state !== "running" || !run.budget || !batch || batch.startedAt !== run.startedAt) return;
@@ -930,6 +943,7 @@ export const useChatStore = create<StoreState>((set, get) => ({
   },
 
   recordPeerTaskStart: (id) => {
+    if (isObservedRun(id)) return;
     const previous = get().sessions;
     const next = previous.map((session) =>
       session.id === id &&
@@ -952,6 +966,7 @@ export const useChatStore = create<StoreState>((set, get) => ({
   },
 
   recordRunBatch: (id, result) => {
+    if (isObservedRun(id)) return;
     const session = get().sessions.find((item) => item.id === id);
     const run = session?.run;
     if (run?.state !== "running") return;
@@ -997,6 +1012,7 @@ export const useChatStore = create<StoreState>((set, get) => ({
   },
 
   consumeAutoContinuation: (id) => {
+    if (isObservedRun(id)) return false;
     const session = get().sessions.find((item) => item.id === id);
     const run = session?.run;
     if (run?.state !== "running" || run.budget?.phase !== "auto-continue-pending") return false;
@@ -1042,6 +1058,7 @@ export const useChatStore = create<StoreState>((set, get) => ({
   },
 
   resumeRun: (id, allowHardLimit) => {
+    if (isObservedRun(id)) return false;
     const session = get().sessions.find((item) => item.id === id);
     const run = session?.run;
     if (run?.state !== "running" || !run.budget) return false;
@@ -1073,6 +1090,7 @@ export const useChatStore = create<StoreState>((set, get) => ({
   },
 
   finishRun: (id, state, error) => {
+    if (isObservedRun(id)) return;
     const current = get().sessions.find((session) => session.id === id);
     const currentRun = current?.run;
     if (currentRun?.state !== "running") return;
@@ -1138,6 +1156,7 @@ export const useChatStore = create<StoreState>((set, get) => ({
     releaseWorkspaceWriteLeasesForSession(id);
   },
   recordRunStop: (id, cause, expectedStartedAt) => {
+    if (isObservedRun(id)) return;
     const safe = safeRunStopCause(cause);
     if (!safe) return;
     const run = get().sessions.find(s => s.id === id)?.run;
@@ -1153,6 +1172,7 @@ export const useChatStore = create<StoreState>((set, get) => ({
   },
 
   sessionsHydrated: false,
+  observedRunStarts: {},
   sessions: [],
   activeSessionId: null,
 
@@ -1167,31 +1187,29 @@ export const useChatStore = create<StoreState>((set, get) => ({
       agentId: useAgentsStore.getState().activeId,
       modelId: get().selectedModelId,
     });
-    const recovered = recoverInterruptedSessions(profiled.sessions);
-    const sessions = recovered.sessions;
-    if (profiled.changed || recovered.interruptedIds.length > 0) {
-      await Promise.all(
-        recovered.interruptedIds.map((id) =>
-          useTodosStore.getState().hydrate(id),
-        ),
-      );
+    // Only the native process owner can distinguish an interrupted previous
+    // process from a live run in another renderer.
+    const sessions = profiled.sessions;
+    await Promise.all(
+      sessions.filter((session) => session.run?.state === "interrupted")
+        .map((session) => useTodosStore.getState().hydrate(session.id)),
+    );
+    if (profiled.changed) {
       await saveSessionsList(sessions, loaded.sessions);
     }
 
     // Reuse the most recent untitled "New chat" session if one exists from
     // the previous run — no point stacking empty placeholder sessions every
     // launch. Otherwise prepend a fresh one.
-    const interruptedActive = recovered.interruptedIds.includes(
-      loaded.activeId ?? "",
-    )
-      ? (sessions.find((session) => session.id === loaded.activeId) ?? null)
-      : null;
+    const ownedActive = sessions.find((session) =>
+      session.id === loaded.activeId &&
+      (session.run?.state === "running" || session.run?.state === "interrupted"));
     const reusable = sessions[0]?.title === "New chat" ? sessions[0] : null;
     let nextSessions: SessionMeta[];
     let freshId: string;
-    if (interruptedActive) {
+    if (ownedActive) {
       nextSessions = sessions;
-      freshId = interruptedActive.id;
+      freshId = ownedActive.id;
       const messages = await loadMessages(freshId);
       if (messages && messages.length > 0) seedMessages.set(freshId, messages);
     } else if (reusable) {
@@ -1218,6 +1236,8 @@ export const useChatStore = create<StoreState>((set, get) => ({
 
     set({
       sessions: nextSessions,
+      observedRunStarts: Object.fromEntries(sessions.flatMap((session) =>
+        session.run?.state === "running" ? [[session.id, session.run.startedAt]] : [])),
       activeSessionId: freshId,
       sessionsHydrated: true,
       approvalRespondersBySession: {},
@@ -1349,6 +1369,7 @@ export const useChatStore = create<StoreState>((set, get) => ({
   },
 
   deleteSession: (id) => {
+    if (isObservedRun(id)) return;
     void cancelSessionInference(id, { source: "chat-disposal", reason: "session-deleted" });
     const previous = get().sessions;
     const remaining = previous.filter((s) => s.id !== id);
@@ -1441,6 +1462,7 @@ export const useChatStore = create<StoreState>((set, get) => ({
   },
 
   persistMessages: (id, messages) => {
+    if (isObservedRun(id)) return;
     const current = chats.get(id)?.messages;
     if (current && current !== messages) return;
     // Debounce the message-blob write so streaming doesn't pound the store.
@@ -1450,6 +1472,7 @@ export const useChatStore = create<StoreState>((set, get) => ({
       const entry = pendingPersist.get(id);
       if (!entry) return;
       pendingPersist.delete(id);
+      if (isObservedRun(id)) return;
       const current = chats.get(id)?.messages;
       if (current && current !== entry.latest) return;
       void saveMessages(id, entry.latest);
@@ -1611,6 +1634,7 @@ export async function cancelRun(
   id: string,
   cause: RunStopCause = { source: "unknown", reason: "cancel-requested" },
 ): Promise<void> {
+  if (isObservedRun(id)) return;
   const state = useChatStore.getState();
   state.recordRunStop(id, cause);
   const chat = chats.get(id);
@@ -1645,7 +1669,7 @@ export async function cancelRun(
 export async function interruptAllRunsForShutdown(): Promise<void> {
   const state = useChatStore.getState();
   const runningIds = state.sessions
-    .filter((session) => session.run?.state === "running")
+    .filter((session) => session.run?.state === "running" && !isObservedRun(session.id))
     .map((session) => session.id);
   for (const id of runningIds) {
     state.recordRunStop(id, { source: "host-shutdown", reason: "host-shutdown" });

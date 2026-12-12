@@ -1,14 +1,94 @@
-use super::{atomic_write, Result};
+use super::{atomic_write, validate_session_entries, Result};
 use serde_json::{Map, Value};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+
+/// One native process owns the session profile for its lifetime. Lock a
+/// separate, stable file because the JSON store itself is atomically replaced.
+/// Never unlink the lock file: another process could still hold its inode.
+#[derive(Default)]
+pub(super) struct SessionProcessOwner(Mutex<Option<(PathBuf, fs::File)>>);
+
+impl SessionProcessOwner {
+    pub(super) fn acquire(&self, directory: &Path) -> Result<()> {
+        fs::create_dir_all(directory).map_err(|e| format!("session_profile_unavailable: {e}"))?;
+        let directory =
+            fs::canonicalize(directory).map_err(|e| format!("session_profile_unavailable: {e}"))?;
+        let mut owner = self.0.lock().map_err(|e| e.to_string())?;
+        if let Some((owned, _)) = owner.as_ref() {
+            return if owned == &directory {
+                Ok(())
+            } else {
+                Err("session_profile_changed".into())
+            };
+        }
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(directory.join("clack-session-owner.lock"))
+            .map_err(|e| format!("session_profile_unavailable: {e}"))?;
+        file.try_lock()
+            .map_err(|e| format!("session_profile_already_owned_or_unavailable: {e}"))?;
+        *owner = Some((directory, file));
+        Ok(())
+    }
+}
 
 /// Atomic ownership of the existing session and PeerTask JSON formats.
 #[derive(Default)]
-pub(super) struct SessionFile(Mutex<Option<Map<String, Value>>>);
+pub(super) struct SessionFile(Mutex<Option<Map<String, Value>>>, Mutex<StartupRecovery>);
+
+#[derive(Default, PartialEq)]
+enum StartupRecovery {
+    #[default]
+    Pending,
+    Unacknowledged,
+    Complete,
+}
 
 impl SessionFile {
+    pub(super) fn startup_recovery_pending(&self) -> Result<bool> {
+        Ok(*self.1.lock().map_err(|e| e.to_string())? != StartupRecovery::Complete)
+    }
+
+    /// Once per native process, reconcile only runs left running by the
+    /// previous process. Renderer hydration is not a restart signal.
+    pub(super) fn recover_startup(&self, path: &Path, now: u64) -> Result<()> {
+        self.recover_startup_with(path, now, atomic_write)
+    }
+
+    fn recover_startup_with(
+        &self,
+        path: &Path,
+        now: u64,
+        persist: impl FnOnce(&Path, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let mut recovery = self.1.lock().map_err(|e| e.to_string())?;
+        if *recovery == StartupRecovery::Complete {
+            return Ok(());
+        }
+        let base = self.get(path, "sessions")?.unwrap_or(serde_json::json!([]));
+        validate_session_entries(base.as_array().ok_or("memory_invalid_sessions")?)?;
+        let mut next = base.clone();
+        for meta in next.as_array_mut().ok_or("memory_invalid_sessions")? {
+            if meta["run"]["state"] == "running" {
+                meta["run"]["state"] = "interrupted".into();
+                meta["run"]["endedAt"] = now.into();
+            }
+        }
+        if next != base || *recovery == StartupRecovery::Unacknowledged {
+            // Even if replacement already happened before an error, a retry
+            // must establish durability before returning a recovered view.
+            *recovery = StartupRecovery::Unacknowledged;
+            self.compare_sessions_with(path, &base, next, persist)?;
+        }
+        *recovery = StartupRecovery::Complete;
+        Ok(())
+    }
+
     pub(super) fn revisioned(&self, path: &Path) -> Result<Value> {
         self.with_cache(path, |cache| {
             let revision = match cache.get("revision") {
@@ -194,6 +274,91 @@ impl SessionFile {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn another_native_owner_cannot_recover_a_live_profile() {
+        let directory = tempfile::tempdir().unwrap();
+        let owner = SessionProcessOwner::default();
+        owner.acquire(directory.path()).unwrap();
+        owner.acquire(directory.path()).unwrap();
+        let competitor = SessionProcessOwner::default();
+        assert!(competitor.acquire(directory.path()).is_err());
+        let separate = tempfile::tempdir().unwrap();
+        assert!(owner.acquire(separate.path()).is_err());
+        let independent = SessionProcessOwner::default();
+        independent.acquire(separate.path()).unwrap();
+        drop(owner);
+        competitor.acquire(directory.path()).unwrap();
+    }
+
+    #[test]
+    fn startup_recovery_is_once_per_native_process_not_once_per_window() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sessions.json");
+        let old =
+            json!([{"id":"a","run":{"state":"running","startedAt":1,"budget":{"totalSteps":7}}}]);
+        let previous_process = SessionFile::default();
+        previous_process
+            .set(&path, "sessions", Some(old.clone()))
+            .unwrap();
+        let process = SessionFile::default();
+        process.recover_startup(&path, 10).unwrap();
+        let interrupted = process.get(&path, "sessions").unwrap().unwrap();
+        assert_eq!(
+            interrupted[0]["run"],
+            json!({"state":"interrupted","startedAt":1,"endedAt":10,"budget":{"totalSteps":7}})
+        );
+        let live = json!([{"id":"a","run":{"state":"running","startedAt":11}}]);
+        process
+            .compare_sessions(&path, &interrupted, live.clone())
+            .unwrap();
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| process.recover_startup(&path, 12));
+            let second = scope.spawn(|| process.recover_startup(&path, 13));
+            first.join().unwrap().unwrap();
+            second.join().unwrap().unwrap();
+        });
+        assert_eq!(process.get(&path, "sessions").unwrap(), Some(live));
+        let restarted = SessionFile::default();
+        restarted.recover_startup(&path, 14).unwrap();
+        assert_eq!(
+            restarted.get(&path, "sessions").unwrap().unwrap()[0]["run"],
+            json!({"state":"interrupted","startedAt":11,"endedAt":14})
+        );
+    }
+
+    #[test]
+    fn startup_recovery_failure_requires_durable_retry_even_after_replacement() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sessions.json");
+        let old = json!([{"id":"a","run":{"state":"running","startedAt":1}}]);
+        let process = SessionFile::default();
+        process.set(&path, "sessions", Some(old.clone())).unwrap();
+        assert!(process
+            .recover_startup_with(&path, 10, |_, _| Err("disk full".into()))
+            .is_err());
+        assert!(process.startup_recovery_pending().unwrap());
+        assert_eq!(process.get(&path, "sessions").unwrap(), Some(old));
+        assert!(process
+            .recover_startup_with(&path, 11, |path, bytes| {
+                atomic_write(path, bytes)?;
+                Err("post-replace failure".into())
+            })
+            .is_err());
+        assert!(process.startup_recovery_pending().unwrap());
+        assert!(process
+            .recover_startup_with(&path, 12, |_, _| Err("durability still unavailable".into()))
+            .is_err());
+        process.recover_startup(&path, 13).unwrap();
+        assert!(!process.startup_recovery_pending().unwrap());
+        assert_eq!(
+            SessionFile::default()
+                .get(&path, "sessions")
+                .unwrap()
+                .unwrap()[0]["run"],
+            json!({"state":"interrupted","startedAt":1,"endedAt":11})
+        );
+    }
 
     #[test]
     fn session_source_competing_windows_cannot_replace_each_others_run() {

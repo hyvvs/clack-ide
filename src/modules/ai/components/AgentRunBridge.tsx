@@ -6,6 +6,7 @@ import { checkReadable } from "../lib/security";
 import { resolvePath } from "../tools/tools";
 import {
   flushPersist,
+  isObservedRun,
   useChatStore,
   type AgentRunStatus,
   type PendingToolApproval,
@@ -43,7 +44,7 @@ export function AgentRunBridge(props: AgentRunBridgeProps) {
   const activeSessionId = useChatStore((s) => s.activeSessionId);
   const sessions = useChatStore((s) => s.sessions);
   const sessionIds = useMemo(
-    () => agentRunBridgeSessionIds(sessions, activeSessionId),
+    () => agentRunBridgeSessionIds(sessions, activeSessionId).filter((id) => !isObservedRun(id)),
     [activeSessionId, sessions],
   );
   return (

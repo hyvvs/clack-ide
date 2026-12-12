@@ -140,6 +140,8 @@ pub fn run() {
         )
         .plugin(tauri_plugin_opener::init())
         .setup(|_app| {
+            modules::conversation_memory::session_startup(_app.handle())
+                .map_err(std::io::Error::other)?;
             // The authoritative terax-settings.json is owned solely by the
             // native atomic settings/CAS layer. NEVER load a second
             // tauri-plugin-store cache for that same filename: Store's app

@@ -76,6 +76,7 @@ import {
   persistCompactionSource,
   chargeCompactionCall,
   awaitRunAdmission,
+  isObservedRun,
 } from "./chatStore";
 
 import {
@@ -99,6 +100,7 @@ export async function sendPeerCommunicationToSession(
     startedAt?: number;
   },
 ): Promise<void> {
+  if (isObservedRun(sessionId)) throw new Error("This run belongs to another renderer.");
   const state = useChatStore.getState();
   const session = state.sessions.find((item) => item.id === sessionId);
   const previous = session?.run;
@@ -177,7 +179,7 @@ export function sessionToolContext(sessionId: string) {
     useChatStore
       .getState()
       .sessions.find((session) => session.id === sessionId);
-  const activeRun = () => owner()?.run?.state === "running" ? owner()?.run : undefined;
+  const activeRun = () => !isObservedRun(sessionId) && owner()?.run?.state === "running" ? owner()?.run : undefined;
   const ownerWorkspaceRoot = () =>
     activeRun()?.checkoutRoot ??
     activeRun()?.workspaceRoot ??
@@ -997,6 +999,7 @@ export function shouldAutomaticallySendSession(
   sessionId: string,
   messages: UIMessage[],
 ): boolean {
+  if (isObservedRun(sessionId)) return false;
   if (peerWaitingSessions.has(sessionId) || peerReplySessions.has(sessionId))
     return false;
   const state = useChatStore.getState().sessions.find((s) => s.id === sessionId)
