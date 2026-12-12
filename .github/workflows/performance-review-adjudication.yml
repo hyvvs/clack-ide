@@ -1,0 +1,177 @@
+# SOURCE-ONLY GOVERNANCE CANDIDATE. This is not a required CLACK CI check.
+# It must be independently reviewed and adopted under a protected trusted
+# governance source before use. Dispatch on the development branch is denied.
+name: Performance-review adjudication (read-only, not a CI waiver)
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Exact open PR number whose owner review is to be checked
+        required: true
+        type: string
+      comment_id:
+        description: Authenticated GitHub issue-comment ID
+        required: true
+        type: string
+      head_sha:
+        description: Exact 40-hex source commit approved by owner
+        required: true
+        type: string
+      base_sha:
+        description: Exact 40-hex source base used to measure gzip9 growth
+        required: true
+        type: string
+      source_ci_run_id:
+        description: Original source-matched CI run with review-only failure
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  unprivileged-source-build:
+    name: Unprivileged reproducible source builds (no approval token)
+    if: github.repository == 'hyvvs/clack-ide' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout exact base, no persisted GitHub credentials
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.base_sha }}
+          path: base-src
+          persist-credentials: false
+      - name: Checkout exact head, no persisted GitHub credentials
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.head_sha }}
+          path: head-src
+          persist-credentials: false
+      - name: Fixed source identity, not a branch name
+        shell: bash
+        env:
+          EXPECTED_BASE: ${{ inputs.base_sha }}
+          EXPECTED_HEAD: ${{ inputs.head_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_BASE" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$EXPECTED_HEAD" =~ ^[a-f0-9]{40}$ ]]
+          test "$(git -C base-src rev-parse HEAD)" = "$EXPECTED_BASE"
+          test "$(git -C head-src rev-parse HEAD)" = "$EXPECTED_HEAD"
+      - name: Set up fixed Node for both builds
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22.20.0
+      # npm install/build scripts are untrusted PR code. They run exclusively
+      # in this read-only job without secrets, approval token, or publishing
+      # authority; none of their source executes in the adjudication job.
+      - name: Baseline frozen lock install and production build
+        shell: bash
+        working-directory: base-src
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run build
+      - name: Head frozen lock install, blocking audit, build and hard size limits
+        shell: bash
+        working-directory: head-src
+        run: |
+          set -euo pipefail
+          npm ci
+          npm audit --omit=dev --audit-level moderate
+          npm run build
+          npm run size
+      - name: Upload opaque baseline assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: performance-base-${{ github.run_id }}
+          path: base-src/dist/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload opaque head assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: performance-head-${{ github.run_id }}
+          path: head-src/dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  trusted-read-only-adjudication:
+    name: Independently remeasure and authenticate owner (not full CI)
+    needs: unprivileged-source-build
+    if: github.repository == 'hyvvs/clack-ide' && github.ref == 'refs/heads/main' && needs.unprivileged-source-build.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+      actions: read
+    steps:
+      # Never checkout governance from PR HEAD. Its implementation and
+      # comparison script come only from the event-time trusted main SHA.
+      - name: Checkout event-time trusted governance source
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          path: governance
+      - name: Pin trusted default-branch source
+        shell: bash
+        env:
+          EVENT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git -C governance rev-parse HEAD)" = "$EVENT_SHA"
+          test -f governance/scripts/performance-review-verifier.mjs
+          test -f governance/scripts/emitted-js-budget.mjs
+      - name: Checkout base source WITHOUT executing it
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.base_sha }}
+          persist-credentials: false
+          path: base-src
+      - name: Checkout head source WITHOUT executing it
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.head_sha }}
+          persist-credentials: false
+          path: head-src
+      - name: Download opaque baseline assets from the unprivileged job
+        uses: actions/download-artifact@v4
+        with:
+          name: performance-base-${{ github.run_id }}
+          path: base-src/dist
+      - name: Download opaque head assets from the unprivileged job
+        uses: actions/download-artifact@v4
+        with:
+          name: performance-head-${{ github.run_id }}
+          path: head-src/dist
+      - name: Trusted Node (no candidate npm install or build)
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22.20.0
+      - name: Independently recompute, require original CI audit and owner review
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          EXACT_PR: ${{ inputs.pr }}
+          EXACT_COMMENT: ${{ inputs.comment_id }}
+          EXACT_HEAD: ${{ inputs.head_sha }}
+          EXACT_BASE: ${{ inputs.base_sha }}
+          SOURCE_CI_RUN: ${{ inputs.source_ci_run_id }}
+        run: |
+          set -euo pipefail
+          node governance/scripts/performance-review-verifier.mjs \
+            --repo hyvvs/clack-ide --repo-id 1272186478 \
+            --pr "$EXACT_PR" --comment-id "$EXACT_COMMENT" \
+            --head-sha "$EXACT_HEAD" --base-sha "$EXACT_BASE" \
+            --ci-run-id "$SOURCE_CI_RUN" \
+            --base-worktree base-src --head-worktree head-src
+      # Success here means ONLY performance owner approval is verified.
+      # It never rewrites the failed original CI or overrides a separate
+      # security/functional requirement, and never grants merge/release.
