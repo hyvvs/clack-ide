@@ -935,6 +935,51 @@ describe("peer task coordination", () => {
     ).toBe("running");
   });
 
+  it("does not acknowledge cancellation before its durable save", async () => {
+    usePeerTaskStore.setState({ tasks: [task()] });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    vi.mocked(savePeerTasks).mockImplementationOnce(() => gate);
+    const pending = cancelPeerTask("task");
+    try {
+      expect(usePeerTaskStore.getState().tasks[0].status).toBe("cancelled");
+      expect(await Promise.race([pending.then(() => true), new Promise(resolve => setTimeout(() => resolve(false), 0))])).toBe(false);
+    } finally { release(); await pending; }
+    expect(await pending).toMatchObject({ ok: true, cancelledTaskIds: ["task"] });
+  });
+
+  it("does not acknowledge failed cancellation persistence even on repeated cancellation", async () => {
+    usePeerTaskStore.setState({ tasks: [task()] });
+    vi.mocked(savePeerTasks).mockRejectedValueOnce(new Error("disk unavailable"));
+    await expect(cancelPeerTask("task")).resolves.toMatchObject({ ok: false, code: "peer_cancellation_persistence_failed" });
+    await expect(cancelPeerTask("task")).resolves.toMatchObject({ ok: false, code: "peer_cancellation_persistence_failed" });
+    expect(sendMessageToSession).not.toHaveBeenCalled();
+  });
+
+  it.each(["claim", "status"] as const)("cancellation during held %s never creates an isolated worktree", async stage => {
+    usePeerTaskStore.setState({ tasks: [task({ executionMode: "isolated-worktree" })] });
+    vi.spyOn(native, "gitResolveRepo").mockResolvedValue({ repoRoot: "C:/workspace", branch: "main", upstream: null, isDetached: false });
+    const create = vi.spyOn(native, "gitAgentWorktreeCreate").mockResolvedValue({ checkoutRoot: "C:/tmp/peer", baseSha: "a".repeat(40) });
+    let release!: () => void;
+    let start!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const started = new Promise<void>(resolve => { start = resolve; });
+    if (stage === "claim") vi.mocked(savePeerTasks).mockImplementationOnce(async () => { start(); await gate; });
+    else vi.mocked(native.gitStatus).mockImplementationOnce(async () => {
+      start(); await gate;
+      return { repoRoot: "C:/workspace", branch: "main", upstream: null, ahead: 0, behind: 0, isDetached: false, truncated: false, changedFiles: [] };
+    });
+    const dispatch = dispatchPeerTask("task");
+    await started;
+    const cancellation = cancelPeerTask("task");
+    release();
+    await cancellation;
+    await dispatch;
+    expect(create).not.toHaveBeenCalled();
+    expect(sendMessageToSession).not.toHaveBeenCalled();
+    expect(usePeerTaskStore.getState().tasks[0]).toMatchObject({ status: "cancelled" });
+  });
+
   it("preserves a cancelled isolated worktree for explicit recovery", async () => {
     const stop = vi.fn().mockResolvedValue(undefined);
     chats.set(TARGET, { stop, messages: [] } as unknown as Chat<UIMessage>);

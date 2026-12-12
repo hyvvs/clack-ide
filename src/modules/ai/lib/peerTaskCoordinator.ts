@@ -325,12 +325,19 @@ export async function dispatchPeerTask(taskId: string): Promise<void> {
   }
   const claimed = usePeerTaskStore.getState().claim(taskId);
   if (!claimed) return;
+  const claimCurrent = () => {
+    const state = usePeerTaskStore.getState();
+    if (!state.recoveryReady) throw new Error("Peer task persistence requires recovery.");
+    const current = state.tasks.find(item => item.id === claimed.id);
+    return current?.status === "running" && current.startedAt === claimed.startedAt;
+  };
   let worktreeCreated = false;
   let captureStarted = false;
   let unresolvedSetup = false;
   let possibleEffect = false;
   try {
     await flushPeerTasks();
+    if (!claimCurrent()) return;
     let checkout: { checkoutId: string; checkoutRoot: string } | undefined;
     if (claimed.executionMode === "isolated-worktree") {
       if (!claimed.workspaceId.startsWith("local:")) {
@@ -342,6 +349,7 @@ export async function dispatchPeerTask(taskId: string): Promise<void> {
         claimed.workspaceRoot,
         claimed.workspaceEnvironment,
       );
+      if (!claimCurrent()) return;
       if (!repo) {
         throw new Error(
           "This workspace is not a Git repository. Use serialized shared-workspace edits instead.",
@@ -361,15 +369,19 @@ export async function dispatchPeerTask(taskId: string): Promise<void> {
       if (!setupLease.ok) throw new Error(setupLease.message);
       const worktree = await (async () => {
         try {
+          if (!claimCurrent()) return;
           const status = await native.gitStatus(repo.repoRoot);
           if (status.truncated || status.changedFiles.length)
             throw new Error("workspace has uncommitted changes; commit or stash in Source Control");
+          await flushPeerTasks();
+          if (!claimCurrent()) return;
           unresolvedSetup = true;
           return await native.gitAgentWorktreeCreate(repo.repoRoot, claimed.id);
         } finally {
           releaseWorkspaceWriteLeasesForSession(setupLeaseId);
         }
       })();
+      if (!worktree) return;
       worktreeCreated = true;
       usePeerTaskStore.getState().setWorktree(claimed.id, worktree);
       checkout = {
@@ -377,10 +389,8 @@ export async function dispatchPeerTask(taskId: string): Promise<void> {
         checkoutRoot: worktree.checkoutRoot,
       };
     }
-    const beforeRun = usePeerTaskStore
-      .getState()
-      .tasks.find((item) => item.id === claimed.id);
-    if (beforeRun?.status === "cancelled") return;
+    await flushPeerTasks();
+    if (!claimCurrent()) return;
     const dependencyAggregate = buildPeerTaskDependencyAggregate(
       claimed,
       usePeerTaskStore.getState().tasks,
@@ -423,8 +433,10 @@ export async function dispatchPeerTask(taskId: string): Promise<void> {
               : item,
           ),
         );
-      await prepared.validate();
     }
+    await flushPeerTasks();
+    if (prepared) await prepared.validate();
+    if (!claimCurrent()) return;
     const priorMessageIds = new Set(
       prepared?.previousMessageIds ?? (getChat(claimed.targetSessionId)?.messages ?? []).map(
         (message) => message.id,
@@ -623,7 +635,15 @@ export async function cancelPeerTask(
     peerStore.tasks,
   );
   if (!plan.ok) return plan;
+  const persistenceFailure = (cancelledTaskIds: string[]): CancelPeerTaskResult => ({
+    ok: false,
+    code: "peer_cancellation_persistence_failed",
+    message: "Cancellation could not be durably acknowledged. Review saved task state before resuming; previously started effects may remain.",
+    cancelledTaskIds,
+  });
   if (plan.alreadyTerminal) {
+    try { await flushPeerTasks(); }
+    catch { return persistenceFailure([]); }
     return {
       ok: true,
       cancelledTaskIds: [],
@@ -660,6 +680,8 @@ export async function cancelPeerTask(
       };
     }
   }
+  try { await flushPeerTasks(); }
+  catch { return persistenceFailure(transitions.map(item => item.taskId)); }
   return {
     ok: true,
     cancelledTaskIds: transitions.map((item) => item.taskId),
