@@ -1,7 +1,7 @@
 import type { UIMessage } from "ai";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
-import { targetContextFixture } from "@/modules/ai/store/targetContext.fixture";
+import { installMissionContextFixture, targetContextFixture } from "@/modules/ai/store/targetContext.fixture";
 import { usePreferencesStore } from "@/modules/settings/preferences";
 import { EMPTY_PROVIDER_KEYS } from "@/modules/ai/lib/keyring";
 import {
@@ -320,6 +320,7 @@ function probe(modelId: string): ProbeSnapshot {
 }
 
 beforeEach(() => {
+  installMissionContextFixture();
   capturedAgentPersonas.clear();
   capturedProviderModelEvidence.clear();
   requests.length = 0;

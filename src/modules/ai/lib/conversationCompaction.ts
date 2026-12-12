@@ -76,6 +76,9 @@ export type ConversationCompactionContext = {
   owner: MemoryOwner;
   originals: UIMessage[];
   ready: () => Promise<void>;
+  /** Fresh, deterministic native mission projection, never an LLM summary. */
+  loadMissionContext?: () => Promise<string>;
+  protectedInstructionIds?: readonly string[];
   confirmWriteSources?: (candidates: VerifiedWriteCandidate[]) => Promise<VerifiedWriteSource[]>;
   prepareCheckpoint?: () => Promise<WriteCheckpoint | null>;
   validateCheckpoint?: (snapshot: WriteCheckpoint) => Promise<void>;
@@ -153,13 +156,15 @@ function usable(view: MemoryView): void {
     );
 }
 
-export async function conversationCompactionUnits(originals: UIMessage[], materialized: UIMessage[], sessionId: string, keepReasoning = false, stepUnits = false): Promise<CompactionUnit[]> {
+export async function conversationCompactionUnits(originals: UIMessage[], materialized: UIMessage[], sessionId: string, keepReasoning = false, stepUnits = false, protectedInstructionIds: readonly string[] = []): Promise<CompactionUnit[]> {
   const projected = await projectCompletedPeerHistory(originals, sessionId, usePeerTaskStore.getState().tasks);
   const units: CompactionUnit[] = [];
   for (const [index, original] of originals.entries()) {
-    const message = projected[index]?.role !== original.role ? projected[index] : materialized[index];
+    const message = !protectedInstructionIds.includes(original.id) && projected[index]?.role !== original.role ? projected[index] : materialized[index];
     if (!message || message.id !== original.id)
       throw new CompactionError("source-identity", "Materialized context no longer matches the original conversation.");
+    if (protectedInstructionIds.includes(original.id) && (original.role !== "user" || message.role !== "user"))
+      throw new CompactionError("source-identity", "An accepted mission instruction no longer has its original user role.");
     const pruning = keepReasoning ? "none" : index < originals.length - 1 ? "all" : "before-last-message";
     const converted = pruneMessages({ messages: await convertToModelMessages([message]), reasoning: pruning, emptyMessages: "remove" });
     const ordinary: CompactionUnit = { messageId: original.id, role: message.role, messages: converted,
@@ -241,11 +246,11 @@ export async function createConversationCompactor(options: {
       );
   };
   check();
-  const legacyUnits = await conversationCompactionUnits(context.originals, options.materialized, context.owner.sessionId, options.keepReasoning);
+  const legacyUnits = await conversationCompactionUnits(context.originals, options.materialized, context.owner.sessionId, options.keepReasoning, false, context.protectedInstructionIds);
   let candidateUnits: CompactionUnit[] | undefined;
   let reconstructibleStepUnits: CompactionUnit[] | undefined;
   try {
-    const candidate = await conversationCompactionUnits(context.originals, options.materialized, context.owner.sessionId, options.keepReasoning, true);
+    const candidate = await conversationCompactionUnits(context.originals, options.materialized, context.owner.sessionId, options.keepReasoning, true, context.protectedInstructionIds);
     if (candidate.length > legacyUnits.length) reconstructibleStepUnits = candidate;
     // Do not alter the established short, successful tool-history/verified-
     // write path merely because an assistant happened to emit step markers.
@@ -319,6 +324,16 @@ export async function createConversationCompactor(options: {
   let receiptSources = new Map<string, number>();
   let pendingOriginal: string | undefined;
   let activeCheckpoint: WriteCheckpoint | undefined;
+  let activeMissionContext: string | undefined;
+  const validateMissionContext = async (signal?: AbortSignal) => {
+    if (activeMissionContext !== undefined && context.loadMissionContext) {
+      check();
+      const current = await awaitAbortableRead(context.loadMissionContext(), signal ?? options.signal);
+      check();
+      if (current !== activeMissionContext)
+        throw new CompactionError("stale", "The accepted mission state changed during context preparation. Prepare again from the current durable source.");
+    }
+  };
   const allowance = options.allowance ?? newRetrievalAllowance();
   const scoped =
     options.scopedEvidence && context.owner.workspaceId
@@ -426,7 +441,10 @@ export async function createConversationCompactor(options: {
       preparationId: attempts.id,
       protectedCount: () => preparationProtectedCount,
       onAttempt: () => attempts.reserveAttempt(),
-      beforeModelAttempt: options.beforeModelAttempt,
+      beforeModelAttempt: async signal => {
+        await validateMissionContext(signal);
+        await options.beforeModelAttempt?.(signal);
+      },
       onValidationRetry: async () => {
         if (!attempts.canRetry()) return false;
         const captured = view;
@@ -443,6 +461,7 @@ export async function createConversationCompactor(options: {
   };
   return {
     validateEvidence: async () => {
+      await validateMissionContext();
       await scoped?.validate();
       if (activeCheckpoint) {
         if (!context.validateCheckpoint) throw new CompactionError("stale", "Checkpoint validation is unavailable.");
@@ -454,6 +473,7 @@ export async function createConversationCompactor(options: {
       disposed = true;
       pendingOriginal = undefined;
       activeCheckpoint = undefined;
+      activeMissionContext = undefined;
       receiptSources.clear();
       verbatimToolCallIds.clear();
       extractor?.dispose();
@@ -480,6 +500,11 @@ export async function createConversationCompactor(options: {
       tools: unknown = options.tools,
     ): Promise<ModelMessage[]> {
       check();
+      activeMissionContext = context.loadMissionContext ? await awaitAbortableRead(context.loadMissionContext(), options.signal) : undefined;
+      check();
+      const system: ModelMessage[] = activeMissionContext === undefined ? options.system : [
+        ...options.system, { role: "system", content: activeMissionContext },
+      ];
       // This budget belongs to ONE logical preparation, regardless of the
       // number of original-source chunks or extractor instances it creates.
       // The existing 4-chunk/5-request bound is retained, while only ONE extra
@@ -527,7 +552,7 @@ export async function createConversationCompactor(options: {
       const rawBlocks = [...units.map(u => u.messages), extra];
       let checkpointProjection: Awaited<ReturnType<typeof projectCheckpointWrites>> | undefined;
       if (options.checkpointHistory === "ollama-native-v1" && context.prepareCheckpoint && context.validateCheckpoint) {
-        const rawBudget = resolveContextBudget(limits, measureRequest({ messages: [...options.system, ...rawBlocks.flat()], tools }));
+        const rawBudget = resolveContextBudget(limits, measureRequest({ messages: [...system, ...rawBlocks.flat()], tools }));
         if (!rawBudget.fits || rawBudget.cost.conversation >= rawBudget.working * COMPACTION_POLICY.trigger) {
           const snapshot = await context.prepareCheckpoint().catch(() => null);
           check();
@@ -542,7 +567,7 @@ export async function createConversationCompactor(options: {
         const result = planCompaction({
           units: checkpointProjection ? units.map((u, i) => ({ ...u, messages: checkpointProjection.blocks[i] })) : units,
           limits,
-          system: options.system,
+          system,
           tools,
           extra: checkpointProjection?.blocks[units.length] ?? extra,
           verbatimToolCallIds: [...verbatimToolCallIds],
@@ -583,8 +608,10 @@ export async function createConversationCompactor(options: {
         !scoped &&
         !targetSeed &&
         !options.alwaysLoad
-      )
+      ) {
+        await validateMissionContext();
         return current.messages;
+      }
       await load();
       current = plan();
       const finish = async () => {
@@ -604,7 +631,9 @@ export async function createConversationCompactor(options: {
                 tools,
               )
             : current.messages;
-        return scoped ? scoped.prepare(messages, limits, tools) : messages;
+        const preparedMessages = scoped ? await scoped.prepare(messages, limits, tools) : messages;
+        await validateMissionContext();
+        return preparedMessages;
       };
       if (!current.needed) return finish();
       if (targetSeed) {
@@ -817,7 +846,7 @@ export async function createConversationCompactor(options: {
           planCompaction({
             units,
             limits,
-            system: options.system,
+            system,
             tools,
             extra,
             verifiedWriteSources,
@@ -825,6 +854,7 @@ export async function createConversationCompactor(options: {
             memory: { end, claims },
             threshold: COMPACTION_POLICY.target,
           });
+          await validateMissionContext(batch.signal);
           emitPreparationPhase(options.scope, "memory-commit-start");
           let revisionId: string;
           try {

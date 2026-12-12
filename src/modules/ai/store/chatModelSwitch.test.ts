@@ -1,7 +1,7 @@
 import type { UIMessage } from "ai";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
-import { targetContextFixture } from "@/modules/ai/store/targetContext.fixture";
+import { installMissionContextFixture, targetContextFixture } from "@/modules/ai/store/targetContext.fixture";
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
 vi.mock("@/modules/settings/store", async (importOriginal) => ({
@@ -151,6 +151,7 @@ function session(id: string, modelId: string): SessionMeta {
 }
 
 beforeEach(() => {
+  installMissionContextFixture();
   vi.mocked(invoke).mockImplementation(targetContextFixture);
   chats.clear();
   seedMessages.clear();
@@ -210,6 +211,16 @@ afterEach(() => {
 });
 
 describe("model switching in an existing chat", () => {
+  it("requires acknowledged mission context before an actual provider request", async () => {
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "conversation_session_get" && (args as { key?: string }).key?.startsWith("mission-context:")) return null;
+      return targetContextFixture(command, args);
+    });
+    const chat = getOrCreateChat("chat-a");
+    await sendMessageToSession("chat-a", { text: "Retain this instruction" });
+    expect(chat.error?.message).toContain("Native mission context is missing");
+    expect(requests).toHaveLength(0);
+  });
   it("switches real provider requests while retaining text, tool history and instructions", async () => {
     const openrouterFetch = vi.mocked(fetch).getMockImplementation();
     if (!openrouterFetch) throw new Error("Missing OpenRouter test transport");
@@ -270,6 +281,7 @@ describe("model switching in an existing chat", () => {
 
     await sendMessageToSession("chat-a", { text: "First message" });
     expect(chat.error).toBeUndefined();
+    expect(JSON.stringify(outgoing[0].body)).toContain("Clack deterministic mission context");
     useChatStore.getState().finishRun("chat-a", "completed");
     const toAnthropic = await prepareModelSwitch("chat-a", "claude-sonnet-4-6");
     expect(toAnthropic.assessment.status).toBe("compatible");

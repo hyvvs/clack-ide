@@ -5,7 +5,7 @@ import { z } from "zod";
 import { runSubagent } from "@/modules/ai/agents/runSubagent";
 import { requestCompletion } from "@/modules/editor/lib/autocomplete/provider";
 import type { InferenceAdmission } from "@/modules/ai/lib/inferenceAdmission";
-import { targetContextFixture } from "@/modules/ai/store/targetContext.fixture";
+import { installMissionContextFixture, targetContextFixture } from "@/modules/ai/store/targetContext.fixture";
 const toolFixture = vi.hoisted(() => ({ tools: {} as import("ai").ToolSet }));
 
 vi.mock("@/modules/settings/store", async (original) => ({
@@ -16,6 +16,7 @@ vi.mock("@/modules/settings/store", async (original) => ({
 vi.mock("@/modules/ai/lib/sessions", async (original) => ({
   ...(await original<typeof import("@/modules/ai/lib/sessions")>()),
   saveSessionsList: vi.fn(),
+  saveMessages: vi.fn().mockResolvedValue(undefined),
   saveActiveId: vi.fn().mockResolvedValue(undefined),
   deleteSessionData: vi.fn().mockResolvedValue(undefined),
   loadMessages: vi.fn().mockResolvedValue([]),
@@ -184,6 +185,7 @@ beforeEach(() => {
     },
   );
   vi.clearAllMocks();
+  installMissionContextFixture();
   chats.clear();
   seedMessages.clear();
   capturedSelfHostedRuns.clear();
@@ -265,6 +267,7 @@ beforeEach(() => {
     }
     if (
       command.startsWith("target_context_") ||
+      command === "conversation_session_get" ||
       command === "scoped_evidence_retrieve"
     )
       return targetContextFixture(command, args);

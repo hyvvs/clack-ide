@@ -545,7 +545,7 @@ afterEach(() => {
   seedMessages.delete(owner.sessionId);
 });
 
-async function run(contextLimit = 20000, callLimit = 100) {
+async function run(contextLimit = 20000, callLimit = 100, loadMissionContext?: () => Promise<string>) {
   const chargeCall = vi.fn(async () => {});
   const optimized = vi.fn();
   const answerState = vi.fn();
@@ -586,6 +586,7 @@ async function run(contextLimit = 20000, callLimit = 100) {
       owner,
       originals: structuredClone(originals),
       ready: async () => {},
+      loadMissionContext,
       remainingCalls: () => callLimit,
       chargeCall,
     },
@@ -609,6 +610,44 @@ async function run(contextLimit = 20000, callLimit = 100) {
   return { errors, chunks, chargeCall, optimized, answerState, usageDelta };
 }
 describe("automatic compaction in the real agent request path", () => {
+  it("reconstructs the accepted mission ledger before inference and retains the original user role", async () => {
+    originals = [{ id: "mission", role: "user", parts: [{ type: "text", text: "Build the fixture." }] }];
+    const load = vi.fn(async () => "Clack mission state: retained-obligation-42 remains pending.");
+    const outcome = await run(8192, 100, load);
+    expect(outcome.errors).toEqual([]);
+    expect(streams.length).toBeGreaterThan(0);
+    expect(load).toHaveBeenCalled();
+    for (const body of streams) {
+      expect(JSON.stringify(body.messages)).toContain("retained-obligation-42");
+      expect(body.messages.filter(m => m.role === "user")).toHaveLength(1);
+      expect(resolveContextBudget({ asserted: 8192 }, measureRequest(body)).fits).toBe(true);
+    }
+  });
+  it("blocks stale mission preparation before any provider request", async () => {
+    originals = [{ id: "mission", role: "user", parts: [{ type: "text", text: "Build the fixture." }] }];
+    const load = vi.fn(async () => "Clack mission state: changed obligation.").mockResolvedValueOnce("Clack mission state: original obligation.");
+    expect((await run(8192, 100, load)).errors).toEqual([expect.objectContaining({ code: "compaction-stale" })]);
+    expect(streams).toHaveLength(0);
+    expect(extracts).toHaveLength(0);
+  });
+  it("refreshes the mission packet after an actual SDK tool step", async () => {
+    fixture.manyTools = true;
+    originals = [{ id: "mission", role: "user", parts: [{ type: "text", text: "Read test evidence." }] }];
+    const load = vi.fn(async () => fixture.execute.mock.calls.length ? "Clack mission state: obligation-after-tool" : "Clack mission state: obligation-before-tool");
+    const outcome = await run(8192, 100, load);
+    expect(outcome.errors).toEqual([]);
+    expect(streams).toHaveLength(2);
+    expect(JSON.stringify(streams[0].messages)).toContain("obligation-before-tool");
+    expect(JSON.stringify(streams[1].messages)).toContain("obligation-after-tool");
+    expect(JSON.stringify(streams[1].messages)).not.toContain("obligation-before-tool");
+    for (const body of streams) expect(resolveContextBudget({ asserted: 8192 }, measureRequest(body)).fits).toBe(true);
+  });
+  it("does not truncate mandatory mission context to fit a smaller model", async () => {
+    originals = [{ id: "mission", role: "user", parts: [{ type: "text", text: "Build the fixture." }] }];
+    expect((await run(8192, 100, async () => "retained obligation ".repeat(20000))).errors).toEqual([expect.objectContaining({ code: "compaction-protected-budget" })]);
+    expect(streams).toHaveLength(0);
+    expect(extracts).toHaveLength(0);
+  });
   it("D2 reserves completed SDK steps before charging another output request", async () => {
     fixture.lengthAfterTool = true;
     originals = [{ id: "mission", role: "user", parts: [{ type: "text", text: "Inspect the fixture." }] }];

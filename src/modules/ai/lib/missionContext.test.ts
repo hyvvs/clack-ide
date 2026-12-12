@@ -1,0 +1,67 @@
+import type { UIMessage } from "ai";
+import { describe, expect, it } from "vitest";
+import { compileMissionContext } from "./missionContext";
+import { transcriptExecution, type SessionMeta } from "./sessions";
+
+const id = "11111111-1111-4111-8111-111111111111";
+const session: SessionMeta = {
+  id: "chat", title: "Mission", createdAt: 1, updatedAt: 2,
+  mission: { id, revision: 2, generation: 3, runStarts: [10, 20], instructionIds: ["one", "two"], recoveryStarts: [10] },
+  run: { state: "running", startedAt: 20, missionId: id, missionRevision: 2, executionGeneration: 3 },
+};
+const originals: UIMessage[] = [
+  { id: "one", role: "user", parts: [{ type: "text", text: "Original first instruction" }] },
+  { id: "two", role: "user", parts: [{ type: "text", text: "Original second instruction" }] },
+];
+const snapshot = () => ({
+  sessionId: session.id, mission: structuredClone(session.mission), execution: transcriptExecution(session.run),
+  transcriptRevision: 8, instructions: originals.map((original, index) => ({ revision: index + 1, original: structuredClone(original) as UIMessage | null })),
+  requirements: { revision: 2, todos: [{ id: "retained", title: "Verify output", description: "Check the deliverable", status: "pending" }] },
+  peerRevision: 7, tasks: [{ id: "child", status: "completed", resultSource: "source-session-unavailable" }], unattributedTaskIds: ["legacy"],
+});
+
+describe("deterministic mission context", () => {
+  it("retains scoped obligations and exact original references without elevating user text", () => {
+    const source = snapshot();
+    const packet = compileMissionContext(source, session, originals);
+    expect(compileMissionContext(JSON.parse(JSON.stringify(source)), session, originals)).toBe(packet);
+    expect(packet).toContain('"messageId":"one"');
+    expect(packet).toContain('"messageId":"two"');
+    expect(packet).toContain("Check the deliverable");
+    expect(packet).toContain("source-session-unavailable");
+    expect(packet).toContain("not independent semantic verification");
+    expect(packet).not.toContain("Original first instruction");
+    expect(packet).not.toContain("Original second instruction");
+    source.transcriptRevision++;
+    source.peerRevision++;
+    expect(compileMissionContext(source, session, originals)).toBe(packet);
+    source.requirements.todos[0].status = "completed";
+    source.requirements.revision++;
+    expect(compileMissionContext(source, session, originals)).not.toBe(packet);
+  });
+  it("rejects missing, reordered, duplicate or edited original instructions", () => {
+    for (const messages of [[originals[1]], [...originals].reverse(), [...originals, originals[0]],
+      [{ ...originals[0], role: "assistant" as const }, originals[1]],
+      [{ ...originals[0], parts: [{ type: "text" as const, text: "Changed instruction" }] }, originals[1]]]) {
+      expect(() => compileMissionContext(snapshot(), session, messages)).toThrow(/durable original/);
+    }
+  });
+  it("rejects stale execution and malformed requirements rather than falling back to empty state", () => {
+    const stale = snapshot();
+    if (!stale.execution) throw new Error("Missing fixture execution");
+    stale.execution = { ...stale.execution, executionGeneration: 2 };
+    expect(() => compileMissionContext(stale, session, originals)).toThrow(/replaced execution/);
+    const malformed = snapshot();
+    malformed.requirements.todos[0].status = "invented";
+    expect(() => compileMissionContext(malformed, session, originals)).toThrow(/invalid/);
+  });
+  it("represents unknown legacy source without fabricating a message identity", () => {
+    const legacy = structuredClone(session);
+    if (!legacy.mission?.instructionIds) throw new Error("Missing fixture instruction identity");
+    legacy.mission.instructionIds[0] = null;
+    const source = snapshot();
+    source.mission = legacy.mission;
+    source.instructions[0].original = null;
+    expect(compileMissionContext(source, legacy, [originals[1]])).toContain('"messageId":null,"revision":1,"source":"historical-unknown"');
+  });
+});

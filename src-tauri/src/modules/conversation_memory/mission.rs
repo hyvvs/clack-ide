@@ -362,6 +362,50 @@ pub(super) fn bound_instruction_ids(meta: &Value) -> Result<Vec<String>> {
         .collect())
 }
 
+/// A reconstruction source may refer to an earlier admission or an earlier
+/// execution generation of this mission, but never to a different mission.
+pub(super) fn accepts_execution(meta: &Value, execution: &Value) -> Result<bool> {
+    let Some((mission, history)) = lineage(meta)? else {
+        return Ok(false);
+    };
+    let execution: TranscriptExecution = serde_json::from_value(execution.clone())
+        .map_err(|_| "mission_context_execution_invalid")?;
+    if execution.mission_id != mission.id || execution.mission_revision == 0 {
+        return Ok(false);
+    }
+    let mut generation = history.last().map_or(0, |previous| previous.generation);
+    for (index, started) in mission.run_starts.iter().enumerate() {
+        generation += 1;
+        let recovered = mission.recovery_starts.contains(started);
+        if execution.mission_revision == index as u64 + 1 {
+            return Ok(execution.started_at == *started
+                && (execution.execution_generation == generation
+                    || (recovered && execution.execution_generation == generation + 1)));
+        }
+        generation += u64::from(recovered);
+    }
+    Ok(false)
+}
+
+pub(super) fn reconstruction_instructions(meta: &Value, messages: &Value) -> Result<Vec<Value>> {
+    let Some((mission, _)) = lineage(meta)? else {
+        return Err("mission_context_identity_missing".into());
+    };
+    guard_transcript(meta, messages, messages)?;
+    let messages = messages
+        .as_array()
+        .ok_or("mission_context_transcript_missing")?;
+    Ok((0..mission.run_starts.len())
+        .map(|index| {
+            let id = mission.instruction_ids.get(index).and_then(Option::as_ref);
+            // The guard above requires every known identity to resolve exactly
+            // once, at its original role and relative position.
+            serde_json::json!({"revision": index + 1, "original": id.and_then(|id|
+            messages.iter().find(|message| message["id"].as_str() == Some(id)))})
+        })
+        .collect())
+}
+
 /// Accepted instructions cannot be removed, duplicated, reordered or edited
 /// by a later full transcript replacement, including a stale renderer write.
 pub(super) fn guard_transcript(meta: &Value, old: &Value, next: &Value) -> Result<()> {

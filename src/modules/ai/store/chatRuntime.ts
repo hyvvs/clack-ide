@@ -18,6 +18,7 @@ import { contextDigest } from "@/modules/ai/lib/targetContext";
 import { agentPermissionAuthoritySnapshot } from "@/modules/ai/lib/permissions";
 import { saveSessionsList } from "@/modules/ai/lib/sessions";
 import { recoverMission, sameExecution } from "@/modules/ai/lib/missionIdentity";
+import { loadMissionContext } from "@/modules/ai/lib/missionContext";
 import { waitForRecovery } from "@/modules/ai/lib/providerRetry";
 import { beginInference } from "@/modules/ai/lib/inferenceLifecycle";
 import { InferenceTransportError } from "@/modules/ai/lib/inferenceErrors";
@@ -330,6 +331,17 @@ function makeChat(sessionId: string): Chat<UIMessage> {
         owner: { sessionId, workspaceId: session.profile?.workspaceId ?? null },
         originals,
         ready: () => awaitSessionWrites(sessionId),
+        protectedInstructionIds: session.mission?.instructionIds?.filter((id): id is string => id !== null),
+        loadMissionContext: session.mission ? async () => {
+          await flushTodoPersistence();
+          await awaitSessionWrites(sessionId);
+          if (owner()?.run?.state !== "running" || !sameExecution(owner()?.run, run))
+            throw new Error("Conversation execution changed before mission reconstruction.");
+          const result = await loadMissionContext(session, originals);
+          if (owner()?.run?.state !== "running" || !sameExecution(owner()?.run, run))
+            throw new Error("Conversation execution changed during mission reconstruction.");
+          return result;
+        } : undefined,
         prepareCheckpoint: async () => {
           const matches = () => {
             const current = owner()?.run;

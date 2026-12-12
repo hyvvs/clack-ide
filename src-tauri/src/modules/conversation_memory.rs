@@ -26,6 +26,7 @@ pub mod checkpoint;
 pub mod custom_tools;
 pub mod fallback;
 mod mission;
+mod mission_context;
 pub mod peer_ledger;
 pub mod project;
 pub mod reasoning_effort;
@@ -1355,6 +1356,9 @@ pub async fn conversation_session_get(app: tauri::AppHandle, key: String) -> Res
                 .sessions
                 .transcript(&session_path(&app)?, id)
                 .map(Some);
+        }
+        if let Some(id) = key.strip_prefix("mission-context:") {
+            return mission_context::read(&app, id).map(Some);
         }
         app.state::<MemoryState>()
             .sessions
