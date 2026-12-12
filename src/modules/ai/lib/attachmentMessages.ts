@@ -305,10 +305,15 @@ export class AttachmentCapabilityError extends Error {
 export async function migrateLegacyDataUrlAttachments(
   messages: UIMessage[],
   deps: LegacyMigrationDeps = { storeContent: storeAttachmentContent },
+  protectedIds?: ReadonlySet<string>,
 ): Promise<{ messages: UIMessage[]; changed: boolean }> {
   let changed = false;
   const migrated: UIMessage[] = [];
   for (const message of messages) {
+    if (protectedIds?.has(message.id)) {
+      migrated.push(message);
+      continue;
+    }
     const parts: unknown[] = [];
     for (let index = 0; index < message.parts.length; index += 1) {
       const part = message.parts[index] as {

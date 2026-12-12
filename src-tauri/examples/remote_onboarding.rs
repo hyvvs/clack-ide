@@ -66,6 +66,7 @@ async fn run(app: tauri::AppHandle, root: std::path::PathBuf) -> Result<(), Stri
         "sessions".into(),
         json!([saved]),
         Some(json!([])),
+        None,
     )
     .await?;
     conversation_memory::conversation_source_set(
@@ -73,6 +74,7 @@ async fn run(app: tauri::AppHandle, root: std::path::PathBuf) -> Result<(), Stri
         app.state::<conversation_memory::MemoryState>(),
         "messages:remote-lifecycle-saved-chat".into(),
         history.clone(),
+        None,
         None,
     )
     .await?;

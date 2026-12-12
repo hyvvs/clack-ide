@@ -244,6 +244,7 @@ export function answerParts(message: UIMessage): UIMessage["parts"] {
 }
 export function recoverAnswerMessages(messages: UIMessage[]): UIMessage[] {
   return messages.map((message) => {
+    if (message.role !== "assistant") return message;
     const answer = readAnswer(message);
     if (
       !answer ||

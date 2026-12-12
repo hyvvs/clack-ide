@@ -1609,9 +1609,13 @@ pub async fn conversation_source_set(
     key: String,
     value: Value,
     expected: Option<Value>,
+    admission: Option<mission::AdmissionSource>,
 ) -> Result<()> {
     let state = state.inner().clone();
     blocking(move || {
+        if key != "sessions" && admission.is_some() {
+            return Err("mission_instruction_source_mismatch".into());
+        }
         if let Some(scope) = todo_ledger::Scope::parse(&key)? {
             // Same lock order as metadata admissions and native session deletion.
             let _metadata = state.metadata.lock().map_err(|e| e.to_string())?;
@@ -1703,11 +1707,14 @@ pub async fn conversation_source_set(
             }
         }
         if key == "sessions" {
-            state.sessions.compare_sessions(
-                &path,
-                expected.as_ref().ok_or("session_source_expected_missing")?,
-                value,
-            )?;
+            let expected = expected.as_ref().ok_or("session_source_expected_missing")?;
+            if let Some(source) = admission.as_ref() {
+                state
+                    .sessions
+                    .admit_session(&path, expected, value, source)?;
+            } else {
+                state.sessions.compare_sessions(&path, expected, value)?;
+            }
         } else {
             state.sessions.set(&path, &key, Some(value))?;
         }

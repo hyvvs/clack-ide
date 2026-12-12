@@ -246,6 +246,7 @@ type StoreState = {
       mutationMode?: "read-only" | "shared-write" | "isolated-worktree";
       workspaceEnvironment?: WorkspaceEnv;
       missionIntent?: MissionIntent;
+      instruction?: UIMessage;
     },
   ) => { ok: true } | { ok: false; reason: string };
   startRunBatch: (id: string) => { isLogicalContinuation: boolean };
@@ -360,6 +361,7 @@ export function isModelSelectionLocked(
   return (
     !session ||
     pendingEffortWrites.has(sessionId) ||
+    pendingInstructionCommits.has(sessionId) ||
     session.run?.state === "running" ||
     sessionInference(sessionId) !== null ||
     status === "submitted" ||
@@ -395,6 +397,9 @@ export function touchChat(id: string, c: Chat<UIMessage>) {
 export const seedMessages = new Map<string, UIMessage[]>();
 const runLoopTrackers = new Map<string, RunLoopTracker>();
 const runAdmissions = new Map<string, { startedAt: number; ready: Promise<void> }>();
+// An acknowledged original must reach the Chat even if Stop wins while
+// metadata or Todo preparation is pending. This fence survives finishRun.
+const pendingInstructionCommits = new Map<string, Promise<void>>();
 
 /** A native live run loaded by a renderer is observational, not owned. */
 export function isObservedRun(id: string): boolean {
@@ -434,7 +439,15 @@ function flushPersistEntry(id: string) {
   if (isObservedRun(id)) return;
   const current = chats.get(id)?.messages;
   if (current && current !== entry.latest) return;
-  void saveMessages(id, entry.latest);
+  if (!hasCurrentInstruction(id, entry.latest)) return;
+  void saveMessages(id, entry.latest).catch(console.error);
+}
+
+function hasCurrentInstruction(id: string, messages: UIMessage[]): boolean {
+  const mission = useChatStore.getState().sessions.find((session) => session.id === id)?.mission;
+  const ids = mission?.instructionIds;
+  const instruction = ids?.[ids.length - 1];
+  return !instruction || messages.some((message) => message.id === instruction);
 }
 
 export function flushPersist(id?: string): void {
@@ -731,7 +744,7 @@ export const useChatStore = create<StoreState>((set, get) => ({
     let admission: ReturnType<typeof admitMission>;
     try {
       admission = admitMission(session.mission, session.missionHistory ?? [],
-        options?.missionIntent ?? { kind: "new" }, now);
+        options?.missionIntent ?? { kind: "new" }, now, options?.instruction?.id);
     } catch (error) {
       return { ok: false, reason: String(error) };
     }
@@ -862,6 +875,9 @@ export const useChatStore = create<StoreState>((set, get) => ({
           }
         : session,
     );
+    // Drain the preceding SDK tail before admitting the next instruction.
+    // saveSessionsList captures that queued transcript acknowledgement.
+    if (options?.instruction) flushPersistEntry(id);
     const runtime = get().runtimeBySession[id] ?? IDLE_META;
     set((state) => ({
       sessions: next,
@@ -879,7 +895,26 @@ export const useChatStore = create<StoreState>((set, get) => ({
       },
     }));
     runLoopTrackers.set(id, createRunLoopTracker());
-    const ready = Promise.resolve(saveSessionsList(next, previous)).then(async () => {
+    const instruction = options?.instruction;
+    const committed = Promise.resolve(instruction
+      ? saveSessionsList(next, previous, { sessionId: id, message: instruction })
+      : saveSessionsList(next, previous)).then(() => {
+      if (!instruction) return;
+      const current = get().sessions.find((item) => item.id === id)?.run;
+      const chat = chats.get(id);
+      if (current?.startedAt === now && current.missionId === admission.mission.id &&
+          current.executionGeneration === admission.mission.generation && chat &&
+          !chat.messages.some((message) => message.id === instruction.id)) {
+        chat.messages = [...chat.messages, instruction];
+      }
+    });
+    if (instruction) {
+      pendingInstructionCommits.set(id, committed);
+      void committed.finally(() => {
+        if (pendingInstructionCommits.get(id) === committed) pendingInstructionCommits.delete(id);
+      }).catch(() => undefined);
+    }
+    const ready = committed.then(async () => {
       const ownerCurrent = () => {
         const run = get().sessions.find((item) => item.id === id)?.run;
         return run?.state === "running" && run.startedAt === now &&
@@ -1485,6 +1520,7 @@ export const useChatStore = create<StoreState>((set, get) => ({
 
   persistMessages: (id, messages) => {
     if (isObservedRun(id)) return;
+    if (!hasCurrentInstruction(id, messages)) return;
     const current = chats.get(id)?.messages;
     if (current && current !== messages) return;
     // Debounce the message-blob write so streaming doesn't pound the store.
@@ -1497,7 +1533,8 @@ export const useChatStore = create<StoreState>((set, get) => ({
       if (isObservedRun(id)) return;
       const current = chats.get(id)?.messages;
       if (current && current !== entry.latest) return;
-      void saveMessages(id, entry.latest);
+      if (!hasCurrentInstruction(id, entry.latest)) return;
+      void saveMessages(id, entry.latest).catch(console.error);
     }, PERSIST_DEBOUNCE_MS);
     pendingPersist.set(id, { latest: messages, timer });
 
@@ -1658,6 +1695,7 @@ export async function cancelRun(
 ): Promise<void> {
   if (isObservedRun(id)) return;
   const state = useChatStore.getState();
+  const instructionCommit = pendingInstructionCommits.get(id);
   state.recordRunStop(id, cause);
   const chat = chats.get(id);
   const pending = state.pendingApprovalsBySession[id] ?? [];
@@ -1675,6 +1713,11 @@ export async function cancelRun(
   }
   await chat?.stop();
   await draining;
+  // Do not publish a pre-admission transcript after the native transaction,
+  // or publish any optimistic original if the commit was not acknowledged.
+  if (instructionCommit) {
+    try { await instructionCommit; } catch { return; }
+  }
   const latest = useChatStore.getState();
   if (latest.sessions.find((s) => s.id === id)?.run !== stoppedRun) return;
   if (latest.activeSessionId === id) usePlanStore.getState().disable();
@@ -1713,6 +1756,7 @@ export async function interruptAllRunsForShutdown(): Promise<void> {
       const draining = cancelSessionInference(id, { source: "host-shutdown", reason: "host-shutdown" });
       await chats.get(id)?.stop();
       await draining;
+      await pendingInstructionCommits.get(id);
       const chat = chats.get(id);
       if (chat?.messages) await persistCompactionSource(id, chat.messages);
       else flushPersist(id);

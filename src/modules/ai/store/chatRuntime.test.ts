@@ -1214,7 +1214,8 @@ describe("sendMessageToSession", () => {
 
   it("sends to the existing conversation without opening the transcript", async () => {
     const sendMessage = vi.fn().mockResolvedValue(undefined);
-    chats.set(SESSION_ID, { sendMessage } as unknown as Chat<UIMessage>);
+    const chat = { sendMessage, messages: [] as UIMessage[] };
+    chats.set(SESSION_ID, chat as unknown as Chat<UIMessage>);
     useChatStore.setState({
       activeSessionId: SESSION_ID,
       mini: { open: false, minimized: false },
@@ -1233,9 +1234,55 @@ describe("sendMessageToSession", () => {
     await sendMessageToSession(SESSION_ID, message);
 
     expect(sendMessage).toHaveBeenCalledOnce();
-    expect(sendMessage).toHaveBeenCalledWith(message);
+    expect(sendMessage).toHaveBeenCalledWith();
+    const sent = chat.messages[0];
+    expect(sent).toMatchObject(message);
+    expect(sent.id).toEqual(expect.any(String));
+    expect(saveSessionsList).toHaveBeenCalledWith(
+      expect.arrayContaining([expect.objectContaining({ mission: expect.objectContaining({ instructionIds: [sent.id] }) })]),
+      expect.any(Array),
+      { sessionId: SESSION_ID, message: sent },
+    );
     expect(useChatStore.getState().activeSessionId).toBe(SESSION_ID);
     expect(useChatStore.getState().mini.open).toBe(false);
+  });
+
+  it("does not dispatch or publish an instruction before its durable acknowledgement, even when Stop wins", async () => {
+    let release!: () => void;
+    vi.mocked(saveSessionsList).mockReturnValueOnce(new Promise<void>((resolve) => { release = resolve; }));
+    const chat = { messages: [] as UIMessage[], sendMessage: vi.fn().mockResolvedValue(undefined), stop: vi.fn().mockResolvedValue(undefined) };
+    chats.set(SESSION_ID, chat as unknown as Chat<UIMessage>);
+    useChatStore.setState({
+      sessions: [sessionMeta()],
+      apiKeys: { ...ORIGINAL_API_KEYS, openai: "test-key" },
+    });
+    vi.mocked(saveMessages).mockClear();
+    const sending = sendMessageToSession(SESSION_ID, { text: "Retain the accepted objective" });
+    const rejected = expect(sending).rejects.toThrow();
+    expect(chat.messages).toEqual([]);
+    expect(chat.sendMessage).not.toHaveBeenCalled();
+    const stopping = cancelRun(SESSION_ID);
+    release();
+    await Promise.all([stopping, rejected]);
+    expect(chat.sendMessage).not.toHaveBeenCalled();
+    expect(chat.messages).toHaveLength(1);
+    expect(chat.messages[0].parts).toEqual([{ type: "text", text: "Retain the accepted objective" }]);
+    expect(useChatStore.getState().sessions[0].mission?.instructionIds).toEqual([chat.messages[0].id]);
+    expect(useChatStore.getState().sessions[0].run?.state).toBe("cancelled");
+    expect(saveMessages).toHaveBeenCalledWith(SESSION_ID, chat.messages);
+  });
+
+  it("does not publish an optimistic original or dispatch after a rejected admission", async () => {
+    vi.mocked(saveSessionsList).mockRejectedValueOnce(new Error("disk full"));
+    const chat = { messages: [] as UIMessage[], sendMessage: vi.fn().mockResolvedValue(undefined) };
+    chats.set(SESSION_ID, chat as unknown as Chat<UIMessage>);
+    useChatStore.setState({
+      sessions: [sessionMeta()],
+      apiKeys: { ...ORIGINAL_API_KEYS, openai: "test-key" },
+    });
+    await expect(sendMessageToSession(SESSION_ID, { text: "Not acknowledged" })).rejects.toThrow("disk full");
+    expect(chat.messages).toEqual([]);
+    expect(chat.sendMessage).not.toHaveBeenCalled();
   });
 
   it("keeps compact submission free of transcript visibility actions", () => {

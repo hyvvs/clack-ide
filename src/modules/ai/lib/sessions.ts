@@ -1,5 +1,5 @@
 import type { UIMessage } from "@ai-sdk/react";
-import type { MissionIdentity } from "./missionIdentity";
+import { boundInstructionIds, type MissionIdentity } from "./missionIdentity";
 import { invoke } from "@tauri-apps/api/core";
 import type { NormalizedAiError } from "@/modules/ai/lib/errors";
 import type { RunBudgetState } from "@/modules/ai/lib/runBudget";
@@ -307,20 +307,34 @@ export async function loadExactStoredMessages(id: string): Promise<UIMessage[] |
 export async function loadMessages(id: string): Promise<UIMessage[] | null> {
   const messages = await loadExactStoredMessages(id);
   if (!messages) return null;
-  const migrated = await migrateLegacyDataUrlAttachments(messages);
+  // Migration is a legacy representation rewrite, not authority to change
+  // a mission-bound original. Only read metadata when legacy files exist.
+  const hasLegacyFiles = messages.some((message) => message.parts.some((part) =>
+    part.type === "file" && part.url.startsWith("data:")));
+  const meta = hasLegacyFiles
+    ? (await invoke<SessionMeta[] | null>("conversation_session_get", { key: KEY_SESSIONS }))
+        ?.find((session) => session.id === id)
+    : undefined;
+  const migrated = await migrateLegacyDataUrlAttachments(messages, undefined,
+    new Set(boundInstructionIds(meta?.mission, meta?.missionHistory)));
   if (migrated.changed) await saveMessages(id, migrated.messages);
   const { recoverAnswerMessages } = await import("@/modules/ai/lib/answerContinuation");
   return recoverAnswerMessages(migrated.messages);
 }
 
-export function saveSessionsList(sessions: SessionMeta[], expected: SessionMeta[]): Promise<void> {
+export function saveSessionsList(sessions: SessionMeta[], expected: SessionMeta[],
+  admission?: { sessionId: string; message: UIMessage }): Promise<void> {
   // Capture the caller's actual pre-mutation source, not a later observation
   // of native state. Both values are frozen at enqueue, not dispatch time.
   const value = structuredClone(sessions);
   const base = structuredClone(expected);
+  const source = admission && structuredClone(admission);
+  const precedingMessages = source && sourceWrites.get(messagesKey(source.sessionId));
   return writeSource(KEY_SESSIONS, async () => {
     try {
-      await invoke("conversation_source_set", { key: KEY_SESSIONS, value, expected: base });
+      await precedingMessages;
+      await invoke("conversation_source_set", { key: KEY_SESSIONS, value, expected: base,
+        ...(source ? { admission: source } : {}) });
       metadataWriteFailure = undefined;
     } catch (error) {
       metadataWriteFailure = new Error(`Session metadata was not acknowledged: ${String(error)}`);

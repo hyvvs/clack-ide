@@ -22,6 +22,7 @@ import { waitForRecovery } from "@/modules/ai/lib/providerRetry";
 import { beginInference } from "@/modules/ai/lib/inferenceLifecycle";
 import { InferenceTransportError } from "@/modules/ai/lib/inferenceErrors";
 import {
+  convertFileListToFileUIParts,
   type ChatTransport,
   lastAssistantMessageIsCompleteWithApprovalResponses,
 } from "ai";
@@ -134,10 +135,13 @@ export async function sendPeerCommunicationToSession(
     throw new Error(
       "Resolve pending tool approvals before continuing this task.",
     );
-  if (previous.state !== "running") {
+  const instruction: UIMessage = { id: crypto.randomUUID(), role: "user", parts: [{ type: "text", text }] };
+  const newAdmission = previous.state !== "running";
+  if (newAdmission) {
     if (!replyOnly) throw new Error("The child run is no longer active.");
     const started = state.beginRun(sessionId, undefined, {
       mutationMode: "read-only",
+      instruction,
       ...(session?.mission ? { missionIntent: { kind: "follow-up" as const,
         id: session.mission.id, revision: session.mission.revision } } : {}),
     });
@@ -171,7 +175,11 @@ export async function sendPeerCommunicationToSession(
     const current = useChatStore.getState().sessions.find((item) => item.id === sessionId)?.run;
     if (current?.state !== "running" || !sameExecution(current, admitted))
       throw new Error("The communication recipient changed before dispatch.");
-    await chat.sendMessage({ role: "user", parts: [{ type: "text", text }] });
+    if (newAdmission) {
+      if (chat.messages[chat.messages.length - 1]?.id !== instruction.id)
+        throw new Error("Committed peer instruction is missing from the current chat.");
+      await chat.sendMessage();
+    } else await chat.sendMessage(instruction);
     if (chat.error) throw chat.error;
   } finally {
     if (replyOnly) peerReplySessions.delete(sessionId);
@@ -1006,6 +1014,26 @@ export function getOrCreateChat(sessionId: string): Chat<UIMessage> {
 
 export type SessionChatMessage = Parameters<Chat<UIMessage>["sendMessage"]>[0];
 
+/** Normalize once before admission; the SDK receives the same original ID and
+ * parts as the native transaction, including attachments and metadata. */
+function admissionMessage(message: SessionChatMessage): UIMessage | Promise<UIMessage> {
+  if (!message || message.messageId != null)
+    throw new Error("Mission admission requires a new user instruction.");
+  if ("text" in message || "files" in message) {
+    const text = "text" in message && message.text != null
+      ? [{ type: "text" as const, text: message.text }] : [];
+    const id = crypto.randomUUID();
+    const metadata = message.metadata;
+    const make = (files: UIMessage["parts"]): UIMessage =>
+      ({ id, role: "user", metadata, parts: [...files, ...text] });
+    if (!message.files || Array.isArray(message.files)) return make(message.files ?? []);
+    return convertFileListToFileUIParts(message.files).then(make);
+  }
+  if (message.role && message.role !== "user")
+    throw new Error("Mission admission requires a user instruction.");
+  return { ...message, id: message.id ?? crypto.randomUUID(), role: "user" };
+}
+
 export function shouldAutomaticallySendSession(
   sessionId: string,
   messages: UIMessage[],
@@ -1049,6 +1077,10 @@ export async function sendMessageToSession(
     missionIntent?: import("@/modules/ai/lib/missionIdentity").MissionIntent;
   },
 ): Promise<void> {
+  const normalized = admissionMessage(message);
+  const instruction = structuredClone(normalized instanceof Promise ? await normalized : normalized);
+  if (!chats.has(sessionId) && !seedMessages.has(sessionId)) await prepareSessionChat(sessionId);
+  const chat = getOrCreateChat(sessionId);
   const store = useChatStore.getState();
   const profileModel = store.sessions.find(
     (session) => session.id === sessionId,
@@ -1056,10 +1088,12 @@ export async function sendMessageToSession(
   if (!profileModel || !hasKeyForModel(profileModel)) {
     throw new Error("This chat's model is unavailable or not configured.");
   }
+  if (chat.messages.some((item) => item.id === instruction.id))
+    throw new Error("This mission instruction already exists in the chat.");
   const started = store.beginRun(
     sessionId,
-    commandNameFromMessage(message),
-    options,
+    commandNameFromMessage(instruction),
+    { ...options, instruction },
   );
   if (!started.ok) throw new Error(started.reason);
   const admitted = useChatStore
@@ -1076,8 +1110,9 @@ export async function sendMessageToSession(
     if (!admitted) throw new Error("Missing admitted mission run.");
     await awaitRunAdmission(sessionId, admitted.startedAt);
     if (!ownerCurrent()) throw new Error("Mission run changed before submission.");
-    const chat = getOrCreateChat(sessionId);
-    await chat.sendMessage(message);
+    if (chat.messages[chat.messages.length - 1]?.id !== instruction.id)
+      throw new Error("Committed mission instruction is missing from the current chat.");
+    await chat.sendMessage();
     // SDK sendMessage settles after onError; a peer refusal must not become a completed task.
     if (options?.peerTaskId && chat.error) throw chat.error;
   } catch (error) {

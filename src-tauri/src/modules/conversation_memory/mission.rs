@@ -16,6 +16,8 @@ struct Mission {
     generation: u64,
     run_starts: Vec<u64>,
     #[serde(default)]
+    instruction_ids: Vec<Option<String>>,
+    #[serde(default)]
     recovery_starts: Vec<u64>,
 }
 
@@ -55,12 +57,20 @@ fn lineage(meta: &Value) -> Result<Option<(Mission, Vec<Mission>)>> {
     let mut generation = 0u64;
     let mut previous_start = None;
     let mut ids = BTreeSet::new();
+    let mut instruction_ids = BTreeSet::new();
     for record in history.iter().chain(std::iter::once(&mission)) {
         if !uuid_identity(&record.id)
             || !ids.insert(&record.id)
             || record.run_starts.is_empty()
             || record.run_starts.len() > LIMIT
             || record.revision != record.run_starts.len() as u64
+            || (!record.instruction_ids.is_empty()
+                && record.instruction_ids.len() != record.run_starts.len())
+            || record
+                .instruction_ids
+                .iter()
+                .flatten()
+                .any(|id| super::valid_id(id).is_err() || !instruction_ids.insert(id))
             || record.recovery_starts.len() > record.run_starts.len()
             || record
                 .recovery_starts
@@ -215,6 +225,13 @@ pub(super) fn guard_updates(old: &[Value], next: &[Value]) -> Result<()> {
                     || mission.run_starts.len() != previous_mission.run_starts.len() + 1
                     || !mission.run_starts.starts_with(&previous_mission.run_starts)
                     || mission.recovery_starts != previous_mission.recovery_starts
+                    || (0..previous_mission.run_starts.len()).any(|index| {
+                        mission.instruction_ids.get(index).and_then(Option::as_ref)
+                            != previous_mission
+                                .instruction_ids
+                                .get(index)
+                                .and_then(Option::as_ref)
+                    })
                 {
                     return Err("mission_follow_up_lineage_invalid".into());
                 }
@@ -244,6 +261,102 @@ pub(super) fn guard_updates(old: &[Value], next: &[Value]) -> Result<()> {
         {
             return Err("mission_initial_admission_invalid".into());
         }
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AdmissionSource {
+    pub session_id: String,
+    pub message: Value,
+}
+
+/// Called inside the same SessionFile transaction as the metadata CAS.
+/// A recovery does not create another accepted instruction.
+pub(super) fn admission_source(
+    old: &[Value],
+    next: &[Value],
+    source: Option<&AdmissionSource>,
+) -> Result<()> {
+    let mut required = None;
+    for entry in next {
+        let prior = old.iter().find(|value| value["id"] == entry["id"]);
+        if prior.is_some_and(|prior| prior["run"]["startedAt"] == entry["run"]["startedAt"]) {
+            continue;
+        }
+        let Some((mission, _)) = lineage(entry)? else {
+            continue;
+        };
+        let id = mission
+            .instruction_ids
+            .last()
+            .and_then(Option::as_deref)
+            .ok_or("mission_instruction_required")?;
+        if required
+            .replace((
+                entry["id"].as_str().ok_or("memory_invalid_session")?,
+                id.to_owned(),
+            ))
+            .is_some()
+        {
+            return Err("mission_multiple_admissions".into());
+        }
+    }
+    match (required, source) {
+        (None, None) => Ok(()),
+        (Some((session, id)), Some(source))
+            if source.session_id == session
+                && source.message["id"].as_str() == Some(id.as_str())
+                && source.message["role"] == "user"
+                && source.message["parts"]
+                    .as_array()
+                    .is_some_and(|parts| !parts.is_empty()) =>
+        {
+            Ok(())
+        }
+        _ => Err("mission_instruction_source_mismatch".into()),
+    }
+}
+
+/// Accepted instructions cannot be removed, duplicated, reordered or edited
+/// by a later full transcript replacement, including a stale renderer write.
+pub(super) fn guard_transcript(meta: &Value, old: &Value, next: &Value) -> Result<()> {
+    let Some((mission, history)) = lineage(meta)? else {
+        return Ok(());
+    };
+    let ids: Vec<_> = history
+        .iter()
+        .chain(std::iter::once(&mission))
+        .flat_map(|record| record.instruction_ids.iter().flatten())
+        .collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let id_set: BTreeSet<_> = ids.iter().map(|id| id.as_str()).collect();
+    fn select<'a>(
+        messages: &'a Value,
+        ids: &[&String],
+        id_set: &BTreeSet<&str>,
+    ) -> Result<Vec<&'a Value>> {
+        let messages = messages
+            .as_array()
+            .ok_or("mission_instruction_transcript_invalid")?;
+        let selected: Vec<_> = messages
+            .iter()
+            .filter(|message| message["id"].as_str().is_some_and(|id| id_set.contains(id)))
+            .collect();
+        if selected.len() != ids.len()
+            || selected.iter().zip(ids).any(|(message, id)| {
+                message["id"].as_str() != Some(id.as_str()) || message["role"] != "user"
+            })
+        {
+            return Err("mission_instruction_source_missing_or_reordered".into());
+        }
+        Ok(selected)
+    }
+    if select(old, &ids, &id_set)? != select(next, &ids, &id_set)? {
+        return Err("mission_instruction_source_changed".into());
     }
     Ok(())
 }
@@ -288,6 +401,56 @@ mod tests {
         let mut stale = next.clone();
         stale["run"]["executionGeneration"] = 2.into();
         assert!(guard_updates(&[next], &[stale]).is_err());
+    }
+
+    #[test]
+    fn instruction_binding_is_append_only_and_legacy_sources_are_not_invented() {
+        let legacy = session("chat", A, &[10], 1, json!([]), "completed");
+        let mut follow = session("chat", A, &[10, 20], 2, json!([]), "running");
+        follow["mission"]["instructionIds"] = json!([null, "new"]);
+        let source = AdmissionSource {
+            session_id: "chat".into(),
+            message: json!({"id":"new","role":"user","parts":[{"type":"text","text":"Follow up"}]}),
+        };
+        guard_updates(std::slice::from_ref(&legacy), std::slice::from_ref(&follow)).unwrap();
+        admission_source(
+            std::slice::from_ref(&legacy),
+            std::slice::from_ref(&follow),
+            Some(&source),
+        )
+        .unwrap();
+        assert!(admission_source(
+            std::slice::from_ref(&legacy),
+            std::slice::from_ref(&follow),
+            None
+        )
+        .is_err());
+        let mut forged = follow.clone();
+        forged["mission"]["instructionIds"][0] = json!("invented");
+        assert!(guard_updates(std::slice::from_ref(&legacy), &[forged]).is_err());
+        let mut ended = follow.clone();
+        ended["run"]["state"] = json!("interrupted");
+        let mut retry = follow.clone();
+        retry["mission"]["generation"] = 3.into();
+        retry["mission"]["recoveryStarts"] = json!([20]);
+        retry["run"]["executionGeneration"] = 3.into();
+        retry["run"]["recoveryAttempts"] = 1.into();
+        guard_updates(std::slice::from_ref(&ended), std::slice::from_ref(&retry)).unwrap();
+        admission_source(
+            std::slice::from_ref(&ended),
+            std::slice::from_ref(&retry),
+            None,
+        )
+        .unwrap();
+        assert!(admission_source(&[ended], &[retry], Some(&source)).is_err());
+        follow["run"]["state"] = json!("completed");
+        let mut new = session("chat", B, &[30], 3, json!([follow["mission"]]), "running");
+        new["mission"]["instructionIds"] = json!(["second"]);
+        guard_updates(&[follow], std::slice::from_ref(&new)).unwrap();
+        let originals = json!([source.message, {"id":"second","role":"user","parts":[{"type":"text","text":"Another objective"}]}]);
+        guard_transcript(&new, &originals, &originals).unwrap();
+        assert!(guard_transcript(&new, &originals, &json!([originals[1], originals[0]])).is_err());
+        assert!(guard_transcript(&new, &originals, &json!([originals[1]])).is_err());
     }
 
     #[test]

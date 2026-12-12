@@ -1,4 +1,4 @@
-use super::{atomic_write, validate_session_entries, Result};
+use super::{atomic_write, mission, validate_session_entries, Result};
 use serde_json::{Map, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -183,11 +183,32 @@ impl SessionFile {
         self.compare_sessions_with(path, expected, next, atomic_write)
     }
 
+    pub(super) fn admit_session(
+        &self,
+        path: &Path,
+        expected: &Value,
+        next: Value,
+        source: &mission::AdmissionSource,
+    ) -> Result<()> {
+        self.compare_sessions_and_instruction_with(path, expected, next, Some(source), atomic_write)
+    }
+
     fn compare_sessions_with(
         &self,
         path: &Path,
         expected: &Value,
         next: Value,
+        persist: impl FnOnce(&Path, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        self.compare_sessions_and_instruction_with(path, expected, next, None, persist)
+    }
+
+    fn compare_sessions_and_instruction_with(
+        &self,
+        path: &Path,
+        expected: &Value,
+        next: Value,
+        source: Option<&mission::AdmissionSource>,
         persist: impl FnOnce(&Path, &[u8]) -> Result<()>,
     ) -> Result<()> {
         let mut cache = self.0.lock().map_err(|e| e.to_string())?;
@@ -199,7 +220,33 @@ impl SessionFile {
         if current.get("sessions").unwrap_or(&empty) != expected {
             return Err("session_source_stale: reload before changing session metadata".into());
         }
+        let old_entries = expected.as_array().ok_or("memory_invalid_sessions")?;
+        let new_entries = next.as_array().ok_or("memory_invalid_sessions")?;
+        mission::admission_source(old_entries, new_entries, source)?;
         let mut candidate = current.clone();
+        if let Some(source) = source {
+            let key = format!("messages:{}", source.session_id);
+            let messages = candidate
+                .entry(key)
+                .or_insert_with(|| serde_json::json!([]));
+            let entries = messages
+                .as_array_mut()
+                .ok_or("mission_instruction_transcript_invalid")?;
+            if entries
+                .iter()
+                .any(|message| message["id"] == source.message["id"])
+            {
+                return Err("mission_instruction_source_duplicate".into());
+            }
+            entries.push(source.message.clone());
+            let meta = new_entries
+                .iter()
+                .find(|meta| meta["id"].as_str() == Some(source.session_id.as_str()))
+                .ok_or("mission_instruction_session_missing")?;
+            // Validate every bound original (including historical objectives)
+            // before acknowledging another instruction.
+            mission::guard_transcript(meta, messages, messages)?;
+        }
         candidate.insert("sessions".into(), next);
         let bytes = serde_json::to_vec(&candidate).map_err(|e| e.to_string())?;
         if let Err(error) = persist(path, &bytes) {
@@ -232,6 +279,22 @@ impl SessionFile {
     ) -> Result<()> {
         self.with_cache(path, |cache| {
             let previous = cache.get(key).cloned();
+            if let Some(id) = key.strip_prefix("messages:") {
+                if let Some(meta) =
+                    cache
+                        .get("sessions")
+                        .and_then(Value::as_array)
+                        .and_then(|sessions| {
+                            sessions.iter().find(|meta| meta["id"].as_str() == Some(id))
+                        })
+                {
+                    mission::guard_transcript(
+                        meta,
+                        previous.as_ref().unwrap_or(&Value::Null),
+                        value.as_ref().unwrap_or(&Value::Null),
+                    )?;
+                }
+            }
             if value == previous {
                 return Ok(());
             }
@@ -274,6 +337,139 @@ impl SessionFile {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn bound_mission(start: u64, message: &str) -> Value {
+        json!([{"id":"a","mission":{"id":"11111111-1111-4111-8111-111111111111",
+            "revision":1,"generation":1,"runStarts":[start],"instructionIds":[message]},
+            "missionHistory":[],"run":{"state":"running","startedAt":start,
+            "missionId":"11111111-1111-4111-8111-111111111111","missionRevision":1,"executionGeneration":1}}])
+    }
+
+    fn instruction(id: &str, text: &str) -> mission::AdmissionSource {
+        mission::AdmissionSource {
+            session_id: "a".into(),
+            message: json!({"id":id,"role":"user","parts":[{"type":"text","text":text}]}),
+        }
+    }
+
+    #[test]
+    fn mission_admission_and_original_instruction_are_one_durable_commit() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sessions.json");
+        let store = SessionFile::default();
+        let base = json!([{"id":"a"}]);
+        let old = json!([{"id":"old","role":"user","parts":[{"type":"text","text":"historical"}]}]);
+        store
+            .compare_sessions(&path, &json!([]), base.clone())
+            .unwrap();
+        store.set(&path, "messages:a", Some(old.clone())).unwrap();
+        let next = bound_mission(10, "new");
+        let source = instruction("new", "accepted objective");
+        assert!(store.compare_sessions(&path, &base, next.clone()).is_err());
+        assert!(store
+            .admit_session(&path, &base, next.clone(), &instruction("wrong", "wrong"))
+            .is_err());
+        assert!(store
+            .compare_sessions_and_instruction_with(
+                &path,
+                &base,
+                next.clone(),
+                Some(&source),
+                |_, _| Err("disk full".into())
+            )
+            .is_err());
+        let reopened = SessionFile::default();
+        assert_eq!(reopened.get(&path, "sessions").unwrap(), Some(base.clone()));
+        assert_eq!(
+            reopened.get(&path, "messages:a").unwrap(),
+            Some(old.clone())
+        );
+        assert!(store
+            .compare_sessions_and_instruction_with(
+                &path,
+                &base,
+                next.clone(),
+                Some(&source),
+                |path, bytes| {
+                    atomic_write(path, bytes)?;
+                    Err("post-replace failure".into())
+                }
+            )
+            .is_err());
+        let reopened = SessionFile::default();
+        assert_eq!(reopened.get(&path, "sessions").unwrap(), Some(next.clone()));
+        let originals = json!([old[0], source.message]);
+        assert_eq!(
+            reopened.get(&path, "messages:a").unwrap(),
+            Some(originals.clone())
+        );
+        assert!(store.admit_session(&path, &base, next, &source).is_err());
+        // A stale renderer, an edit of an accepted instruction, and a duplicate
+        // cannot overwrite the only original after the admission commits.
+        assert!(store.set(&path, "messages:a", Some(old)).is_err());
+        assert!(store
+            .set(
+                &path,
+                "messages:a",
+                Some(json!([instruction("new", "rewritten").message]))
+            )
+            .is_err());
+        assert!(store
+            .set(
+                &path,
+                "messages:a",
+                Some(json!([source.message, source.message]))
+            )
+            .is_err());
+        assert_eq!(
+            store.get(&path, "messages:a").unwrap(),
+            Some(originals.clone())
+        );
+        reopened.recover_startup(&path, 20).unwrap();
+        assert_eq!(
+            reopened.get(&path, "sessions").unwrap().unwrap()[0]["run"]["state"],
+            "interrupted"
+        );
+        assert_eq!(reopened.get(&path, "messages:a").unwrap(), Some(originals));
+    }
+
+    #[test]
+    fn concurrent_mission_admissions_cannot_mix_metadata_and_instructions() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sessions.json");
+        let store = SessionFile::default();
+        let base = json!([{"id":"a"}]);
+        store
+            .compare_sessions(&path, &json!([]), base.clone())
+            .unwrap();
+        std::thread::scope(|scope| {
+            let a = scope.spawn(|| {
+                store.admit_session(
+                    &path,
+                    &base,
+                    bound_mission(10, "one"),
+                    &instruction("one", "first"),
+                )
+            });
+            let b = scope.spawn(|| {
+                store.admit_session(
+                    &path,
+                    &base,
+                    bound_mission(11, "two"),
+                    &instruction("two", "second"),
+                )
+            });
+            assert_ne!(a.join().unwrap().is_ok(), b.join().unwrap().is_ok());
+        });
+        let reopened = SessionFile::default();
+        let metadata = reopened.get(&path, "sessions").unwrap().unwrap();
+        let messages = reopened.get(&path, "messages:a").unwrap().unwrap();
+        assert_eq!(messages.as_array().unwrap().len(), 1);
+        assert_eq!(
+            metadata[0]["mission"]["instructionIds"][0],
+            messages[0]["id"]
+        );
+    }
 
     #[test]
     fn another_native_owner_cannot_recover_a_live_profile() {

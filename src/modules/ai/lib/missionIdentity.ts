@@ -5,9 +5,17 @@ export type MissionIdentity = {
   revision: number;
   generation: number;
   runStarts: number[];
+  /** Exact original user-message IDs, aligned to admission revisions.
+   * Null denotes an older admission whose source was never recorded. */
+  instructionIds?: (string | null)[];
   /** One explicit recovery per logical run. Omitted on pre-upgrade records. */
   recoveryStarts?: number[];
 };
+
+export function boundInstructionIds(current: MissionIdentity | undefined, history: readonly MissionIdentity[] = []): string[] {
+  return [...history, ...(current ? [current] : [])].flatMap((record) =>
+    (record.instructionIds ?? []).filter((id): id is string => id !== null));
+}
 
 type ExecutionIdentity = {
   startedAt: number;
@@ -49,6 +57,7 @@ export function admitMission(
   history: readonly MissionIdentity[],
   intent: MissionIntent,
   startedAt: number,
+  instructionId?: string,
 ): { mission: MissionIdentity; missionHistory: MissionIdentity[] } {
   const generation = (current?.generation ?? 0) + 1;
   if (!Number.isSafeInteger(generation)) throw new Error("Mission generation exhausted.");
@@ -59,13 +68,17 @@ export function admitMission(
       throw new Error("Mission admission history is full; preserve the current mission before continuing.");
     return {
       mission: { ...current, revision: current.revision + 1, generation,
-        runStarts: [...current.runStarts, startedAt] },
+        runStarts: [...current.runStarts, startedAt],
+        ...(instructionId ? { instructionIds: [
+          ...(current.instructionIds ?? current.runStarts.map(() => null)), instructionId,
+        ] } : {}) },
       missionHistory: [...history],
     };
   }
   if (history.length >= 128) throw new Error("Mission history is full; create a new chat.");
   return {
-    mission: { id: crypto.randomUUID(), revision: 1, generation, runStarts: [startedAt] },
+    mission: { id: crypto.randomUUID(), revision: 1, generation, runStarts: [startedAt],
+      ...(instructionId ? { instructionIds: [instructionId] } : {}) },
     missionHistory: current ? [...history, current] : [...history],
   };
 }

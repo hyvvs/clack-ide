@@ -237,6 +237,24 @@ describe("existing session persistence integration", () => {
     });
   });
 
+  it("queues atomic admission behind the preceding transcript and freezes its original", async () => {
+    let release!: () => void;
+    mocks.invoke.mockImplementationOnce(() => new Promise<void>((resolve) => { release = resolve; }));
+    const prior = [{ id: "admission", title: "Original", createdAt: 1, updatedAt: 1 }];
+    const next = [{ ...prior[0], updatedAt: 2 }];
+    const original: UIMessage = { id: "new", role: "user", parts: [{ type: "text", text: "Accepted objective" }] };
+    const preceding = saveMessages("admission", [message]);
+    const committing = saveSessionsList(next, prior, { sessionId: "admission", message: original });
+    original.parts = [{ type: "text", text: "Late mutation" }];
+    await vi.waitFor(() => expect(mocks.invoke).toHaveBeenCalledTimes(1));
+    release();
+    await Promise.all([preceding, committing]);
+    expect(mocks.invoke).toHaveBeenNthCalledWith(2, "conversation_source_set", {
+      key: "sessions", value: next, expected: prior,
+      admission: { sessionId: "admission", message: { ...original, parts: [{ type: "text", text: "Accepted objective" }] } },
+    });
+  });
+
   it("keeps same-chat write order while unrelated chats persist independently", async () => {
     let release: () => void = () => undefined;
     mocks.invoke.mockImplementationOnce(
@@ -279,6 +297,17 @@ describe("existing session persistence integration", () => {
     expect(mocks.invoke.mock.invocationCallOrder[0]).toBeLessThan(
       mocks.reconcile.mock.invocationCallOrder[0],
     );
+  });
+
+  it("does not migrate a file part inside a mission-bound original", async () => {
+    const original: UIMessage = { id: "bound", role: "user", parts: [{ type: "file", mediaType: "text/plain", url: "data:text/plain;base64,SGVsbG8=" }] };
+    mocks.get.mockResolvedValueOnce([original]).mockResolvedValueOnce([
+      { id: "chat-a", mission: { instructionIds: ["bound"] } },
+    ]);
+    expect(await loadMessages("chat-a")).toEqual([original]);
+    expect(mocks.invoke.mock.calls.map(([command]) => command)).toEqual([
+      "conversation_session_get", "conversation_session_get",
+    ]);
   });
 
   it("loads legacy sessions without creating memory or changing original messages", async () => {
