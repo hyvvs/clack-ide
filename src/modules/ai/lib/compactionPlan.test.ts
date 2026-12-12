@@ -107,6 +107,76 @@ function plan(
 }
 
 describe("compaction source/tool boundaries", () => {
+  it("retains previous acknowledged Todo requirements omitted from a later durable plan update", () => {
+    const makePlan = (callId: string, todoId: string): ModelMessage[] => [
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: callId, toolName: "todo_write",
+        input: { todos: [{ id: todoId, title: `Required ${todoId}`, status: "pending" }] } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: callId, toolName: "todo_write",
+        output: { type: "json", value: { ok: true, count: 1 } } }] },
+    ];
+    const original = unit("mission", "user", "Keep all requirements, including the omitted earlier Todo.");
+    const first = makePlan("accepted-one", "must-retain");
+    const second = makePlan("accepted-two", "new-requirement");
+    const projected = planCompaction({ units: [original], extra: [...first, ...second],
+      limits: { deployed: 65536, outputReserve: 1024 }, system: [], tools: [] });
+    expect(JSON.stringify(projected.messages)).toContain("must-retain");
+    expect(JSON.stringify(projected.messages)).toContain("accepted-one");
+
+    const carried = makePlan("accepted-two", "must-retain");
+    const updated = planCompaction({ units: [original], extra: [...first, ...carried],
+      limits: { deployed: 65536, outputReserve: 1024 }, system: [], tools: [] });
+    expect(JSON.stringify(updated.messages)).toContain("must-retain");
+    expect(JSON.stringify(updated.messages)).not.toContain("accepted-one");
+
+    const changed = [
+      { role: "assistant" as const, content: [{ type: "tool-call" as const, toolCallId: "accepted-two",
+        toolName: "todo_write", input: { todos: [{ id: "must-retain", title: "Changed objective text", status: "pending" }] } }] },
+      carried[1],
+    ];
+    const rewritten = planCompaction({ units: [original], extra: [...first, ...changed],
+      limits: { deployed: 65536, outputReserve: 1024 }, system: [], tools: [] });
+    expect(JSON.stringify(rewritten.messages)).toContain("accepted-one");
+
+    const generatedId = [
+      { role: "assistant" as const, content: [{ type: "tool-call" as const, toolCallId: "accepted-two",
+        toolName: "todo_write", input: { todos: [{ title: "Current but unbound ID", status: "pending" }] } }] },
+      carried[1],
+    ];
+    const unknownIdentity = planCompaction({ units: [original], extra: [...first, ...generatedId],
+      limits: { deployed: 65536, outputReserve: 1024 }, system: [], tools: [] });
+    expect(JSON.stringify(unknownIdentity.messages)).toContain("accepted-one");
+
+    const signed = [
+      { role: "assistant" as const, content: [{ type: "tool-call" as const, toolCallId: "accepted-two",
+        toolName: "todo_write", input: { todos: [{ id: "must-retain", title: "Required must-retain", status: "pending" }] },
+        providerOptions: { provider: { signature: "must-not-rewrite" } } }] },
+      carried[1],
+    ];
+    const providerOwned = planCompaction({ units: [original], extra: [...first, ...signed],
+      limits: { deployed: 65536, outputReserve: 1024 }, system: [], tools: [] });
+    expect(JSON.stringify(providerOwned.messages)).toContain("accepted-one");
+
+    // A changed progress verdict or an omitted correction lineage must
+    // remain reconstructible from the original durable model observation.
+    const newStatus = [
+      { role: "assistant" as const, content: [{ type: "tool-call" as const, toolCallId: "accepted-two",
+        toolName: "todo_write", input: { todos: [{ id: "must-retain", title: "Required must-retain", status: "completed" }] } }] },
+      carried[1],
+    ];
+    const changedStatus = planCompaction({ units: [original], extra: [...first, ...newStatus],
+      limits: { deployed: 65536, outputReserve: 1024 }, system: [], tools: [] });
+    expect(JSON.stringify(changedStatus.messages)).toContain("accepted-one");
+
+    const correctiveOriginal = [
+      { role: "assistant" as const, content: [{ type: "tool-call" as const, toolCallId: "accepted-one",
+        toolName: "todo_write", input: { todos: [{ id: "must-retain", title: "Required must-retain", status: "pending", supersedesIds: ["old-requirement"] }] } }] },
+      first[1],
+    ];
+    const omittedCorrection = planCompaction({ units: [original], extra: [...correctiveOriginal, ...carried],
+      limits: { deployed: 65536, outputReserve: 1024 }, system: [], tools: [] });
+    expect(JSON.stringify(omittedCorrection.messages)).toContain("old-requirement");
+    expect(JSON.stringify(omittedCorrection.messages)).toContain("accepted-one");
+  });
   it("keeps completed calls and results in a single group", () => {
     const groups = groupCompactionUnits([
       unit("first"),

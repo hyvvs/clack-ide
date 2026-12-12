@@ -29,7 +29,7 @@ export type CompactionGroup = {
   protected: boolean;
 };
 
-type Part = { type: string; toolCallId?: string; toolName?: string; input?: unknown; output?: unknown; providerExecuted?: boolean };
+type Part = { type: string; toolCallId?: string; toolName?: string; input?: unknown; output?: unknown; providerExecuted?: boolean; providerOptions?: unknown };
 function parts(message: ModelMessage): Part[] {
   return Array.isArray(message.content) ? (message.content as Part[]) : [];
 }
@@ -162,7 +162,7 @@ export function compactResolvedToolFailures(
 }
 
 function currentPlanSteps(messages: ModelMessage[]): ModelMessage[] {
-  type Located = { part: Part; index: number; boundary: number };
+  type Located = { part: Part; index: number; boundary: number; role: ModelMessage["role"] };
   const calls = new Map<string, Located>();
   const results = new Map<string, Located>();
   const sealed = new Set<string>();
@@ -176,7 +176,7 @@ function currentPlanSteps(messages: ModelMessage[]): ModelMessage[] {
       const map = part.type === "tool-call" ? calls : part.type === "tool-result" ? results : undefined;
       if (!map) continue;
       if (map.has(id)) sealed.add(id);
-      map.set(id, { part, index, boundary });
+      map.set(id, { part, index, boundary, role: message.role });
     }
   }
   const accepted = [...results].flatMap(([id, result]) => {
@@ -185,18 +185,36 @@ function currentPlanSteps(messages: ModelMessage[]): ModelMessage[] {
     const output = result.part.output as { type?: string; value?: { ok?: boolean; count?: number } } | undefined;
     const todos = input?.todos;
     if (!call || sealed.has(id) || call.part.toolName !== "todo_write" || result.part.toolName !== "todo_write" ||
-      call.part.providerExecuted || result.part.providerExecuted || call.index >= result.index ||
+      call.role !== "assistant" || result.role !== "tool" ||
+      call.part.providerExecuted || result.part.providerExecuted ||
+      call.part.providerOptions || result.part.providerOptions || call.index >= result.index ||
       call.boundary !== boundary || result.boundary !== boundary || !Array.isArray(todos) || todos.length > 16 ||
-      todos.some(todo => !todo || typeof todo.title !== "string" || !todo.title.trim() || todo.title.length > 160 ||
+      todos.some(todo => !todo || typeof todo.id !== "string" || !todo.id || todo.id.length > 128 ||
+        typeof todo.title !== "string" || !todo.title.trim() || todo.title.length > 160 ||
         !["pending", "in_progress", "completed", "blocked"].includes(todo.status)) ||
       output?.type !== "json" || output.value?.ok !== true || output.value.count !== todos.length || failedOutput(output)) return [];
-    return [{ id, call, result }];
+    return [{ id, call, result, todos: todos as Array<{
+      id: string; title: string; description?: string; status: string; supersedesIds?: string[];
+    }> }];
   }).sort((a, b) => a.result.index - b.result.index);
   const latest = accepted[accepted.length - 1];
   if (!latest) return messages;
-  // todo_write replaces the complete plan. Retire only acknowledged, strictly
-  // sequential predecessors; keep every other tool/effect and the raw transcript.
-  const retired = new Set(accepted.filter(plan => plan.result.index < latest.call.index).map(plan => plan.id));
+  // The native Todo ledger preserves omitted accepted obligations; the tool
+  // input is NOT a complete representation of that reconciled ledger. Only
+  // remove an older pair if every exact requirement identity, progress state,
+  // correction lineage and text is carried by the newer acknowledged write.
+  // Otherwise dropping it here would silently erase obligations or historical
+  // decisions from a fresh model's working context.
+  const retained = new Map(latest.todos.map(todo => [todo.id, todo]));
+  const retired = new Set(accepted.filter(plan =>
+    plan.result.index < latest.call.index &&
+    plan.todos.every(todo => {
+      const current = retained.get(todo.id);
+      return current && current.title === todo.title &&
+        current.description === todo.description && current.status === todo.status &&
+        JSON.stringify(current.supersedesIds ?? []) === JSON.stringify(todo.supersedesIds ?? []);
+    }),
+  ).map(plan => plan.id));
   if (!retired.size) return messages;
   return messages.flatMap(message => {
     if (!Array.isArray(message.content)) return [message];
