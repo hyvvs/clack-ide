@@ -100,14 +100,53 @@ export type TodoTerminalState =
 const STORE_PATH = "terax-ai-todos.json";
 const todosKey = (sessionId: string) => `todos:${sessionId}`;
 
-const store = new LazyStore(STORE_PATH, { defaults: {}, autoSave: 200 });
+// All accepted mission publications already await explicit save(). A delayed
+// plugin autosave could instead commit a tentative or rejected cache mutation.
+const store = new LazyStore(STORE_PATH, { defaults: {}, autoSave: false });
+let storeOperations: Promise<void> = Promise.resolve();
+let cacheUncertain = false;
+
+function withTodoStore<T>(operation: () => Promise<T>): Promise<T> {
+  // The higher-level writer serializes mission reconciliation; this boundary
+  // also protects direct native-store reads from observing tentative cache data.
+  const result = storeOperations.then(() => {
+    if (cacheUncertain)
+      throw new Error("todo-store-cache-uncertain: native cache restoration failed");
+    return operation();
+  });
+  storeOperations = result.then(() => undefined, () => undefined);
+  return result;
+}
+
+async function commitTodoValue(key: string, value: Todo[] | undefined): Promise<void> {
+  const previous = await store.get<unknown>(key);
+  try {
+    if (value === undefined) await store.delete(key);
+    else await store.set(key, value);
+    await store.save();
+  } catch (error) {
+    // The native plugin's cache is shared across every session. A rejected
+    // mutation must not leak into a later successful whole-file save.
+    try {
+      if (previous === undefined) await store.delete(key);
+      else await store.set(key, previous);
+    } catch {
+      // No subsequent read or write may trust a cache we could not restore.
+      cacheUncertain = true;
+      throw new Error("todo-store-cache-uncertain: native cache restoration failed");
+    }
+    throw error;
+  }
+}
 
 export async function loadTodos(sessionId: string): Promise<Todo[]> {
-  const value = await store.get<unknown>(todosKey(sessionId));
-  if (value === null || value === undefined) return [];
-  if (!validStoredTodos(value, sessionId))
-    throw new Error("todo-ledger-corrupt: persisted mission obligations require review");
-  return value;
+  return withTodoStore(async () => {
+    const value = await store.get<unknown>(todosKey(sessionId));
+    if (value === null || value === undefined) return [];
+    if (!validStoredTodos(value, sessionId))
+      throw new Error("todo-ledger-corrupt: persisted mission obligations require review");
+    return value;
+  });
 }
 
 export async function saveTodos(
@@ -116,15 +155,13 @@ export async function saveTodos(
 ): Promise<void> {
   if (!validStoredTodos(todos, sessionId))
     throw new Error("todo-ledger-invalid: refusing a corrupt mission snapshot");
-  await store.set(todosKey(sessionId), todos);
-  await store.save();
+  await withTodoStore(() => commitTodoValue(todosKey(sessionId), todos));
 }
 
 export async function deleteTodos(sessionId: string): Promise<void> {
-  await store.delete(todosKey(sessionId));
   // Deletion is a durable mission-state transition too. Without save(), an
   // app restart can restore a plan that the UI already told the user was gone.
-  await store.save();
+  await withTodoStore(() => commitTodoValue(todosKey(sessionId), undefined));
 }
 
 export function newTodoId(): string {
