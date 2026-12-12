@@ -104,13 +104,12 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => ({
             return "react";
 
           if (!id.includes("node_modules")) {
-            // These attachment UI modules are reached by the same on-demand
-            // ChipsRow boundary. Packing their shared code together reduces
-            // per-file gzip overhead without eagerly loading archive controls.
-            // Do not include attachment normalization or native policy modules.
+            // Both chip renderers are reached only through the deferred
+            // ChipsRow boundary. Do not group shared presentation modules:
+            // settings and other eager UI paths import those independently.
             const sourceId = id.replaceAll("\\", "/");
             if (
-              /\/src\/modules\/ai\/(?:components\/(?:ChipsRow|ArchiveAttachmentChip|AttachmentDetailsPopover)\.tsx|lib\/attachmentPresentation\.ts)$/.test(
+              /\/src\/modules\/ai\/components\/(?:ChipsRow|ArchiveAttachmentChip)\.tsx$/.test(
                 sourceId,
               )
             )
