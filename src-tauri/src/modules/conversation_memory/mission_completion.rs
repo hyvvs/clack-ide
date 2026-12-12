@@ -5,7 +5,7 @@ use super::{hash, project::freshness::completion_artifact, valid_hash, Originals
 use crate::modules::workspace::WorkspaceRegistry;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum State {
@@ -36,6 +36,72 @@ fn array<'a>(value: &'a Value, key: &str) -> Result<&'a Vec<Value>> {
     value[key]
         .as_array()
         .ok_or_else(|| format!("mission_completion_invalid_{key}"))
+}
+
+fn has_original_result(task: &Value) -> bool {
+    matches!(
+        task["resultSource"].as_str(),
+        Some("revalidated-original" | "revalidated-no-text-response")
+    )
+}
+
+fn dependencies_reconciled(task: &Value, reconciled: &BTreeSet<&str>) -> bool {
+    match task.get("dependsOn") {
+        None => true,
+        Some(Value::Array(dependencies)) => dependencies
+            .iter()
+            .all(|dep| dep.as_str().is_some_and(|id| reconciled.contains(id))),
+        _ => false,
+    }
+}
+
+/// A completed status and original witness are necessary, not sufficient:
+/// every prerequisite must itself have a reconciled prerequisite chain.
+/// Starting from the empty set prevents cycles from certifying each other.
+/// This closure establishes evidence coverage, never semantic fulfillment.
+fn reconciled_tasks(tasks: &[Value]) -> Result<BTreeSet<&str>> {
+    let mut ids = BTreeSet::new();
+    let mut remaining = BTreeMap::new();
+    let mut dependents: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut ready = Vec::new();
+    for task in tasks {
+        let id = task["id"]
+            .as_str()
+            .ok_or("mission_completion_invalid_task")?;
+        if !ids.insert(id) {
+            return Err("mission_completion_duplicate_task".into());
+        }
+        if task["status"] != "completed" || !has_original_result(task) {
+            continue;
+        }
+        let dependencies = match task.get("dependsOn") {
+            None => &[][..],
+            Some(Value::Array(dependencies)) if dependencies.iter().all(Value::is_string) => {
+                dependencies.as_slice()
+            }
+            _ => continue,
+        };
+        remaining.insert(id, dependencies.len());
+        for dependency in dependencies.iter().filter_map(Value::as_str) {
+            dependents.entry(dependency).or_default().push(id);
+        }
+        if dependencies.is_empty() {
+            ready.push(id);
+        }
+    }
+    let mut reconciled = BTreeSet::new();
+    while let Some(id) = ready.pop() {
+        reconciled.insert(id);
+        for dependent in dependents.remove(id).unwrap_or_default() {
+            if let Some(count) = remaining.get_mut(dependent) {
+                *count -= 1;
+                if *count == 0 {
+                    ready.push(dependent);
+                }
+            }
+        }
+    }
+    Ok(reconciled)
 }
 
 /// Consume the exact locked snapshot, returning a review only after the
@@ -351,17 +417,7 @@ pub(super) fn assess_with_registry(
         );
     }
     let tasks = array(projection, "tasks")?;
-    let task_by_id: BTreeMap<_, _> = tasks
-        .iter()
-        .map(|task| {
-            Ok((
-                task["id"]
-                    .as_str()
-                    .ok_or("mission_completion_invalid_task")?,
-                task,
-            ))
-        })
-        .collect::<Result<_>>()?;
+    let reconciled = reconciled_tasks(tasks)?;
     for task in tasks {
         let mut state = match task["status"].as_str() {
             Some("completed") => State::Unverified,
@@ -371,23 +427,8 @@ pub(super) fn assess_with_registry(
             Some("blocked" | "cancelled") => State::Blocked,
             _ => return Err("mission_completion_invalid_task_status".into()),
         };
-        if task["dependsOn"].as_array().is_some_and(|dependencies| {
-            dependencies.iter().any(|dep| {
-                !dep.as_str()
-                    .and_then(|id| task_by_id.get(id))
-                    .is_some_and(|dep| {
-                        dep["status"] == "completed"
-                            && matches!(
-                                dep["resultSource"].as_str(),
-                                Some("revalidated-original" | "revalidated-no-text-response")
-                            )
-                    })
-            })
-        }) || (task["status"] == "completed"
-            && !matches!(
-                task["resultSource"].as_str(),
-                Some("revalidated-original" | "revalidated-no-text-response")
-            ))
+        if !dependencies_reconciled(task, &reconciled)
+            || (task["status"] == "completed" && !has_original_result(task))
         {
             state = State::Blocked;
         }
@@ -665,6 +706,45 @@ mod tests {
             assess(&meta, &packet, &transcript).unwrap()["outcome"],
             "uncertain-external-outcome"
         );
+    }
+
+    #[test]
+    fn dependency_closure_requires_every_transitive_original_and_rejects_cycles() {
+        let (meta, mut packet, transcript) = fixture("Build the app", "Done");
+        packet["tasks"] = json!([
+            {"id":"leaf","status":"completed","dependsOn":["middle"],"resultSource":"revalidated-original"},
+            {"id":"middle","status":"completed","dependsOn":["root"],"resultSource":"revalidated-original"},
+            {"id":"root","status":"completed","resultSource":"revalidated-original"}
+        ]);
+        let review = |packet: &Value| assess(&meta, packet, &transcript).unwrap();
+        let task_state = |report: &Value, id: &str| {
+            report["obligations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["kind"] == "task" && row["id"] == id)
+                .unwrap()["state"]
+                .clone()
+        };
+        let valid = review(&packet);
+        assert_eq!(valid["outcome"], "unverified");
+        assert_eq!(task_state(&valid, "leaf"), "attempted-unverified");
+        packet["tasks"][2]["dependsOn"] = json!(["foreign"]);
+        let blocked = review(&packet);
+        for id in ["root", "middle", "leaf"] {
+            assert_eq!(task_state(&blocked, id), "blocked", "{id}");
+        }
+        packet["tasks"][2]["dependsOn"] = json!(["leaf"]);
+        let cyclic = review(&packet);
+        assert_eq!(cyclic["outcome"], "blocked");
+        for id in ["root", "middle", "leaf"] {
+            assert_eq!(task_state(&cyclic, id), "blocked", "{id}");
+        }
+        packet["tasks"][2]["dependsOn"] = json!("invalid");
+        assert_eq!(review(&packet)["outcome"], "blocked");
+        packet["tasks"][2]["dependsOn"] = json!([]);
+        packet["tasks"][2]["resultSource"] = json!("source-missing");
+        assert_eq!(task_state(&review(&packet), "leaf"), "blocked");
     }
 
     #[test]

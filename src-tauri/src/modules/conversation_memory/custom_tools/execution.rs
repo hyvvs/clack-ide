@@ -527,6 +527,18 @@ pub(in crate::modules::conversation_memory) fn verify_durable_locked(
         .verify_durable(&path(app)?)
 }
 
+#[cfg(test)]
+pub(in crate::modules::conversation_memory) fn reopen_mission_effects(
+    path: &Path,
+    meta: &Value,
+    tasks: &[Value],
+) -> Result<(Vec<Value>, Vec<Value>)> {
+    let store = session_file::SessionFile::default();
+    let ledger = read_ledger(&store, path)?;
+    store.verify_durable(path)?;
+    project_mission_effects(&ledger, meta, tasks)
+}
+
 fn project_mission_effects(
     ledger: &Ledger,
     meta: &Value,

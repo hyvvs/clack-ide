@@ -938,6 +938,328 @@ mod tests {
     }
 
     #[test]
+    fn long_horizon_native_admissions_recovery_and_guardian_share_retained_sources() {
+        use super::super::{
+            custom_tools::execution, mission_completion, session_file::SessionFile,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sessions.json");
+        let todo_path = directory.path().join("todos.json");
+        let peer_path = directory.path().join("peers.json");
+        let effect_path = directory.path().join("tools.json");
+        let store = SessionFile::default();
+        let mut entries = json!([]);
+        let mut root = json!({"id":"chat","missionHistory":[],"profile":{"workspaceId":"local:/w","workspaceRoot":"/w"},
+            "mission":{"id":A,"revision":1,"generation":1,"runStarts":[10],"instructionIds":["one"],"recoveryStarts":[]},
+            "run":{"state":"running","missionId":A,"missionRevision":1,"executionGeneration":1,"startedAt":10,
+                "agentId":"a","modelId":"small","workspaceId":"local:/w","budget":{"phase":"complete"}}});
+        let instruction = |id: &str, text: &str| json!({"id":id,"role":"user","parts":[{"type":"text","text":text}]});
+        let execution_for = |meta: &Value| {
+            json!({"missionId":meta["run"]["missionId"],"missionRevision":meta["run"]["missionRevision"],
+            "executionGeneration":meta["run"]["executionGeneration"],"startedAt":meta["run"]["startedAt"]})
+        };
+        let admit =
+            |store: &SessionFile, entries: &mut Value, meta: &Value, message: Value, revision| {
+                let mut next = entries.clone();
+                let list = next.as_array_mut().unwrap();
+                if let Some(old) = list.iter_mut().find(|old| old["id"] == meta["id"]) {
+                    *old = meta.clone();
+                } else {
+                    list.push(meta.clone());
+                }
+                mission::guard_updates(entries.as_array().unwrap(), list).unwrap();
+                store
+                    .admit_session(
+                        &path,
+                        entries,
+                        next.clone(),
+                        &mission::AdmissionSource {
+                            session_id: meta["id"].as_str().unwrap().into(),
+                            message,
+                            expected_transcript_revision: revision,
+                            expected_legacy_messages: None,
+                        },
+                    )
+                    .unwrap();
+                *entries = next;
+            };
+        let update = |store: &SessionFile, entries: &mut Value, meta: &Value| {
+            let mut next = entries.clone();
+            *next
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|old| old["id"] == meta["id"])
+                .unwrap() = meta.clone();
+            mission::guard_updates(entries.as_array().unwrap(), next.as_array().unwrap()).unwrap();
+            store
+                .compare_sessions(&path, entries, next.clone())
+                .unwrap();
+            *entries = next;
+        };
+        let answer = |store: &SessionFile, meta: &Value, id: &str, text: &str| {
+            let session_id = meta["id"].as_str().unwrap();
+            let source = store.transcript(&path, session_id).unwrap();
+            let mut messages = source["messages"].clone();
+            let response = json!({"id":id,"role":"assistant","parts":[{"type":"text","text":text}],"metadata":{"clackAnswer":{"state":"complete"}}});
+            messages.as_array_mut().unwrap().push(response.clone());
+            let expected = serde_json::from_value(
+                json!({"revision":source["revision"],"execution":execution_for(meta)}),
+            )
+            .unwrap();
+            store
+                .compare_transcript(&path, session_id, &expected, messages)
+                .unwrap();
+            response
+        };
+        let first = instruction("one", "Retain first requirement");
+        admit(&store, &mut entries, &root, first.clone(), 0);
+        let original_execution = execution_for(&root);
+        let scope = todo_ledger::Scope {
+            session: "chat",
+            mission: Some(A),
+        };
+        let todos = todo_ledger::TodoFile::default();
+        let old_owner = serde_json::from_value(json!({"revision":0,"runStartedAt":10,"executionGeneration":1,"agentId":"a","workspaceId":"local:/w"})).unwrap();
+        todo_ledger::guard_owner(&root, &scope, &old_owner).unwrap();
+        let first_todo = json!({"id":"retain","title":"Retain requirement","status":"pending"});
+        todos
+            .compare(&todo_path, &scope, &old_owner, json!([first_todo]))
+            .unwrap();
+        let other_scope = todo_ledger::Scope {
+            session: "chat",
+            mission: Some(B),
+        };
+        let foreign_owner = serde_json::from_value(json!({"revision":0,"runStartedAt":1,"executionGeneration":1,"agentId":"a","workspaceId":"local:/w"})).unwrap();
+        todos
+            .compare(
+                &todo_path,
+                &other_scope,
+                &foreign_owner,
+                json!([{"id":"foreign","title":"Unrelated","status":"completed"}]),
+            )
+            .unwrap();
+        // Simulate process loss after a native effect might have occurred, using
+        // the real persisted execution format, not a model-authored receipt.
+        let effects = SessionFile::default();
+        effects.set(&effect_path, "executions", Some(json!({"version":1,"records":[{
+            "id":"uncertain","epoch":"previous-process","window":"main","sessionId":"chat","workspaceId":"local:/w","agentId":"a",
+            "runId":10,"missionId":A,"executionGeneration":1,"taskId":null,
+            "tool":{"id":"tool","version":1,"hash":"a".repeat(64)},"toolName":"external","kind":"http","argumentsHash":"b".repeat(64),
+            "permissions":["network"],"test":false,"state":"running","effect":"possible","createdAt":10,"updatedAt":10,
+            "approval":"approved","nativeId":null,"result":null,"error":null,"transitions":[["running",10]]
+        }]}))).unwrap();
+        drop(effects);
+        drop(store);
+        let store = SessionFile::default();
+        store.recover_startup(&path, 15).unwrap();
+        entries = store.get(&path, "sessions").unwrap().unwrap();
+        assert_eq!(entries[0]["run"]["state"], "interrupted");
+        root = entries[0].clone();
+        root["mission"]["generation"] = json!(2);
+        root["mission"]["recoveryStarts"] = json!([10]);
+        root["run"]["executionGeneration"] = json!(2);
+        root["run"]["recoveryAttempts"] = json!(1);
+        root["run"]["state"] = json!("running");
+        root["run"].as_object_mut().unwrap().remove("endedAt");
+        update(&store, &mut entries, &root);
+        let source = store.transcript(&path, "chat").unwrap();
+        let stale = serde_json::from_value(
+            json!({"revision":source["revision"],"execution":original_execution}),
+        )
+        .unwrap();
+        assert_eq!(
+            store
+                .compare_transcript(&path, "chat", &stale, source["messages"].clone())
+                .unwrap_err(),
+            "transcript_execution_stale"
+        );
+        assert!(todo_ledger::guard_owner(&root, &scope, &old_owner).is_err());
+        answer(&store, &root, "answer-one", "Claimed done");
+        for (revision, start, id, text) in [
+            (2, 20, "two", "Add second requirement"),
+            (
+                3,
+                30,
+                "three",
+                "Use replacement model and verify deliverable",
+            ),
+        ] {
+            root["run"]["state"] = json!("completed");
+            root["run"]["endedAt"] = json!(start - 1);
+            update(&store, &mut entries, &root);
+            root["mission"]["revision"] = json!(revision);
+            root["mission"]["generation"] = json!(revision + 1);
+            root["mission"]["runStarts"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(start));
+            root["mission"]["instructionIds"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(id));
+            root["run"] = json!({"state":"running","missionId":A,"missionRevision":revision,"executionGeneration":revision+1,
+                "startedAt":start,"agentId":"a","modelId":if revision == 3 {"replacement"} else {"small"},"workspaceId":"local:/w","budget":{"phase":"complete"}});
+            let source_revision = store.transcript(&path, "chat").unwrap()["revision"]
+                .as_u64()
+                .unwrap();
+            admit(
+                &store,
+                &mut entries,
+                &root,
+                instruction(id, text),
+                source_revision,
+            );
+            answer(
+                &store,
+                &root,
+                &format!("answer-{id}"),
+                "Everything complete",
+            );
+        }
+        let owner = serde_json::from_value(json!({"revision":1,"runStartedAt":30,"executionGeneration":4,"agentId":"a","workspaceId":"local:/w"})).unwrap();
+        todo_ledger::guard_owner(&root, &scope, &owner).unwrap();
+        assert!(todos
+            .compare(&todo_path, &scope, &owner, json!([]))
+            .is_err());
+        todos
+            .compare(
+                &todo_path,
+                &scope,
+                &owner,
+                json!([first_todo,{"id":"verify","title":"Verify deliverable","status":"pending"}]),
+            )
+            .unwrap();
+        let digest = |message: &Value| {
+            let mut canonical = message.clone();
+            canonical.sort_all_objects();
+            super::super::hash(&canonical).unwrap()
+        };
+        let mut tasks = Vec::new();
+        let mut witnesses = serde_json::Map::new();
+        for (task_id, target_id, mission_id, start, dependencies) in [
+            ("prerequisite", "worker-a", B, 40, json!([])),
+            (
+                "dependent",
+                "worker-b",
+                "33333333-3333-4333-8333-333333333333",
+                50,
+                json!(["prerequisite"]),
+            ),
+        ] {
+            let handoff_id = format!("peer-handoff:{task_id}");
+            let mut target = json!({"id":target_id,"missionHistory":[],"mission":{"id":mission_id,"revision":1,"generation":1,
+                "runStarts":[start],"instructionIds":[handoff_id]},"run":{"state":"running","missionId":mission_id,"missionRevision":1,
+                "executionGeneration":1,"startedAt":start,"agentId":"a","modelId":"m","peerTaskId":task_id}});
+            let handoff = instruction(&handoff_id, "Private delegated instruction");
+            admit(&store, &mut entries, &target, handoff.clone(), 0);
+            let response = answer(&store, &target, "result", "Retained original finding");
+            target["run"]["state"] = json!("completed");
+            target["run"]["endedAt"] = json!(start + 1);
+            update(&store, &mut entries, &target);
+            let target_execution = execution_for(&target);
+            tasks.push(json!({"id":task_id,"status":"completed","sourceSessionId":"chat","sourceExecution":execution_for(&root),"sourceParentTaskId":null,
+                "targetSessionId":target_id,"targetExecution":target_execution,"targetAgentId":"a","targetModelId":"m","workspaceId":"local:/w","workspaceRoot":"/w",
+                "dependsOn":dependencies,"result":{"targetSessionId":target_id,"targetAgentId":"a","targetModelId":"m","responseMessageId":"result","summary":"Retained original finding"}}));
+            witnesses.insert(task_id.into(), json!({"targetSessionId":target_id,"targetExecution":target_execution,"transcriptRevision":2,
+                "handoffMessageId":handoff_id,"handoffDigest":digest(&handoff),"responseMessageId":"result","responseDigest":digest(&response)}));
+        }
+        tasks.push(json!({"id":"foreign","status":"completed","sourceSessionId":"other","targetSessionId":"other-worker"}));
+        SessionFile::default()
+            .compare_tasks_and_witnesses(&peer_path, 0, json!(tasks), witnesses)
+            .unwrap();
+        let reconstruct = |store: &SessionFile, deleted: &BTreeSet<String>| {
+            let entries = store.get(&path, "sessions").unwrap().unwrap();
+            let entries = entries.as_array().unwrap();
+            let meta = entries.iter().find(|meta| meta["id"] == "chat").unwrap();
+            let mut sources = store
+                .verified_transcripts(&path, &BTreeSet::from(["chat", "worker-a", "worker-b"]))
+                .unwrap();
+            let transcript = sources.remove("chat").unwrap();
+            let requirements = serde_json::to_value(
+                todo_ledger::TodoFile::default()
+                    .get(&todo_path, &scope)
+                    .unwrap(),
+            )
+            .unwrap();
+            let peer_store = SessionFile::default();
+            let peers = peer_store.revisioned(&peer_path).unwrap();
+            peer_store.verify_durable(&peer_path).unwrap();
+            let mut packet = project(meta, &transcript, &requirements, &peers, entries).unwrap();
+            hydrate_results(&mut packet, &peers, entries, meta, true, deleted, |id| {
+                sources.remove(id).ok_or_else(|| "missing original".into())
+            })
+            .unwrap();
+            let (effects, unattributed) = execution::reopen_mission_effects(
+                &effect_path,
+                meta,
+                packet["tasks"].as_array().unwrap(),
+            )
+            .unwrap();
+            packet["toolEffects"] = json!(effects);
+            packet["unattributedToolEffects"] = json!(unattributed);
+            (packet, transcript)
+        };
+        drop(store);
+        let store = SessionFile::default();
+        let (packet, transcript) = reconstruct(&store, &BTreeSet::new());
+        assert_eq!(
+            packet,
+            reconstruct(&SessionFile::default(), &BTreeSet::new()).0
+        );
+        assert_eq!(packet["instructions"].as_array().unwrap().len(), 3);
+        assert_eq!(packet["instructions"][0]["original"], first);
+        assert_eq!(packet["requirements"]["todos"].as_array().unwrap().len(), 2);
+        assert_eq!(packet["tasks"].as_array().unwrap().len(), 2);
+        assert!(packet["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|task| task["resultSource"] == "revalidated-original"));
+        assert_eq!(packet["toolEffects"][0]["effect"], "unknown");
+        assert_eq!(packet["toolEffects"][0]["state"], "interrupted");
+        let mut ended = root.clone();
+        ended["run"]["state"] = json!("completed");
+        ended["run"]["endedAt"] = json!(60);
+        ended["updatedAt"] = json!(60);
+        assert!(mission_completion::terminal_transition(&root, &ended));
+        let revision = transcript["revision"].as_u64().unwrap();
+        assert!(mission_completion::commit_review(
+            &ended,
+            &packet,
+            &transcript,
+            revision,
+            None,
+            || Err("simulated interrupted persistence".into())
+        )
+        .is_err());
+        let receipt =
+            mission_completion::commit_review(&ended, &packet, &transcript, revision, None, || {
+                update(&store, &mut entries, &ended);
+                Ok(())
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt["outcome"], "uncertain-external-outcome");
+        let reopened = SessionFile::default();
+        let (restored, transcript) = reconstruct(&reopened, &BTreeSet::new());
+        assert_eq!(
+            mission_completion::assess(&ended, &restored, &transcript).unwrap(),
+            receipt
+        );
+        let (deleted, _) = reconstruct(&reopened, &BTreeSet::from(["worker-a".to_owned()]));
+        let review = mission_completion::assess(&ended, &deleted, &transcript).unwrap();
+        for id in ["dependent", "prerequisite"] {
+            assert!(review["obligations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["id"] == id && row["kind"] == "task" && row["state"] == "blocked"));
+        }
+        assert_ne!(review["sourceDigest"], receipt["sourceDigest"]);
+    }
+
+    #[test]
     fn reconstructs_from_reopened_native_ledgers_without_other_mission_requirements() {
         use super::super::session_file::SessionFile;
         use std::fs;
