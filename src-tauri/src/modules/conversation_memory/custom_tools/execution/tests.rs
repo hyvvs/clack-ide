@@ -125,6 +125,28 @@ fn mcp_exact_approval_binds_destination_revision_credential_and_arguments() {
     assert_eq!(active.state, "running");
 }
 #[test]
+fn mcp_dispatch_boundary_consumes_exact_approval_only_once() {
+    let mut captured = mcp_record();
+    captured.native_id = None;
+    let mut active = captured.clone();
+    assert!(mark_mcp_dispatch(&mut active, &captured).is_err());
+    assert!(consume(&mut active, &captured, "native-dispatch".into()).unwrap());
+    assert!(!consume(&mut active, &captured, "duplicate".into()).unwrap());
+    assert!(mark_mcp_dispatch(&mut active, &captured).is_err());
+    approve(&mut active, &captured, true).unwrap();
+    let mut stale = captured.clone();
+    stale.arguments_hash = "f".repeat(64);
+    assert!(mark_mcp_dispatch(&mut active, &stale).is_err());
+    assert_eq!(active.effect, "none");
+    mark_mcp_dispatch(&mut active, &captured).unwrap();
+    assert_eq!(active.effect, "possible");
+    assert!(mark_mcp_dispatch(&mut active, &captured).is_err());
+    settle(&mut active, Err("tool-revoked".into()));
+    assert_eq!(active.effect, "unknown");
+    assert!(mark_mcp_dispatch(&mut active, &captured).is_err());
+    assert!(!consume(&mut active, &captured, "replay".into()).unwrap());
+}
+#[test]
 fn mcp_restart_interrupted_effects_are_unknown_and_never_replayed() {
     let captured = mcp_record();
     let mut active = captured.clone();

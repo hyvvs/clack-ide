@@ -112,6 +112,37 @@ fn entry(service: &str, account: &str) -> Result<keyring::Entry, String> {
     keyring::Entry::new(service, account).map_err(|e| e.to_string())
 }
 
+// Reserve the native MCP namespace at every generic secret boundary. Check
+// both components (including case aliases on Windows) rather than trusting a
+// caller-supplied service or only checking the normal account prefix.
+fn general_secret_scope(service: &str, account: &str) -> Result<(), String> {
+    if [service, account]
+        .iter()
+        .any(|value| value.contains('\0') || value.to_ascii_lowercase().contains("mcp:"))
+    {
+        return Err("secret-native-scope-required".into());
+    }
+    Ok(())
+}
+
+fn native_mcp_account(account: &str) -> Result<(), String> {
+    let valid = account
+        .strip_prefix("mcp:mcp-")
+        .and_then(|value| value.split_once(':'))
+        .is_some_and(|(id, destination)| {
+            id.len() == 64
+                && destination.len() == 24
+                && id
+                    .bytes()
+                    .chain(destination.bytes())
+                    .all(|b| b.is_ascii_hexdigit())
+        });
+    if !valid {
+        return Err("secret-native-scope-required".into());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn secrets_get(
     app: AppHandle,
@@ -123,6 +154,25 @@ pub async fn secrets_get(
 }
 
 pub(super) fn read_secret(
+    app: &AppHandle,
+    state: &SecretsState,
+    service: &str,
+    account: &str,
+) -> Result<Option<String>, String> {
+    general_secret_scope(service, account)?;
+    read_secret_backend(app, state, service, account)
+}
+
+pub(super) fn read_mcp_secret(
+    app: &AppHandle,
+    state: &SecretsState,
+    account: &str,
+) -> Result<Option<String>, String> {
+    native_mcp_account(account)?;
+    read_secret_backend(app, state, "terax-ai", account)
+}
+
+fn read_secret_backend(
     app: &AppHandle,
     state: &SecretsState,
     service: &str,
@@ -154,25 +204,9 @@ pub async fn secrets_set(
     account: String,
     password: String,
 ) -> Result<(), String> {
+    general_secret_scope(&service, &account)?;
     let _probe_change = ProbeCredentialChange::new(&app, &service, &account);
-    #[cfg(target_os = "linux")]
-    {
-        let key = key(&service, &account);
-        with_store(&app, &state, |m| {
-            m.insert(key, password);
-        })?;
-        let snapshot = {
-            let guard = state.cache.lock().map_err(|e| e.to_string())?;
-            guard.as_ref().cloned().unwrap_or_default()
-        };
-        write_store(&app, &snapshot)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (app, state);
-        let e = entry(&service, &account)?;
-        e.set_password(&password).map_err(|e| e.to_string())
-    }
+    write_secret_backend(&app, &state, &service, &account, Some(password))
 }
 
 #[tauri::command]
@@ -182,26 +216,68 @@ pub async fn secrets_delete(
     service: String,
     account: String,
 ) -> Result<(), String> {
+    general_secret_scope(&service, &account)?;
     let _probe_change = ProbeCredentialChange::new(&app, &service, &account);
+    write_secret_backend(&app, &state, &service, &account, None)
+}
+
+// Internal only: MCP's native consent and registry lock authorize this call.
+pub(super) fn write_mcp_secret(
+    app: &AppHandle,
+    state: &SecretsState,
+    account: &str,
+    password: Option<String>,
+) -> Result<(), String> {
+    native_mcp_account(account)?;
+    write_secret_backend(app, state, "terax-ai", account, password)
+}
+
+#[cfg(target_os = "linux")]
+fn commit_store(
+    current: &mut HashMap<String, String>,
+    key: String,
+    password: Option<String>,
+    persist: impl FnOnce(&HashMap<String, String>) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut next = current.clone();
+    if let Some(password) = password {
+        next.insert(key, password);
+    } else {
+        next.remove(&key);
+    }
+    persist(&next)?;
+    *current = next;
+    Ok(())
+}
+
+fn write_secret_backend(
+    app: &AppHandle,
+    state: &SecretsState,
+    service: &str,
+    account: &str,
+    password: Option<String>,
+) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
-        let key = key(&service, &account);
-        with_store(&app, &state, |m| {
-            m.remove(&key);
-        })?;
-        let snapshot = {
-            let guard = state.cache.lock().map_err(|e| e.to_string())?;
-            guard.as_ref().cloned().unwrap_or_default()
-        };
-        write_store(&app, &snapshot)
+        // Keep the existing backend lock through durable publication. A
+        // concurrent generic provider write cannot restore a stale MCP secret,
+        // and a failed disk write cannot become the visible in-memory value.
+        with_store(app, state, |m| {
+            commit_store(m, key(service, account), password, |next| {
+                write_store(app, next)
+            })
+        })?
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (app, state);
-        let e = entry(&service, &account)?;
-        match e.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(err) => Err(err.to_string()),
+        let e = entry(service, account)?;
+        match password {
+            Some(password) => e.set_password(&password).map_err(|e| e.to_string()),
+            None => match e.delete_credential() {
+                Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+                Err(err) => Err(err.to_string()),
+            },
         }
     }
 }
@@ -227,11 +303,64 @@ impl Drop for ProbeCredentialChange {
     }
 }
 
+#[cfg(test)]
+mod native_scope_tests {
+    use super::*;
+
+    #[test]
+    fn generic_secret_scope_cannot_address_native_mcp_credentials() {
+        let account = format!("mcp:mcp-{}:{}", "a".repeat(64), "b".repeat(24));
+        assert!(native_mcp_account(&account).is_ok());
+        assert!(general_secret_scope("terax-ai", &account).is_err());
+        assert!(general_secret_scope("TERAX-AI", &account.to_ascii_uppercase()).is_err());
+        assert!(general_secret_scope(&format!("other:{account}"), "other").is_err());
+        assert!(general_secret_scope("terax-ai", "account\0alias").is_err());
+        assert!(native_mcp_account("mcp:other").is_err());
+        assert!(native_mcp_account(&format!("{account}:extra")).is_err());
+        assert!(general_secret_scope("terax-ai", "openai-compatible-api-key").is_ok());
+        assert!(general_secret_scope("clack-ai", "compat-ordinary-api-key").is_ok());
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
     use tempfile::TempDir;
+
+    #[test]
+    fn failed_secret_persistence_does_not_publish_candidate_or_restore_old_snapshot() {
+        let mut current = HashMap::from([("native".into(), "old".into())]);
+        assert!(
+            commit_store(&mut current, "native".into(), Some("new".into()), |_| {
+                Err("injected persistence failure".into())
+            })
+            .is_err()
+        );
+        assert_eq!(current.get("native").map(String::as_str), Some("old"));
+        commit_store(
+            &mut current,
+            "native".into(),
+            Some("new".into()),
+            |_| Ok(()),
+        )
+        .unwrap();
+        commit_store(
+            &mut current,
+            "provider".into(),
+            Some("key".into()),
+            |next| {
+                assert_eq!(next.get("native").map(String::as_str), Some("new"));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(commit_store(&mut current, "native".into(), None, |_| Err(
+            "failure".into()
+        ))
+        .is_err());
+        assert_eq!(current.get("native").map(String::as_str), Some("new"));
+    }
 
     #[test]
     fn key_format_is_service_double_colon_account() {
@@ -318,6 +447,10 @@ pub async fn secrets_get_all(
     service: String,
     accounts: Vec<String>,
 ) -> Result<Vec<Option<String>>, String> {
+    general_secret_scope(&service, "")?;
+    for account in &accounts {
+        general_secret_scope(&service, account)?;
+    }
     #[cfg(target_os = "linux")]
     {
         with_store(&app, &state, |m| {

@@ -272,6 +272,25 @@ fn consume(record: &mut Record, captured: &Record, native_id: String) -> Result<
     record.native_id = Some(native_id);
     Ok(true)
 }
+
+fn mark_mcp_dispatch(record: &mut Record, captured: &Record) -> Result<()> {
+    same_capture(record, captured)?;
+    if record.state != "running" {
+        return Err("cancelled".into());
+    }
+    if record.kind != "mcp"
+        || record.mcp.is_none()
+        || record.native_id.is_none()
+        || record.approval.is_none()
+        || record.effect != "none"
+    {
+        return Err("stale-approval".into());
+    }
+    // Even a tool annotated read-only may mutate a remote service. Persist
+    // this single-use boundary before permitting any tools/call poll.
+    record.effect = "possible".into();
+    Ok(())
+}
 fn settle(record: &mut Record, result: Result<Value>) {
     if terminal(&record.state) {
         return;
@@ -868,6 +887,7 @@ async fn execute_io(
     app: &tauri::AppHandle,
     prepared: &Prepared,
     cancelled: Arc<AtomicBool>,
+    lease: &Lease,
 ) -> Result<Value> {
     let limit = (prepared.definition.output_bytes as usize).min(MAX_OUTPUT);
     match &prepared.definition.binding {
@@ -926,19 +946,25 @@ async fn execute_io(
         }
         Binding::Mcp { .. } => {
             let captured = prepared.mcp.as_ref().ok_or("mcp-unavailable")?;
-            mcp::invoke(app, captured, &prepared.arguments, || {
-                edit_record(app, &prepared.record.id, |record| {
-                    recheck(app, prepared)?;
-                    same_capture(record, &prepared.record)?;
-                    if record.state != "running" {
-                        return Err("cancelled".into());
-                    }
-                    // Even a tool annotated read-only may mutate a remote service.
-                    record.effect = "possible".into();
+            let dispatch_check = || {
+                if lease.cancelled() {
+                    return Err("cancelled".into());
+                }
+                recheck(app, prepared)
+            };
+            mcp::invoke(
+                app,
+                captured,
+                &prepared.arguments,
+                || {
+                    edit_record(app, &prepared.record.id, |record| {
+                        dispatch_check()?;
+                        mark_mcp_dispatch(record, &prepared.record)
+                    })?;
                     Ok(())
-                })?;
-                Ok(())
-            })
+                },
+                dispatch_check,
+            )
             .await
         }
         _ => Err("unsupported-kind".into()),
@@ -999,7 +1025,7 @@ async fn run(app: &tauri::AppHandle, prepared: &Prepared, lease: Lease) -> Resul
     let result = monitor(
         &lease,
         prepared.definition.timeout_ms,
-        execute_io(app, prepared, cancelled.clone()),
+        execute_io(app, prepared, cancelled.clone(), &lease),
         || recheck(app, prepared),
     )
     .await;

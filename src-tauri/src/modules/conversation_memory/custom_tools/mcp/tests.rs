@@ -616,6 +616,162 @@ fn discovered_capability_fingerprint_cannot_cross_connection_revision_or_regrant
     assert!(contract(original, &definition, &changed).is_err());
 }
 #[test]
+fn dispatch_poll_and_revocation_share_the_native_authority_boundary() {
+    use std::{
+        cell::Cell,
+        future::{poll_fn, Future},
+        task::{Context, Poll, Waker},
+    };
+
+    for revoke_before_first_poll in [true, false] {
+        let lock = Mutex::new(());
+        let stopped = AtomicBool::new(false);
+        let polls = Cell::new(0);
+        let operation = poll_fn(|_| {
+            // A transport poll is ordered with the same lock used by a
+            // native revocation, never by a separate model-side permission.
+            assert!(lock.try_lock().is_err());
+            polls.set(polls.get() + 1);
+            Poll::<Result<()>>::Pending
+        });
+        let dispatch = guarded_dispatch(&lock, operation, || {
+            if stopped.load(Ordering::Acquire) {
+                Err("tool-revoked".into())
+            } else {
+                Ok(())
+            }
+        });
+        tokio::pin!(dispatch);
+        let mut cx = Context::from_waker(Waker::noop());
+        if !revoke_before_first_poll {
+            assert!(dispatch.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(polls.get(), 1);
+        }
+        // The pending future must not retain the authority lock. The exact
+        // competing revoke acquires it and wins before the next transport poll.
+        {
+            let _guard = lock.try_lock().expect("no guard across Pending");
+            stopped.store(true, Ordering::Release);
+        }
+        assert_eq!(
+            dispatch.as_mut().poll(&mut cx),
+            Poll::Ready(Err("tool-revoked".into()))
+        );
+        assert_eq!(polls.get(), if revoke_before_first_poll { 0 } else { 1 });
+    }
+}
+#[test]
+fn credential_rotation_publishes_revocation_before_writing_and_never_uses_stale_cas() {
+    use std::cell::{Cell, RefCell};
+
+    let mut configured = config();
+    configured.use_credential = true;
+    let registry = apply_connection(
+        &Registry::default(),
+        &owner(),
+        0,
+        ConnectionChange::Create { config: configured },
+    )
+    .unwrap();
+    let id = registry.connections[0].id.clone();
+    let registry = apply_connection(
+        &registry,
+        &owner(),
+        registry.revision,
+        ConnectionChange::Authorize { id: id.clone() },
+    )
+    .unwrap();
+    let registry = apply_connection(
+        &registry,
+        &owner(),
+        registry.revision,
+        ConnectionChange::Enable { id: id.clone() },
+    )
+    .unwrap();
+    let discovered = discovery();
+    let registry = register(&registry, &owner(), &registry.connections[0], &discovered).unwrap();
+    let old = latest(&registry.entries[0]).definition.clone();
+    assert!(contract(&registry.connections[0], &old, &discovered).is_ok());
+
+    for (access, expected) in [
+        (owner(), registry.revision - 1),
+        (
+            Access {
+                session: "foreign".into(),
+                ..owner()
+            },
+            registry.revision,
+        ),
+    ] {
+        assert!(commit_credential_change(
+            &registry,
+            &access,
+            expected,
+            &id,
+            || panic!("stale authority must not stop runtime"),
+            |_| panic!("stale authority must not publish"),
+            |_| panic!("stale authority must not write secret")
+        )
+        .is_err());
+    }
+
+    let invalidated = Cell::new(false);
+    assert!(commit_credential_change(
+        &registry,
+        &owner(),
+        registry.revision,
+        &id,
+        || invalidated.set(true),
+        |_| {
+            assert!(invalidated.get());
+            Err("injected registry failure".into())
+        },
+        |_| panic!("failed registry publication must not write secret")
+    )
+    .is_err());
+
+    let persisted = RefCell::new(None);
+    let runtime = Runtime::new();
+    assert!(commit_credential_change(
+        &registry,
+        &owner(),
+        registry.revision,
+        &id,
+        || runtime.stop("revoked"),
+        |next| {
+            assert!(runtime.stopped.load(Ordering::Acquire));
+            *persisted.borrow_mut() = Some(serde_json::to_vec(next).unwrap());
+            Ok(())
+        },
+        |account| {
+            assert_eq!(
+                format!("keyring:{account}"),
+                current(&registry.connections[0])
+                    .credential_ref
+                    .clone()
+                    .unwrap()
+            );
+            assert!(persisted.borrow().is_some());
+            Err("injected keyring failure".into())
+        }
+    )
+    .is_err());
+    // Simulate process restart from the exact published registry, including
+    // when the subsequent secret write failed. The old tool cannot dispatch.
+    let restarted: Registry = serde_json::from_slice(&persisted.into_inner().unwrap()).unwrap();
+    let connection = &restarted.connections[0];
+    assert_eq!(restarted.revision, registry.revision + 1);
+    assert_eq!(
+        current(connection).revision,
+        current(&registry.connections[0]).revision + 1
+    );
+    assert!(connection.discovery.is_none());
+    assert!(!current(connection).authorized);
+    assert!(!current(connection).enabled);
+    assert!(allowed(connection, &owner()).is_err());
+    assert!(contract(connection, &old, &discovered).is_err());
+}
+#[test]
 fn additive_restart_atomic_registry_persistence_and_corruption_checks() {
     let legacy: Registry =
         serde_json::from_value(json!({"schemaVersion":1,"revision":0,"entries":[]})).unwrap();

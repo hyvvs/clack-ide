@@ -1,5 +1,6 @@
 //! Explicit workspace-owned MCP connections in the existing T1 atomic registry.
 use super::*;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -411,6 +412,40 @@ fn apply_connection(
     Ok(next)
 }
 
+/// Called only under the central native registry lock after consent. Treat a
+/// rotation (including deletion or same-value replacement) as a new durable
+/// capability generation; publication must precede the keyring operation.
+fn commit_credential_change(
+    registry: &Registry,
+    access: &Access,
+    expected: u64,
+    id: &str,
+    invalidate_runtime: impl FnOnce(),
+    persist: impl FnOnce(&Registry) -> Result<()>,
+    write: impl FnOnce(&str) -> Result<()>,
+) -> Result<()> {
+    let connection = owned(registry, access, id)?;
+    assigned_to(connection, access)?;
+    let account = current(connection)
+        .credential_ref
+        .as_deref()
+        .ok_or("mcp-credential-not-configured")?
+        .strip_prefix("keyring:")
+        .ok_or("mcp-credential-scope")?;
+    let next = apply_connection(
+        registry,
+        access,
+        expected,
+        ConnectionChange::Edit {
+            id: id.into(),
+            config: current(connection).config.clone(),
+        },
+    )?;
+    invalidate_runtime();
+    persist(&next)?;
+    write(account)
+}
+
 fn assignment_definition(config: &Config) -> Definition {
     Definition {
         name: "custom_mcp_assignment".into(),
@@ -510,13 +545,12 @@ fn secret(app: &tauri::AppHandle, reference: Option<&str>) -> Result<Option<Stri
         return Ok(None);
     };
     let account = reference
-        .strip_prefix("keyring:mcp:")
+        .strip_prefix("keyring:")
         .ok_or("mcp-credential-scope")?;
-    let value = crate::modules::secrets::read_secret(
+    let value = crate::modules::secrets::read_mcp_secret(
         app,
         &app.state::<crate::modules::secrets::SecretsState>(),
-        "terax-ai",
-        &format!("mcp:{account}"),
+        account,
     )
     .map_err(|_| "mcp-credential-unavailable")?
     .ok_or("mcp-credential-unavailable")?;
@@ -658,11 +692,36 @@ pub(super) fn recheck(app: &tauri::AppHandle, captured: &Capture) -> Result<()> 
     )?;
     Ok(())
 }
+
+/// Serialize each transport poll with the existing T1/T2 authority lock.
+/// There is deliberately no guard across an await: a revocation that wins
+/// before a subsequent poll prevents that poll, while an already initiated
+/// remote request remains an uncertain external effect, never a replay.
+async fn guarded_dispatch<T>(
+    lock: &Mutex<()>,
+    operation: impl Future<Output = Result<T>>,
+    mut check: impl FnMut() -> Result<()>,
+) -> Result<T> {
+    use std::task::Poll;
+    tokio::pin!(operation);
+    std::future::poll_fn(|cx| {
+        let Ok(_guard) = lock.lock() else {
+            return Poll::Ready(Err("mcp-unavailable".into()));
+        };
+        if let Err(error) = check() {
+            return Poll::Ready(Err(error));
+        }
+        operation.as_mut().poll(cx)
+    })
+    .await
+}
+
 pub(super) async fn invoke(
     app: &tauri::AppHandle,
     captured: &Capture,
     arguments: &Value,
     before_send: impl FnOnce() -> Result<()>,
+    mut dispatch_check: impl FnMut() -> Result<()>,
 ) -> Result<Value> {
     let _slot = captured
         .runtime
@@ -674,11 +733,16 @@ pub(super) async fn invoke(
         &captured.live.credential_hash,
         secret(app, captured.provenance.credential_ref.as_deref()),
     )?;
-    let discovered = captured
-        .live
-        .client
-        .discover(captured.live.discovery.server.clone(), secret.as_deref())
-        .await;
+    let lock = app.state::<MemoryState>().owner("custom-tools")?;
+    let discovered = guarded_dispatch(
+        &lock,
+        captured
+            .live
+            .client
+            .discover(captured.live.discovery.server.clone(), secret.as_deref()),
+        &mut dispatch_check,
+    )
+    .await;
     if discovered.is_err() {
         captured.runtime.stop("failed");
     }
@@ -688,11 +752,15 @@ pub(super) async fn invoke(
         return Err("mcp-discovery-changed".into());
     }
     before_send()?;
-    let result = captured
-        .live
-        .client
-        .call(&captured.provenance.tool, arguments, secret.as_deref())
-        .await;
+    let result = guarded_dispatch(
+        &lock,
+        captured
+            .live
+            .client
+            .call(&captured.provenance.tool, arguments, secret.as_deref()),
+        dispatch_check,
+    )
+    .await;
     if result.is_err() {
         captured.runtime.stop("failed");
     }
@@ -996,8 +1064,8 @@ pub async fn mcp_connection_credential(
     {
         return Err("mcp-invalid-credential".into());
     }
-    let consent_app = app.clone();
-    let account = blocking(move || {
+    blocking(move || {
+        let consent_app = app;
         let captured = access(&consent_app, &session_id)?;
         let registry = load(&consent_app)?;
         let connection = owned(&registry, &captured, &id)?;
@@ -1005,45 +1073,44 @@ pub async fn mcp_connection_credential(
         if registry.revision != expected_revision {
             return Err("tool_stale_revision: reload and review again".into());
         }
-        let reference = current(connection)
+        current(connection)
             .credential_ref
             .as_deref()
             .ok_or("mcp-credential-not-configured")?;
         consent(
             &consent_app,
-            "Change credential for this destination",
+            "Change credential (disconnect and require fresh authorization)",
             &captured,
             connection,
         )?;
         let state = consent_app.state::<MemoryState>();
         let lock = state.owner("custom-tools")?;
         let _guard = lock.lock().map_err(|_| "mcp-unavailable")?;
-        if access(&consent_app, &session_id)? != captured
-            || load(&consent_app)?.revision != expected_revision
-        {
+        if access(&consent_app, &session_id)? != captured {
             return Err("tool_stale_revision: reload and review again".into());
         }
-        invalidate(&consent_app, &id, "revoked");
-        Ok(reference
-            .strip_prefix("keyring:")
-            .ok_or("mcp-credential-scope")?
-            .to_string())
+        let registry = load(&consent_app)?;
+        // Keep the central lock through durable generation invalidation and
+        // the keyring write; reconnect cannot publish between the two.
+        let result = commit_credential_change(
+            &registry,
+            &captured,
+            expected_revision,
+            &id,
+            || invalidate(&consent_app, &id, "revoked"),
+            |next| publish(&consent_app, next),
+            |account| {
+                crate::modules::secrets::write_mcp_secret(
+                    &consent_app,
+                    &consent_app.state::<crate::modules::secrets::SecretsState>(),
+                    account,
+                    password,
+                )
+                .map_err(|_| "mcp-credential-storage-failed".into())
+            },
+        );
+        let _ = consent_app.emit("clack:custom-tools-changed", json!(null));
+        result
     })
-    .await?;
-    let state = app.state::<crate::modules::secrets::SecretsState>();
-    let result = if let Some(password) = password {
-        crate::modules::secrets::secrets_set(
-            app.clone(),
-            state,
-            "terax-ai".into(),
-            account,
-            password,
-        )
-        .await
-    } else {
-        crate::modules::secrets::secrets_delete(app.clone(), state, "terax-ai".into(), account)
-            .await
-    };
-    let _ = app.emit("clack:custom-tools-changed", json!(null));
-    result.map_err(|_| "mcp-credential-storage-failed".into())
+    .await
 }
