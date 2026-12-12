@@ -423,25 +423,36 @@ export async function loadMessages(id: string, forChat = false): Promise<UIMessa
 }
 
 export function saveSessionsList(sessions: SessionMeta[], expected: SessionMeta[],
-  admission?: { sessionId: string; message: UIMessage }): Promise<void> {
+  admission?: { sessionId: string; message: UIMessage },
+  completion?: { sessionId: string; ready: Promise<boolean>; onReview: (value: unknown) => void }): Promise<void> {
   // Capture the caller's actual pre-mutation source, not a later observation
   // of native state. Both values are frozen at enqueue, not dispatch time.
   const value = structuredClone(sessions);
   const base = structuredClone(expected);
   const source = admission && structuredClone(admission);
+  const completionWriter = completion && transcriptWriters.get(completion.sessionId);
+  const completionBase = completionWriter?.tail?.base ?? completionWriter?.base;
   const write = (expectedTranscript?: TranscriptBase, precedingMessages?: Promise<void>) => writeSource(KEY_SESSIONS, async () => {
+    let result: unknown = null;
     try {
       await precedingMessages;
-      await invoke("conversation_source_set", { key: KEY_SESSIONS, value, expected: base,
+      const requestReview = completion && !source && await completion.ready.catch(() => false) &&
+        completionWriter && completionBase && transcriptWriters.get(completion.sessionId) === completionWriter &&
+        completionWriter.base === completionBase && !completionWriter.tail && !completionWriter.failure;
+      const review = await invoke<unknown>("conversation_source_set", { key: KEY_SESSIONS, value, expected: base,
         ...(source && expectedTranscript ? { admission: { ...source,
           expectedTranscriptRevision: expectedTranscript.revision,
           ...(expectedTranscript.legacyMessages ? { expectedLegacyMessages: expectedTranscript.legacyMessages } : {}),
-        } } : {}) });
+        } } : {}),
+        ...(requestReview ? { completion: { sessionId: completion.sessionId, transcriptRevision: completionBase.revision } } : {}) });
       metadataWriteFailure = undefined;
+      result = requestReview ? review : null;
     } catch (error) {
       metadataWriteFailure = new Error(`Session metadata was not acknowledged: ${String(error)}`);
       throw error;
     }
+    // A renderer consumer cannot undo an already acknowledged native write.
+    completion?.onReview(result);
   });
   return source ? commitTranscript(source.sessionId, write) : write();
 }

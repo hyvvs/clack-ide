@@ -1,0 +1,547 @@
+//! Deterministic completion review of a locked, acknowledged mission snapshot.
+//! A terminal provider response, Todo status, and delegated response digest
+//! are observations, not proof of semantic fulfillment.
+use super::{hash, Result};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum State {
+    Verified,
+    Unverified,
+    NotAttempted,
+    InProgress,
+    Failed,
+    Blocked,
+    Uncertain,
+}
+
+impl State {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Verified => "verified-complete",
+            Self::Unverified => "attempted-unverified",
+            Self::NotAttempted => "not-attempted",
+            Self::InProgress => "in-progress",
+            Self::Failed => "failed",
+            Self::Blocked => "blocked",
+            Self::Uncertain => "uncertain-external-outcome",
+        }
+    }
+}
+
+fn array<'a>(value: &'a Value, key: &str) -> Result<&'a Vec<Value>> {
+    value[key]
+        .as_array()
+        .ok_or_else(|| format!("mission_completion_invalid_{key}"))
+}
+
+/// Consume the exact locked snapshot, returning a review only after the
+/// terminal metadata write is acknowledged. A stale requested revision is
+/// not a reason to fabricate a review or keep transport running.
+pub(super) fn commit_review(
+    meta: &Value,
+    projection: &Value,
+    transcript: &Value,
+    expected_revision: u64,
+    commit: impl FnOnce() -> Result<()>,
+) -> Result<Option<Value>> {
+    let report = if transcript["revision"].as_u64() == Some(expected_revision) {
+        assess(meta, projection, transcript).ok()
+    } else {
+        None
+    };
+    commit()?;
+    Ok(report)
+}
+
+/// A review cannot authorize other metadata edits at the terminal boundary.
+pub(super) fn terminal_transition(prior: &Value, ended: &Value) -> bool {
+    if prior["run"]["state"] != "running"
+        || ended["run"]["state"] != "completed"
+        || !ended["run"]["endedAt"].as_u64().is_some_and(|end| {
+            prior["run"]["startedAt"]
+                .as_u64()
+                .is_some_and(|start| end >= start)
+        })
+    {
+        return false;
+    }
+    let mut expected = prior.clone();
+    expected["run"]["state"] = json!("completed");
+    expected["run"]["endedAt"] = ended["run"]["endedAt"].clone();
+    if let Some(run) = expected["run"].as_object_mut() {
+        run.remove("stop");
+    }
+    expected["updatedAt"] = ended["updatedAt"].clone();
+    expected == *ended
+}
+
+// An intentionally narrow positive contract. It must comprise the entire
+// admitted original, not a model-authored Todo, embedded claim, or extracted
+// fragment of an otherwise natural-language objective. The deliverable is
+// the exact visible response itself, checked against retained source bytes.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ExactResponse {
+    clack_acceptance: u32,
+    response_equals: String,
+}
+
+fn exact_response(meta: &Value, projection: &Value, messages: &[Value]) -> Option<(State, Value)> {
+    let instructions = projection["instructions"].as_array()?;
+    if instructions.len() != 1
+        || !meta["run"]["peerTaskId"].is_null()
+        || meta["run"]["state"] != "completed"
+        || meta["run"]["budget"]["phase"] != "complete"
+        || !projection["requirements"]["todos"].as_array()?.is_empty()
+        || [
+            "tasks",
+            "unattributedTaskIds",
+            "toolEffects",
+            "unattributedToolEffects",
+        ]
+        .iter()
+        .any(|key| !projection[*key].as_array().is_some_and(Vec::is_empty))
+    {
+        return None;
+    }
+    let original = &instructions[0]["original"];
+    let parts = original["parts"].as_array()?;
+    if original["role"] != "user" || parts.len() != 1 || parts[0]["type"] != "text" {
+        return None;
+    }
+    let source = parts[0]["text"].as_str()?;
+    if source.len() > 32_768 {
+        return None;
+    }
+    let contract: ExactResponse = serde_json::from_str(source).ok()?;
+    if contract.clack_acceptance != 1
+        || contract.response_equals.is_empty()
+        || contract.response_equals.len() > 4096
+    {
+        return None;
+    }
+    let start = messages.iter().position(|message| message == original)?;
+    let tail = &messages[start + 1..];
+    if tail.len() != 1 || tail[0]["role"] != "assistant" {
+        return None;
+    }
+    let response = &tail[0];
+    if response["metadata"]["clackAnswer"]["state"] != "complete" {
+        return None;
+    }
+    let mut visible = String::new();
+    for part in response["parts"].as_array()? {
+        match part["type"].as_str()? {
+            "text" => {
+                if part["state"] == "streaming" {
+                    return None;
+                }
+                visible.push_str(part["text"].as_str()?);
+            }
+            "reasoning" | "step-start" => {}
+            _ => return None,
+        }
+    }
+    let state = if visible == contract.response_equals {
+        State::Verified
+    } else {
+        State::Failed
+    };
+    Some((
+        state,
+        json!({
+            "kind": "exact-response-v1",
+            "instructionId": original["id"],
+            "instructionDigest": hash(original).ok()?,
+            "responseId": response["id"],
+            "responseDigest": hash(response).ok()?
+        }),
+    ))
+}
+
+pub(super) fn assess(meta: &Value, projection: &Value, transcript: &Value) -> Result<Value> {
+    if meta["run"]["state"] != "completed" || meta["id"] != projection["sessionId"] {
+        return Err("mission_completion_not_terminal".into());
+    }
+    let run = &meta["run"];
+    if [
+        "missionId",
+        "missionRevision",
+        "executionGeneration",
+        "startedAt",
+    ]
+    .iter()
+    .any(|key| run[*key].is_null() || run[*key] != projection["execution"][*key])
+        || transcript["revision"].as_u64().is_none()
+        || transcript["revision"] != projection["transcriptRevision"]
+        || run["endedAt"].as_u64().is_none()
+    {
+        return Err("mission_completion_source_mismatch".into());
+    }
+    let messages = array(transcript, "messages")?;
+    let instructions = array(projection, "instructions")?;
+    if instructions.is_empty()
+        || instructions.len() as u64 != meta["mission"]["revision"].as_u64().unwrap_or(0)
+    {
+        return Err("mission_completion_instruction_coverage".into());
+    }
+    let contract = exact_response(meta, projection, messages);
+    let mut rows = Vec::new();
+    let mut aggregate = State::Verified;
+    let mut push = |kind: &str, id: &Value, state: State, reason: &str| {
+        aggregate = aggregate.max(state);
+        rows.push(json!({"kind":kind,"id":id,"state":state.label(),"reason":reason}));
+    };
+    for (index, instruction) in instructions.iter().enumerate() {
+        if instruction["revision"].as_u64() != Some(index as u64 + 1) {
+            return Err("mission_completion_instruction_coverage".into());
+        }
+        let state = if instruction["original"].is_null() {
+            State::Blocked
+        } else {
+            let start = messages
+                .iter()
+                .position(|message| message == &instruction["original"])
+                .ok_or("mission_completion_original_missing")?;
+            let attempted = messages[start + 1..]
+                .iter()
+                .take_while(|message| message["role"] != "user")
+                .any(|message| {
+                    message["role"] == "assistant"
+                        && message["parts"].as_array().is_some_and(|parts| {
+                            parts.iter().any(|part| {
+                                part["type"].as_str().is_some_and(|kind| {
+                                    kind.starts_with("tool-")
+                                        || kind == "dynamic-tool"
+                                        || (kind == "text"
+                                            && part["text"]
+                                                .as_str()
+                                                .is_some_and(|text| !text.is_empty()))
+                                })
+                            })
+                        })
+                });
+            contract.as_ref().map_or(
+                if attempted {
+                    State::Unverified
+                } else {
+                    State::NotAttempted
+                },
+                |(state, _)| *state,
+            )
+        };
+        push(
+            "instruction",
+            &instruction["revision"],
+            state,
+            match state {
+                State::Verified => "exact-response-contract-matched",
+                State::Failed => "exact-response-contract-mismatch",
+                State::Blocked => "original-admission-unavailable",
+                State::NotAttempted => "no-retained-attempt-after-admission",
+                _ => "independent-semantic-review-required",
+            },
+        );
+    }
+    for todo in array(&projection["requirements"], "todos")? {
+        // Supersession is a plan relationship, not an accepted instruction
+        // deletion or independently proven semantic replacement.
+        if todo["superseded"] == true {
+            continue;
+        }
+        let state = match todo["status"].as_str() {
+            Some("completed") => State::Unverified,
+            Some("pending") => State::NotAttempted,
+            Some("in_progress" | "interrupted") => State::InProgress,
+            Some("failed") => State::Failed,
+            Some("blocked" | "cancelled") => State::Blocked,
+            _ => return Err("mission_completion_invalid_todo_status".into()),
+        };
+        push(
+            "requirement",
+            &todo["id"],
+            state,
+            "durable-plan-status-not-semantic-proof",
+        );
+    }
+    let tasks = array(projection, "tasks")?;
+    let task_by_id: BTreeMap<_, _> = tasks
+        .iter()
+        .map(|task| {
+            Ok((
+                task["id"]
+                    .as_str()
+                    .ok_or("mission_completion_invalid_task")?,
+                task,
+            ))
+        })
+        .collect::<Result<_>>()?;
+    for task in tasks {
+        let mut state = match task["status"].as_str() {
+            Some("completed") => State::Unverified,
+            Some("waiting" | "queued") => State::NotAttempted,
+            Some("running") => State::InProgress,
+            Some("failed") => State::Failed,
+            Some("blocked" | "cancelled") => State::Blocked,
+            _ => return Err("mission_completion_invalid_task_status".into()),
+        };
+        if task["dependsOn"].as_array().is_some_and(|dependencies| {
+            dependencies.iter().any(|dep| {
+                !dep.as_str()
+                    .and_then(|id| task_by_id.get(id))
+                    .is_some_and(|dep| {
+                        dep["status"] == "completed"
+                            && matches!(
+                                dep["resultSource"].as_str(),
+                                Some("revalidated-original" | "revalidated-no-text-response")
+                            )
+                    })
+            })
+        }) || (task["status"] == "completed"
+            && !matches!(
+                task["resultSource"].as_str(),
+                Some("revalidated-original" | "revalidated-no-text-response")
+            ))
+        {
+            state = State::Blocked;
+        }
+        push(
+            "task",
+            &task["id"],
+            state,
+            "dependency-and-original-evidence-review",
+        );
+    }
+    for id in array(projection, "unattributedTaskIds")? {
+        push(
+            "unattributed-task",
+            id,
+            State::Blocked,
+            "execution-attribution-unavailable",
+        );
+    }
+    for (key, kind) in [
+        ("toolEffects", "native-effect"),
+        ("unattributedToolEffects", "unattributed-effect"),
+    ] {
+        for effect in array(projection, key)? {
+            let state = if matches!(effect["effect"].as_str(), Some("possible" | "unknown")) {
+                State::Uncertain
+            } else {
+                match effect["state"].as_str() {
+                    Some("awaiting-approval" | "approved") => State::Blocked,
+                    Some("running") => State::InProgress,
+                    Some("failed" | "timed-out" | "interrupted") => State::Failed,
+                    Some("denied" | "cancelled") => State::Blocked,
+                    Some("succeeded") => State::Unverified,
+                    _ => return Err("mission_completion_invalid_effect_status".into()),
+                }
+            };
+            push(
+                kind,
+                &effect["id"],
+                state,
+                "native-outcome-not-semantic-proof",
+            );
+        }
+    }
+    // Include unresolved SDK approvals, including legacy history that
+    // cannot safely be attributed to the current mission.
+    for message in messages {
+        if message["role"] != "assistant" {
+            continue;
+        }
+        if let Some(parts) = message["parts"].as_array() {
+            for (index, part) in parts.iter().enumerate() {
+                if part["state"] == "approval-requested" {
+                    push(
+                        "approval",
+                        &json!(format!(
+                            "{}:{index}",
+                            message["id"].as_str().unwrap_or("unknown")
+                        )),
+                        State::Blocked,
+                        "approval-pending",
+                    );
+                }
+            }
+        }
+    }
+    let outcome = match aggregate {
+        State::Verified => "verified",
+        State::Unverified => "unverified",
+        State::NotAttempted | State::InProgress => "unfinished",
+        State::Failed => "failed",
+        State::Blocked => "blocked",
+        State::Uncertain => "uncertain-external-outcome",
+    };
+    Ok(json!({
+        "sessionId": meta["id"],
+        "execution": projection["execution"],
+        "endedAt": meta["run"]["endedAt"],
+        "transcriptRevision": transcript["revision"],
+        "requirementRevision": projection["requirements"]["revision"],
+        "peerRevision": projection["peerRevision"],
+        "sourceDigest": hash(&json!({"meta": meta, "projection": projection, "transcript": transcript}))?,
+        "outcome": outcome,
+        "obligations": rows,
+        "verification": contract.map(|(_, proof)| proof),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(original: &str, answer: &str) -> (Value, Value, Value) {
+        let original =
+            json!({"id":"request","role":"user","parts":[{"type":"text","text":original}]});
+        let meta = json!({"id":"chat","updatedAt":2,"mission":{"revision":1},"run":{"missionId":"mission","missionRevision":1,"executionGeneration":1,"startedAt":1,"state":"completed","endedAt":2,"budget":{"phase":"complete"}}});
+        let transcript = json!({"revision":2,"messages":[original,{"id":"answer","role":"assistant",
+            "parts":[{"type":"step-start"},{"type":"text","text":answer}],
+            "metadata":{"clackAnswer":{"state":"complete"}}}]});
+        let projection = json!({"sessionId":"chat","transcriptRevision":2,"execution":{"missionId":"mission","missionRevision":1,"executionGeneration":1,"startedAt":1},
+            "instructions":[{"revision":1,"original":original}],"requirements":{"revision":0,"todos":[]},
+            "peerRevision":0,"tasks":[],"unattributedTaskIds":[],"toolEffects":[],"unattributedToolEffects":[]});
+        (meta, projection, transcript)
+    }
+
+    #[test]
+    fn terminal_receipt_requires_matching_revision_and_commit_acknowledgement() {
+        let (meta, packet, transcript) =
+            fixture(r#"{"clackAcceptance":1,"responseEquals":"OK"}"#, "OK");
+        let mut writes = 0;
+        let report = commit_review(&meta, &packet, &transcript, 2, || {
+            writes += 1;
+            Ok(())
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(report["outcome"], "verified");
+        assert_eq!(writes, 1);
+        assert!(commit_review(&meta, &packet, &transcript, 1, || {
+            writes += 1;
+            Ok(())
+        })
+        .unwrap()
+        .is_none());
+        assert_eq!(writes, 2);
+        assert!(commit_review(&meta, &packet, &transcript, 2, || {
+            Err("simulated uncertain write".into())
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn stale_execution_and_missing_original_cannot_verify() {
+        let (meta, mut packet, mut transcript) =
+            fixture(r#"{"clackAcceptance":1,"responseEquals":"OK"}"#, "OK");
+        packet["execution"]["executionGeneration"] = json!(2);
+        assert!(assess(&meta, &packet, &transcript).is_err());
+        packet["execution"]["executionGeneration"] = json!(1);
+        transcript["revision"] = json!(3);
+        assert!(assess(&meta, &packet, &transcript).is_err());
+        transcript["revision"] = json!(2);
+        transcript["messages"][0]["parts"][0]["text"] = json!("foreign original");
+        assert!(assess(&meta, &packet, &transcript).is_err());
+    }
+
+    #[test]
+    fn terminal_review_cannot_authorize_other_metadata_mutations() {
+        let (ended, _, _) = fixture("Build the app", "Done");
+        let mut prior = ended.clone();
+        prior["run"]["state"] = json!("running");
+        prior["run"].as_object_mut().unwrap().remove("endedAt");
+        prior["updatedAt"] = json!(1);
+        assert!(terminal_transition(&prior, &ended));
+        let mut changed = ended.clone();
+        changed["run"]["executionGeneration"] = json!(2);
+        assert!(!terminal_transition(&prior, &changed));
+        changed = ended.clone();
+        changed["run"]["budget"]["phase"] = json!("failed");
+        assert!(!terminal_transition(&prior, &changed));
+        assert!(!terminal_transition(&ended, &ended));
+    }
+
+    #[test]
+    fn a_model_stop_and_completed_todo_are_not_semantic_proof() {
+        let (meta, mut packet, transcript) = fixture("Build the app", "Everything is done");
+        packet["requirements"]["todos"] = json!([{"id":"build","status":"completed"}]);
+        let report = assess(&meta, &packet, &transcript).unwrap();
+        assert_eq!(report["outcome"], "unverified");
+        assert_eq!(report["obligations"][1]["state"], "attempted-unverified");
+        packet["requirements"]["todos"][0]["status"] = json!("pending");
+        assert_eq!(
+            assess(&meta, &packet, &transcript).unwrap()["outcome"],
+            "unfinished"
+        );
+    }
+
+    #[test]
+    fn missing_dependencies_missing_originals_approval_and_uncertain_effects_block() {
+        let (meta, mut packet, mut transcript) = fixture("Build the app", "Done");
+        packet["tasks"] = json!([{"id":"child","status":"completed","dependsOn":["missing"],"resultSource":"revalidated-original"}]);
+        assert_eq!(
+            assess(&meta, &packet, &transcript).unwrap()["outcome"],
+            "blocked"
+        );
+        packet["tasks"] = json!([]);
+        packet["instructions"][0]["original"] = Value::Null;
+        assert_eq!(
+            assess(&meta, &packet, &transcript).unwrap()["outcome"],
+            "blocked"
+        );
+        packet["instructions"][0]["original"] = transcript["messages"][0].clone();
+        transcript["messages"][1]["parts"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":"tool-write_file","state":"approval-requested"}));
+        assert_eq!(
+            assess(&meta, &packet, &transcript).unwrap()["outcome"],
+            "blocked"
+        );
+        packet["unattributedToolEffects"] =
+            json!([{"id":"prior","state":"interrupted","effect":"unknown"}]);
+        assert_eq!(
+            assess(&meta, &packet, &transcript).unwrap()["outcome"],
+            "uncertain-external-outcome"
+        );
+    }
+
+    #[test]
+    fn only_a_whole_explicit_exact_response_contract_can_verify() {
+        let (meta, mut packet, mut transcript) =
+            fixture(r#"{"clackAcceptance":1,"responseEquals":"OK"}"#, "OK");
+        let verified = assess(&meta, &packet, &transcript).unwrap();
+        assert_eq!(verified["outcome"], "verified");
+        assert_eq!(verified["verification"]["kind"], "exact-response-v1");
+        assert_eq!(verified, assess(&meta, &packet, &transcript).unwrap());
+        transcript["messages"][1]["parts"][1]["text"] = json!("OK but not exactly");
+        let failed = assess(&meta, &packet, &transcript).unwrap();
+        assert_eq!(failed["outcome"], "failed");
+        assert_ne!(verified["sourceDigest"], failed["sourceDigest"]);
+        transcript["messages"][1]["parts"][1]["text"] = json!("OK");
+        packet["toolEffects"] = json!([{"id":"external","state":"succeeded","effect":"reported"}]);
+        assert_eq!(
+            assess(&meta, &packet, &transcript).unwrap()["outcome"],
+            "unverified"
+        );
+        packet["toolEffects"] = json!([]);
+        transcript["messages"][1]["metadata"]["clackAnswer"]["state"] = json!("incomplete");
+        assert_eq!(
+            assess(&meta, &packet, &transcript).unwrap()["outcome"],
+            "unverified"
+        );
+        let (meta, packet, transcript) = fixture(
+            r#"{"clackAcceptance":1,"responseEquals":"OK","extra":"Build app too"}"#,
+            "OK",
+        );
+        assert_eq!(
+            assess(&meta, &packet, &transcript).unwrap()["outcome"],
+            "unverified"
+        );
+    }
+}

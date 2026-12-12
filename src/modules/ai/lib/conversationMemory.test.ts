@@ -256,6 +256,47 @@ describe("existing session persistence integration", () => {
     });
   });
 
+  it("requests terminal review only after the captured final transcript is acknowledged", async () => {
+    let release!: () => void;
+    const receipt = { outcome: "unverified" };
+    mocks.invoke.mockImplementationOnce(() => new Promise<void>(resolve => { release = resolve; }))
+      .mockResolvedValueOnce(receipt);
+    const id = "completion-review";
+    const prior = [{ id, title: "Mission", createdAt: 1, updatedAt: 1 }];
+    const next = [{ ...prior[0], updatedAt: 2 }];
+    const onReview = vi.fn();
+    const tail = saveMessages(id, [message]);
+    const terminal = saveSessionsList(next, prior, undefined, {
+      sessionId: id, ready: tail.then(() => true, () => false), onReview,
+    });
+    await vi.waitFor(() => expect(mocks.invoke).toHaveBeenCalledTimes(1));
+    expect(onReview).not.toHaveBeenCalled();
+    release();
+    await Promise.all([tail, terminal]);
+    expect(mocks.invoke).toHaveBeenNthCalledWith(2, "conversation_source_set", {
+      key: "sessions", value: next, expected: prior,
+      completion: { sessionId: id, transcriptRevision: 1 },
+    });
+    expect(onReview).toHaveBeenCalledExactlyOnceWith(receipt);
+  });
+
+  it("settles transport without review when final transcript persistence fails", async () => {
+    const id = "failed-completion-tail";
+    const prior = [{ id, title: "Mission", createdAt: 1, updatedAt: 1 }];
+    const next = [{ ...prior[0], updatedAt: 2 }];
+    const onReview = vi.fn();
+    mocks.invoke.mockRejectedValueOnce("disk unavailable");
+    const tail = saveMessages(id, [message]);
+    await saveSessionsList(next, prior, undefined, {
+      sessionId: id, ready: tail.then(() => true, () => false), onReview,
+    });
+    expect(mocks.invoke).toHaveBeenLastCalledWith("conversation_source_set", {
+      key: "sessions", value: next, expected: prior,
+    });
+    expect(onReview).toHaveBeenCalledExactlyOnceWith(null);
+    await expect(awaitSessionWrites(id)).rejects.toThrow("disk unavailable");
+  });
+
   it("keeps same-chat write order while unrelated chats persist independently", async () => {
     let release: () => void = () => undefined;
     mocks.invoke.mockImplementationOnce(

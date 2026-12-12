@@ -26,6 +26,7 @@ pub mod checkpoint;
 pub mod custom_tools;
 pub mod fallback;
 mod mission;
+mod mission_completion;
 mod mission_context;
 pub mod peer_ledger;
 pub mod project;
@@ -1363,6 +1364,9 @@ pub async fn conversation_session_get(app: tauri::AppHandle, key: String) -> Res
         if let Some(id) = key.strip_prefix("mission-restoration:") {
             return mission_context::read_restoration(&app, id).map(Some);
         }
+        if let Some(id) = key.strip_prefix("mission-completion:") {
+            return mission_context::read_completion(&app, id).map(Some);
+        }
         app.state::<MemoryState>()
             .sessions
             .get(&session_path(&app)?, &key)
@@ -1616,6 +1620,13 @@ pub async fn conversation_memory_cancel(
 
 // Session writes share owner locks with memory publication. No memory command
 // writes the original transcript; legacy readers keep their existing layout.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CompletionRequest {
+    session_id: String,
+    transcript_revision: u64,
+}
+
 #[tauri::command]
 pub async fn conversation_source_set(
     app: tauri::AppHandle,
@@ -1624,10 +1635,11 @@ pub async fn conversation_source_set(
     value: Value,
     expected: Option<Value>,
     admission: Option<mission::AdmissionSource>,
-) -> Result<()> {
+    completion: Option<CompletionRequest>,
+) -> Result<Option<Value>> {
     let state = state.inner().clone();
     blocking(move || {
-        if key != "sessions" && admission.is_some() {
+        if key != "sessions" && (admission.is_some() || completion.is_some()) {
             return Err("mission_instruction_source_mismatch".into());
         }
         if let Some(scope) = todo_ledger::Scope::parse(&key)? {
@@ -1653,13 +1665,16 @@ pub async fn conversation_source_set(
                 {
                     return Err("todo_delete_requires_committed_session_removal".into());
                 }
-                return state.todos.delete(&todo_path, &scope);
+                return state.todos.delete(&todo_path, &scope).map(|_| None);
             }
             let expected: todo_ledger::Expected =
                 serde_json::from_value(expected.ok_or("todo_expected_owner_missing")?)
                     .map_err(|_| "todo_expected_owner_invalid")?;
             todo_ledger::guard_owner(current.ok_or("todo_session_missing")?, &scope, &expected)?;
-            return state.todos.compare(&todo_path, &scope, &expected, value);
+            return state
+                .todos
+                .compare(&todo_path, &scope, &expected, value)
+                .map(|_| None);
         }
         let _metadata = if key == "sessions" {
             Some(state.metadata.lock().map_err(|e| e.to_string())?)
@@ -1702,51 +1717,105 @@ pub async fn conversation_source_set(
             .iter()
             .map(|lock| lock.lock().map_err(|e| e.to_string()))
             .collect::<Result<Vec<_>>>()?;
-        let _collection = CONTENT_COLLECTION.read().map_err(|e| e.to_string())?;
-        let (root, _) = paths(&app)?;
-        for id in &ids {
-            if read_manifest(&root, id)
-                .ok()
-                .flatten()
-                .is_some_and(|manifest| manifest.deleted)
-                && (key != "sessions"
-                    || value.as_array().is_some_and(|sessions| {
-                        sessions.iter().any(|meta| meta["id"].as_str() == Some(id))
-                    }))
-            {
-                return Err("memory_session_deleted".into());
+        // For a completion review the native tool gate must precede the
+        // collection lock, just as on execution. Keep the existing collection
+        // fence across the original metadata/transcript CAS and synchronization.
+        let commit = |value: Value| -> Result<()> {
+            let _collection = CONTENT_COLLECTION.read().map_err(|e| e.to_string())?;
+            let (root, _) = paths(&app)?;
+            for id in &ids {
+                if read_manifest(&root, id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|manifest| manifest.deleted)
+                    && (key != "sessions"
+                        || value.as_array().is_some_and(|sessions| {
+                            sessions.iter().any(|meta| meta["id"].as_str() == Some(id))
+                        }))
+                {
+                    return Err("memory_session_deleted".into());
+                }
             }
-        }
-        if key == "sessions" {
-            let expected = expected.as_ref().ok_or("session_source_expected_missing")?;
-            if let Some(source) = admission.as_ref() {
+            if key == "sessions" {
+                let expected = expected.as_ref().ok_or("session_source_expected_missing")?;
+                if let Some(source) = admission.as_ref() {
+                    state
+                        .sessions
+                        .admit_session(&path, expected, value, source)?;
+                } else {
+                    state.sessions.compare_sessions(&path, expected, value)?;
+                }
+            } else if let Some(id) = key.strip_prefix("messages:") {
+                let expected: session_file::TranscriptExpected =
+                    serde_json::from_value(expected.clone().ok_or("transcript_expected_missing")?)
+                        .map_err(|_| "transcript_expected_invalid")?;
+                // The target owner lock also fences peer-result admission. Read
+                // only its retained evidence references before entering SessionFile.
+                let sources = peer_ledger::result_sources(&app, id)?;
                 state
                     .sessions
-                    .admit_session(&path, expected, value, source)?;
-            } else {
-                state.sessions.compare_sessions(&path, expected, value)?;
+                    .compare_transcript_with_evidence(&path, id, &expected, value, &sources)?;
             }
-        } else if let Some(id) = key.strip_prefix("messages:") {
-            let expected: session_file::TranscriptExpected =
-                serde_json::from_value(expected.ok_or("transcript_expected_missing")?)
-                    .map_err(|_| "transcript_expected_invalid")?;
-            // The target owner lock also fences peer-result admission. Read
-            // only its retained evidence references before entering SessionFile.
-            let sources = peer_ledger::result_sources(&app, id)?;
-            state
-                .sessions
-                .compare_transcript_with_evidence(&path, id, &expected, value, &sources)?;
-        }
-        for id in ids {
-            if let Ok(originals) = originals(&app, &id) {
-                // A damaged derived store must not block saving the original chat.
-                if let Err(error) = synchronize(&root, &originals) {
-                    log::warn!("Conversation memory unavailable: {error}");
+            for id in &ids {
+                if let Ok(originals) = originals(&app, id) {
+                    // A damaged derived store must not block saving the original chat.
+                    if let Err(error) = synchronize(&root, &originals) {
+                        log::warn!("Conversation memory unavailable: {error}");
+                    }
+                    let _ = app.emit("clack:conversation-memory", id);
                 }
-                let _ = app.emit("clack:conversation-memory", &id);
+            }
+            Ok(())
+        };
+        // The SDK stop remains a transport state. A requested review is
+        // native-derived and returned only after the actual metadata CAS;
+        // stale/unreadable evidence never certifies fulfillment. The terminal
+        // response must still be allowed to settle without verification.
+        if let Some(request) = completion.as_ref().filter(|_| admission.is_none()) {
+            if let (Some(old), Some(next)) = (
+                expected.as_ref().and_then(Value::as_array),
+                value.as_array(),
+            ) {
+                let prior = old.iter().find(|entry| entry["id"] == request.session_id);
+                let ended = next.iter().find(|entry| entry["id"] == request.session_id);
+                if let (Some(prior), Some(ended)) = (prior, ended) {
+                    if mission_completion::terminal_transition(prior, ended)
+                        && ids.len() == 1
+                        && ids.contains(&request.session_id)
+                    {
+                        let reviewed = mission_context::with_snapshot_locked(
+                            &app,
+                            &request.session_id,
+                            old,
+                            &ids,
+                            true,
+                            |_, projection, transcript| {
+                                mission_completion::commit_review(
+                                    ended,
+                                    &projection,
+                                    transcript,
+                                    request.transcript_revision,
+                                    || commit(value.clone()),
+                                )
+                            },
+                        );
+                        // Outer error is snapshot acquisition failure, before
+                        // the callback; a failed commit is never retried here.
+                        match reviewed {
+                            Ok(committed) => return committed,
+                            Err(error)
+                                if error.starts_with("mission_completion_root_not_durable") =>
+                            {
+                                return Err(error)
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
             }
         }
-        Ok(())
+        commit(value)?;
+        Ok(None)
     })
     .await
 }

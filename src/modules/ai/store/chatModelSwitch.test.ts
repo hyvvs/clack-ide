@@ -32,7 +32,7 @@ import {
   savedProviderModelSelectionId,
 } from "@/modules/ai/lib/savedProviderModels";
 import type { SessionMeta, SessionRunState } from "@/modules/ai/lib/sessions";
-import { saveMessages } from "@/modules/ai/lib/sessions";
+import { saveMessages, saveSessionsList } from "@/modules/ai/lib/sessions";
 import { getOrCreateChat, sendMessageToSession } from "./chatRuntime";
 import {
   cancelRun,
@@ -212,6 +212,39 @@ afterEach(() => {
 });
 
 describe("model switching in an existing chat", () => {
+  it("requests native fulfillment review at the actual terminal run boundary", async () => {
+    const chat = getOrCreateChat("chat-a");
+    await sendMessageToSession("chat-a", { text: "Build and verify the app" });
+    expect(chat.error).toBeUndefined();
+    const previous = useChatStore.getState().sessions[0].run;
+    expect(previous?.state).toBe("running");
+    useChatStore.getState().finishRun("chat-a", "completed");
+    const ended = useChatStore.getState().sessions[0].run;
+    expect(ended?.state).toBe("completed");
+    const calls = vi.mocked(saveSessionsList).mock.calls;
+    const request = calls[calls.length - 1]?.[3];
+    expect(request?.sessionId).toBe("chat-a");
+    expect(await request?.ready).toBe(true);
+    const writes = vi.mocked(saveMessages).mock.calls;
+    expect(writes[writes.length - 1]?.[1]).toEqual(chat.messages);
+    expect(useChatStore.getState().runtimeBySession["chat-a"].completionReview).toBeNull();
+    if (!ended || !request) throw new Error("Missing terminal review request");
+    const receipt = {
+      sessionId: "chat-a", execution: {
+        missionId: ended.missionId, missionRevision: ended.missionRevision,
+        executionGeneration: ended.executionGeneration, startedAt: ended.startedAt,
+      }, endedAt: ended.endedAt, transcriptRevision: 1, requirementRevision: 0,
+      peerRevision: 0, sourceDigest: "a".repeat(64), outcome: "uncertain-external-outcome",
+      obligations: [{ kind: "native-effect", id: "receipt", state: "uncertain-external-outcome", reason: "external effect" }],
+      verification: null,
+    };
+    request.onReview(receipt);
+    expect(useChatStore.getState().runtimeBySession["chat-a"].completionReview).toEqual(receipt);
+    await sendMessageToSession("chat-a", { text: "A new objective" });
+    request.onReview({ ...receipt, sourceDigest: "b".repeat(64) });
+    expect(useChatStore.getState().runtimeBySession["chat-a"].completionReview?.sourceDigest).not.toBe("b".repeat(64));
+  });
+
   it.each(["restore", "stale", "concurrent", "cancelled"] as const)("handles %s of a lost accepted original before persisting and dispatching a follow-up", async (policy) => {
     const chat = getOrCreateChat("chat-a");
     await sendMessageToSession("chat-a", { text: "ORIGINAL_RESTORATION_MARKER" });

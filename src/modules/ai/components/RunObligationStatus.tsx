@@ -1,14 +1,16 @@
 import type { UIMessage } from "ai";
 import { useEffect, useMemo, useState } from "react";
 import { native } from "../lib/native";
+import { loadMissionCompletion, type MissionCompletionReview } from "../lib/missionCompletion";
 import {
   inspectRunObligations,
   type RunObligationReport,
 } from "../lib/runObligations";
 import type { SessionRun } from "../lib/sessions";
-import { workspaceEnvironmentFromId } from "../lib/sessions";
+import { awaitSessionWrites, workspaceEnvironmentFromId } from "../lib/sessions";
+import { useChatStore } from "../store/chatStore";
 import { usePeerTaskStore } from "../store/peerTaskStore";
-import { useTodosStore } from "../store/todoStore";
+import { flushTodoPersistence, useTodosStore } from "../store/todoStore";
 
 const EMPTY: never[] = [];
 
@@ -38,6 +40,42 @@ export function RunObligationStatus({
   const todos = useTodosStore((s) => s.missionBySession[sessionId] === run.missionId
     ? s.bySession[sessionId] : undefined) ?? EMPTY;
   const peerTasks = usePeerTaskStore((s) => s.tasks);
+  const terminalReview = useChatStore((s) => s.runtimeBySession[sessionId]?.completionReview);
+  const nativeReviewRequired = run.state === "completed" && !!run.missionId;
+  const [completion, setCompletion] = useState<{
+    run: SessionRun; messages: UIMessage[]; todos: typeof todos;
+    peerTasks: typeof peerTasks; terminalReview: typeof terminalReview;
+    review: MissionCompletionReview | null;
+  } | null>(null);
+  useEffect(() => {
+    if (!nativeReviewRequired) return;
+    let active = true;
+    let sequence = 0;
+    const refresh = () => {
+      const request = ++sequence;
+      setCompletion(null);
+      // Re-read native authority on reopen and after any observed relevant
+      // change. The terminal receipt is a wakeup, not current proof.
+      void Promise.all([awaitSessionWrites(sessionId), flushTodoPersistence()])
+        .then(() => loadMissionCompletion(sessionId, run))
+        .catch(() => null)
+        .then(review => {
+          if (active && sequence === request)
+            setCompletion({ run, messages, todos, peerTasks, terminalReview, review });
+        });
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 30_000);
+    window.addEventListener("focus", refresh);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      window.removeEventListener("focus", refresh);
+    };
+  }, [nativeReviewRequired, sessionId, run, messages, todos, peerTasks, terminalReview]);
+  const nativeReview = completion?.run === run && completion.messages === messages &&
+    completion.todos === todos && completion.peerTasks === peerTasks &&
+    completion.terminalReview === terminalReview ? completion.review : null;
   const [witness, setWitness] = useState<{
     key: string;
     revision: string | null;
@@ -123,6 +161,8 @@ export function RunObligationStatus({
   return (
     <RunObligationEvidence
       report={report}
+      nativeReviewRequired={nativeReviewRequired}
+      nativeReview={nativeReview}
       continuation={continuation}
       lastSourceObservation={
         witness?.key === witnessKey ? witness.observedAt : undefined
@@ -135,9 +175,13 @@ export function RunObligationEvidence({
   report,
   continuation,
   lastSourceObservation,
+  nativeReviewRequired = false,
+  nativeReview,
 }: {
   report: RunObligationReport;
   lastSourceObservation?: number;
+  nativeReviewRequired?: boolean;
+  nativeReview?: MissionCompletionReview | null;
   continuation:
     | "continue"
     | "explicit-limit-extension"
@@ -157,10 +201,25 @@ export function RunObligationEvidence({
     >
       <div className="font-medium text-[var(--clack-text-1)]">
         Task status:{" "}
-        {report.outcome === "verified"
+        {nativeReviewRequired
+          ? nativeReview?.outcome === "verified"
+            ? "verified at native snapshot (exact response only)"
+            : nativeReview?.outcome.replace(/-/g, " ") ?? "unverified — native review unavailable"
+          : report.outcome === "verified"
           ? "independently verified"
           : report.outcome}
       </div>
+      {nativeReviewRequired && nativeReview ? (
+        <div>
+          Native completion snapshot: transcript {nativeReview.transcriptRevision}, requirements {nativeReview.requirementRevision}, peers {nativeReview.peerRevision}.
+          {" "}This is a source-bound observation, not ongoing permission or verification of later changes.
+          {nativeReview.obligations.filter(row => row.state !== "verified-complete").slice(0, 8).map(row => (
+            <div key={`${row.kind}:${row.id}`} className="break-words">
+              {row.kind} {row.id}: {row.state.replace(/-/g, " ")} — {row.reason.replace(/-/g, " ")}
+            </div>
+          ))}
+        </div>
+      ) : null}
       <div className="break-words">{report.terminalReason}</div>
       <div className="text-[var(--clack-text-3)]">
         Plan: {report.obligations.length} tracked; {claimed.length} marked done

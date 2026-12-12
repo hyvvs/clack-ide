@@ -67,4 +67,26 @@ describe("R3a visible run evidence", () => {
     expect(html).toContain("No automatic continuation is available");
     expect(html).not.toContain("independently verified</div>");
   });
+  it("does not display optimistic fulfillment for a canonical run without native review", () => {
+    const report = inspectRunObligations({
+      sessionId: "chat", workspaceId: null, todos: [],
+      run: { state: "completed", startedAt: 1 },
+      messages: [],
+    });
+    const html = renderToStaticMarkup(
+      <RunObligationEvidence report={report} continuation="new-instruction" nativeReviewRequired />,
+    );
+    expect(html).toContain("unverified — native review unavailable");
+    const blocked = renderToStaticMarkup(
+      <RunObligationEvidence report={report} continuation="new-instruction" nativeReviewRequired nativeReview={{
+        sessionId: "chat", execution: { missionId: "m", missionRevision: 1, executionGeneration: 1, startedAt: 1 },
+        endedAt: 2, transcriptRevision: 3, requirementRevision: 4, peerRevision: 5, sourceDigest: "a".repeat(64),
+        outcome: "uncertain-external-outcome", verification: null,
+        obligations: [{ kind: "native-effect", id: "unknown", state: "uncertain-external-outcome", reason: "unknown" }],
+      }} />,
+    );
+    expect(blocked).toContain("uncertain external outcome");
+    expect(blocked).toContain("transcript 3");
+    expect(blocked).not.toContain("independently verified</div>");
+  });
 });

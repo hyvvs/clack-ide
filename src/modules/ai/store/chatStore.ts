@@ -23,6 +23,7 @@ import {
 import { flushTodoPersistence, useTodosStore } from "./todoStore";
 import { admitMission, boundInstructionIds, sameExecution, type MissionIntent } from "../lib/missionIdentity";
 import { restoreMissingInstructions } from "../lib/missionContext";
+import { completionReviewForRun, type MissionCompletionReview } from "../lib/missionCompletion";
 import { usePlanStore } from "./planStore";
 import type { AgentUsage } from "../lib/agent";
 import {
@@ -120,6 +121,7 @@ export type ProviderRetryState = {
 };
 
 export type AgentMeta = {
+  completionReview?: MissionCompletionReview | null;
   retrievalNotice?: import("@/modules/ai/lib/conversationRetrieval").RetrievalNotice;
   status: AgentRunStatus;
   step: string | null;
@@ -1202,6 +1204,15 @@ export const useChatStore = create<StoreState>((set, get) => ({
     const current = get().sessions.find((session) => session.id === id);
     const currentRun = current?.run;
     if (currentRun?.state !== "running") return;
+    // Capture the final SDK source while this renderer still owns the
+    // execution. The native terminal CAS may review only that acknowledged
+    // transcript revision. A failed tail write must never produce a proof.
+    const chat = chats.get(id);
+    const reviewReady = state === "completed" && currentRun.missionId && chat &&
+      hasCurrentInstruction(id, chat.messages)
+      ? Promise.all([persistCompactionSource(id, chat.messages), flushTodoPersistence()])
+          .then(() => true, () => false)
+      : undefined;
     capturedSelfHostedRuns.delete(id);
     capturedProviderModelEvidence.delete(id);
     capturedAgentPersonas.delete(id);
@@ -1247,6 +1258,7 @@ export const useChatStore = create<StoreState>((set, get) => ({
               ? (runError ?? null)
               : null,
           providerRetry: null,
+          completionReview: null,
         },
       },
     }));
@@ -1255,7 +1267,22 @@ export const useChatStore = create<StoreState>((set, get) => ({
       : state === "completed" ? "agent-run-completed"
       : state === "cancelled" ? "agent-run-cancelled"
       : "agent-run-interrupted");
-    void saveSessionsList(next, previous);
+    const ended = next.find(session => session.id === id)?.run;
+    if (reviewReady && ended) {
+      void saveSessionsList(next, previous, undefined, {
+        sessionId: id,
+        ready: reviewReady,
+        onReview: (value) => {
+          // A receipt for an earlier execution cannot change the state of
+          // a follow-up, cancellation, recovery, or deleted session.
+          const latest = get().sessions.find(session => session.id === id)?.run;
+          if (latest !== ended) return;
+          get().patchAgentMeta(id, { completionReview: completionReviewForRun(value, id, latest) });
+        },
+      }).catch(console.error);
+    } else {
+      void saveSessionsList(next, previous);
+    }
     // Run termination changes the run, not the accepted Todo ledger. A
     // renderer that has not hydrated Todos must never save an empty plan.
     runLoopTrackers.delete(id);

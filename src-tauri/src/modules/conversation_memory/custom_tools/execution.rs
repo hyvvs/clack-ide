@@ -519,6 +519,14 @@ pub(in crate::modules::conversation_memory) fn mission_effects_locked(
     project_mission_effects(&read_ledger(&state.custom_tools, &path(app)?)?, meta, tasks)
 }
 
+pub(in crate::modules::conversation_memory) fn verify_durable_locked(
+    app: &tauri::AppHandle,
+) -> Result<()> {
+    app.state::<MemoryState>()
+        .custom_tools
+        .verify_durable(&path(app)?)
+}
+
 fn project_mission_effects(
     ledger: &Ledger,
     meta: &Value,

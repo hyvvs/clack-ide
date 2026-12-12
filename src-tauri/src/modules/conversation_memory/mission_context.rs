@@ -58,6 +58,22 @@ fn restoration_projection(meta: &Value, transcript: &Value) -> Result<Value> {
 }
 
 pub(super) fn read(app: &tauri::AppHandle, id: &str) -> Result<Value> {
+    read_with(app, id, false, |_, projection, _| Ok(projection))
+}
+
+pub(super) fn read_completion(app: &tauri::AppHandle, id: &str) -> Result<Value> {
+    read_with(app, id, true, |meta, projection, transcript| {
+        super::mission_completion::assess(meta, &projection, transcript)
+    })
+}
+
+fn read_with<T>(
+    app: &tauri::AppHandle,
+    id: &str,
+    review: bool,
+    use_snapshot: impl FnOnce(&Value, Value, &Value) -> Result<T>,
+) -> Result<T> {
+    super::valid_id(id)?;
     let state = app.state::<MemoryState>();
     let _metadata = state.metadata.lock().map_err(|e| e.to_string())?;
     reconcile_session_startup(app, &state)?;
@@ -70,16 +86,59 @@ pub(super) fn read(app: &tauri::AppHandle, id: &str) -> Result<Value> {
         .ok_or("mission_context_sessions_missing")?;
     let sessions = sessions.as_array().ok_or("memory_invalid_sessions")?;
     validate_session_entries(sessions)?;
+    with_snapshot_locked(
+        app,
+        id,
+        sessions,
+        &BTreeSet::from([id.to_owned()]),
+        review,
+        use_snapshot,
+    )?
+}
+
+/// Metadata and the listed session owners are already held. The callback runs
+/// before releasing the selected target owners and native tool gate, allowing
+/// a terminal metadata CAS to consume the same acknowledged snapshot.
+pub(super) fn with_snapshot_locked<T>(
+    app: &tauri::AppHandle,
+    id: &str,
+    sessions: &[Value],
+    held: &BTreeSet<String>,
+    review: bool,
+    use_snapshot: impl FnOnce(&Value, Value, &Value) -> T,
+) -> Result<T> {
+    let state = app.state::<MemoryState>();
+    let path = session_path(app)?;
     let meta = sessions
         .iter()
         .find(|meta| meta["id"].as_str() == Some(id))
         .ok_or("mission_context_session_missing")?;
     let (mission_id, _) =
         mission::execution_identity(meta)?.ok_or("mission_context_identity_missing")?;
-    if meta["run"]["state"] != "running" {
+    if meta["run"]["state"] != "running" && !(review && meta["run"]["state"] == "completed") {
         return Err("mission_context_run_inactive".into());
     }
-    let transcript = state.sessions.transcript(&path, id)?;
+    let (root, _) = super::paths(app)?;
+    let manifest = super::read_manifest(&root, id).map_err(|error| {
+        if review {
+            format!("mission_completion_root_not_durable: {error}")
+        } else {
+            error
+        }
+    })?;
+    if manifest.is_some_and(|manifest| manifest.deleted) {
+        return Err("memory_session_deleted".into());
+    }
+    let transcript = if review {
+        state
+            .sessions
+            .verified_transcripts(&path, &BTreeSet::from([id]))
+            .map_err(|error| format!("mission_completion_root_not_durable: {error}"))?
+            .remove(id)
+            .ok_or("mission_completion_root_not_durable")?
+    } else {
+        state.sessions.transcript(&path, id)?
+    };
     let todos = state.todos.get(
         &path.with_file_name("terax-ai-todos.json"),
         &todo_ledger::Scope {
@@ -91,6 +150,9 @@ pub(super) fn read(app: &tauri::AppHandle, id: &str) -> Result<Value> {
     // Both Todo and PeerTask CAS take metadata before their owner locks.
     // These sources cannot change while this read projection is assembled.
     let peers = peer_ledger::read(app)?;
+    if review {
+        peer_ledger::verify_durable(app)?;
+    }
     let mut projection = project(meta, &transcript, &todos, &peers, sessions)?;
     // Metadata serializes multi-owner operations. Hold only selected
     // target transcript owners and the existing T2 gate, deduplicating
@@ -108,7 +170,7 @@ pub(super) fn read(app: &tauri::AppHandle, id: &str) -> Result<Value> {
             );
         }
     }
-    targets.remove(id);
+    targets.retain(|target| !held.contains(*target));
     let locks = targets
         .iter()
         .map(|id| state.owner(id))
@@ -117,10 +179,6 @@ pub(super) fn read(app: &tauri::AppHandle, id: &str) -> Result<Value> {
         .iter()
         .map(|lock| lock.lock().map_err(|e| e.to_string()))
         .collect::<Result<Vec<_>>>()?;
-    let (root, _) = super::paths(app)?;
-    if super::read_manifest(&root, id)?.is_some_and(|manifest| manifest.deleted) {
-        return Err("memory_session_deleted".into());
-    }
     // A legacy tombstone may precede the session-list update. Do not revive
     // deleted evidence merely because its metadata and bytes still exist.
     let mut deleted = BTreeSet::new();
@@ -187,9 +245,12 @@ pub(super) fn read(app: &tauri::AppHandle, id: &str) -> Result<Value> {
         .ok_or("mission_context_peer_ledger_invalid")?;
     let (effects, unattributed) =
         super::custom_tools::execution::mission_effects_locked(app, meta, tasks)?;
+    if review {
+        super::custom_tools::execution::verify_durable_locked(app)?;
+    }
     projection["toolEffects"] = json!(effects);
     projection["unattributedToolEffects"] = json!(unattributed);
-    Ok(projection)
+    Ok(use_snapshot(meta, projection, &transcript))
 }
 
 fn hydrate_results(
@@ -452,6 +513,85 @@ mod tests {
         json!({"revision":8,"messages":[{"id":"one","role":"user","parts":[{"type":"text","text":"Keep first requirement"}]},
             {"id":"old","role":"assistant"},{"id":"two","role":"user","parts":[{"type":"text","text":"Add second requirement"}]}]})
     }
+    #[test]
+    fn terminal_review_reopens_native_source_and_does_not_certify_an_edited_response() {
+        use super::super::{mission_completion, session_file::SessionFile};
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sessions.json");
+        let prior = json!({"id":"chat","title":"Exact response","createdAt":1,"updatedAt":10,
+            "mission":{"id":A,"revision":1,"generation":1,"runStarts":[10],"instructionIds":["one"]},"missionHistory":[],
+            "run":{"state":"running","missionId":A,"missionRevision":1,"executionGeneration":1,
+                "startedAt":10,"budget":{"phase":"complete"}}});
+        let mut ended = prior.clone();
+        ended["run"]["state"] = json!("completed");
+        ended["run"]["endedAt"] = json!(20);
+        ended["updatedAt"] = json!(20);
+        let messages = json!([{"id":"one","role":"user","parts":[{"type":"text","text":"{\"clackAcceptance\":1,\"responseEquals\":\"OK\"}"}]},
+            {"id":"answer","role":"assistant","parts":[{"type":"text","text":"OK"}],"metadata":{"clackAnswer":{"state":"complete"}}}]);
+        std::fs::write(&path, serde_json::to_vec(&json!({"sessions":[prior.clone()],"messages:chat":messages,"transcript-revision:chat":2})).unwrap()).unwrap();
+        let store = SessionFile::default();
+        let snapshot = store
+            .verified_transcripts(&path, &BTreeSet::from(["chat"]))
+            .unwrap()
+            .remove("chat")
+            .unwrap();
+        let projection = |meta: &Value, snapshot: &Value| {
+            let mut packet = project(
+                meta,
+                snapshot,
+                &json!({"revision":0,"todos":[]}),
+                &json!({"revision":0,"tasks":[]}),
+                std::slice::from_ref(meta),
+            )
+            .unwrap();
+            packet["toolEffects"] = json!([]);
+            packet["unattributedToolEffects"] = json!([]);
+            packet
+        };
+        assert!(mission_completion::terminal_transition(&prior, &ended));
+        let receipt = mission_completion::commit_review(
+            &ended,
+            &projection(&prior, &snapshot),
+            &snapshot,
+            2,
+            || store.compare_sessions(&path, &json!([prior]), json!([ended.clone()])),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(receipt["outcome"], "verified");
+        let reopened = SessionFile::default();
+        assert_eq!(
+            reopened.get(&path, "sessions").unwrap().unwrap(),
+            json!([ended.clone()])
+        );
+        let snapshot = reopened
+            .verified_transcripts(&path, &BTreeSet::from(["chat"]))
+            .unwrap()
+            .remove("chat")
+            .unwrap();
+        assert_eq!(
+            mission_completion::assess(&ended, &projection(&ended, &snapshot), &snapshot).unwrap(),
+            receipt
+        );
+        let mut disk: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        disk["messages:chat"][1]["parts"][0]["text"] = json!("Changed");
+        std::fs::write(&path, serde_json::to_vec(&disk).unwrap()).unwrap();
+        assert!(reopened
+            .verified_transcripts(&path, &BTreeSet::from(["chat"]))
+            .is_err());
+        // A later process can inspect changed retained evidence, but it may
+        // not present the old verification as a current snapshot.
+        let changed = SessionFile::default()
+            .verified_transcripts(&path, &BTreeSet::from(["chat"]))
+            .unwrap()
+            .remove("chat")
+            .unwrap();
+        let review =
+            mission_completion::assess(&ended, &projection(&ended, &changed), &changed).unwrap();
+        assert_eq!(review["outcome"], "failed");
+        assert_ne!(review["sourceDigest"], receipt["sourceDigest"]);
+    }
+
     #[test]
     fn restoration_projection_requires_the_current_execution_and_all_protected_originals() {
         let current = meta();
