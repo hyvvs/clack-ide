@@ -138,6 +138,33 @@ afterEach(() => {
 });
 
 describe("peer task coordination", () => {
+  it("binds a queued delegation to the actual requesting mission execution", async () => {
+    const execution = { missionId: "11111111-1111-4111-8111-111111111111", missionRevision: 1, executionGeneration: 2, startedAt: 10 };
+    useChatStore.setState(state => ({ sessions: state.sessions.map(item => item.id === SOURCE
+      ? { ...item, run: { state: "running", ...execution } }
+      : { ...item, run: { state: "running", startedAt: 11 } }) }));
+    const result = await requestPeerTask({ sourceSessionId: SOURCE, targetSessionId: TARGET,
+      kind: "delegate", prompt: "Preserve the accepted source identity." });
+    expect(result.ok).toBe(true);
+    if (!result.ok) throw new Error(result.message);
+    expect(result.task.sourceExecution).toEqual(execution);
+    expect(vi.mocked(savePeerTasks)).toHaveBeenLastCalledWith(expect.arrayContaining([
+      expect.objectContaining({ id: result.task.id, sourceExecution: execution }),
+    ]));
+  });
+
+  it("rejects a delegation if recovery replaces its source generation during preparation", async () => {
+    const execution = { missionId: "11111111-1111-4111-8111-111111111111", missionRevision: 1, executionGeneration: 1, startedAt: 10 };
+    useChatStore.setState(state => ({ sessions: state.sessions.map(item => item.id === SOURCE
+      ? { ...item, run: { state: "running", ...execution } }
+      : { ...item, run: { state: "running", startedAt: 11 } }) }));
+    const requested = requestPeerTask({ sourceSessionId: SOURCE, targetSessionId: TARGET,
+      kind: "delegate", prompt: "Do not borrow a newer execution." });
+    useChatStore.setState(state => ({ sessions: state.sessions.map(item => item.id === SOURCE
+      ? { ...item, run: { state: "running", ...execution, executionGeneration: 2 } } : item) }));
+    expect(await requested).toMatchObject({ ok: false, code: "peer_request_stale" });
+    expect(savePeerTasks).not.toHaveBeenCalled();
+  });
   it.each(["soft-limit", "hard-limit"] as const)("does not publish a Completed result when a worker stops at %s with unfinished work", async phase => {
     const pending = task({ id: "unfinished-worker" });
     usePeerTaskStore.setState({ tasks: [pending] });

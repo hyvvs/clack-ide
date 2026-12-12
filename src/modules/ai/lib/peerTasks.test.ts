@@ -11,6 +11,24 @@ import {
 } from "./peerTasks";
 
 describe("peer task retention", () => {
+  it("preserves completed mission-bound tasks and their legacy ancestors under capacity pressure", () => {
+    const root = task("root", 0);
+    const child = task("child", 1, {
+      rootTaskId: root.id, parentTaskId: root.id,
+      sourceExecution: { missionId: "11111111-1111-4111-8111-111111111111",
+        missionRevision: 1, executionGeneration: 2, startedAt: 10 },
+    });
+    const unrelated = Array.from({ length: PEER_TASK_MAX_STORED }, (_, index) => task(`unrelated-${index}`, index + 10));
+    const compacted = compactPeerTasks([root, child, ...unrelated]);
+    expect(compacted).toHaveLength(PEER_TASK_MAX_STORED);
+    expect(compacted).toContain(root);
+    expect(compacted).toContain(child);
+    expect(normalizePeerTask(child)?.sourceExecution).toEqual(child.sourceExecution);
+    expect(normalizePeerTask(root)?.sourceExecution).toBeUndefined();
+    expect(normalizePeerTask({ ...child, sourceExecution: { ...child.sourceExecution, executionGeneration: 0 } })).toBeNull();
+    expect(normalizePeerTask({ ...child, sourceExecution: null })).toBeNull();
+  });
+
   it("refuses overflow rather than evicting protected worktree lineages", () => {
     const protectedTasks = Array.from({ length: PEER_TASK_MAX_STORED }, (_, index) => task(`worktree-${index}`, index, {
       worktree: { checkoutRoot: `C:/cache/worktree-${index}`, baseSha: "c".repeat(40) },

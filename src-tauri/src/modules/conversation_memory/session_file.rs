@@ -164,28 +164,37 @@ impl SessionFile {
         tasks: Value,
         persist: impl FnOnce(&Path, &[u8]) -> Result<()>,
     ) -> Result<u64> {
-        self.with_cache(path, |cache| {
-            let revision = cache.get("revision").and_then(Value::as_u64).unwrap_or(0);
-            if revision != expected {
-                return Err("peer_ledger_stale: reload before dispatching work".into());
-            }
-            let next_revision = revision.checked_add(1).ok_or("peer_revision_exhausted")?;
-            let mut next = cache.clone();
-            next.insert("tasks".into(), tasks);
-            next.insert("revision".into(), next_revision.into());
-            let bytes = serde_json::to_vec(&next).map_err(|e| e.to_string())?;
-            if let Err(error) = persist(path, &bytes) {
-                if let Some(disk) = fs::read(path)
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-                {
-                    *cache = disk;
-                }
-                return Err(error);
-            }
-            *cache = next;
-            Ok(next_revision)
-        })
+        let mut cache = self.0.lock().map_err(|e| e.to_string())?;
+        if cache.is_none() {
+            *cache = Some(Self::read_file(path)?);
+        }
+        let current = cache.as_ref().ok_or("session_store_unavailable")?;
+        let revision = match current.get("revision") {
+            None => 0,
+            Some(value) => value
+                .as_u64()
+                .filter(|value| *value < 9_007_199_254_740_991)
+                .ok_or("peer_revision_invalid")?,
+        };
+        if current.get("tasks").is_some_and(|tasks| !tasks.is_array()) || !tasks.is_array() {
+            return Err("peer_tasks_invalid".into());
+        }
+        if revision != expected {
+            return Err("peer_ledger_stale: reload before dispatching work".into());
+        }
+        let next_revision = revision.checked_add(1).ok_or("peer_revision_exhausted")?;
+        let mut next = current.clone();
+        next.insert("tasks".into(), tasks);
+        next.insert("revision".into(), next_revision.into());
+        let bytes = serde_json::to_vec(&next).map_err(|e| e.to_string())?;
+        if let Err(error) = persist(path, &bytes) {
+            // Replacement may have occurred. An unreadable durable state
+            // cannot be treated as permission to publish from the old cache.
+            *cache = Self::read_file(path).ok();
+            return Err(error);
+        }
+        *cache = Some(next);
+        Ok(next_revision)
     }
 
     fn with_cache<T>(
@@ -1005,6 +1014,30 @@ mod tests {
             .unwrap_err()
             .contains("stale"));
         assert_eq!(store.revisioned(&path).unwrap()["revision"], 1);
+    }
+
+    #[test]
+    fn peer_receipt_unreadable_post_replace_state_cannot_reuse_cached_revision() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("peers.json");
+        let store = SessionFile::default();
+        store
+            .compare_tasks(&path, 0, json!([{"id":"accepted"}]))
+            .unwrap();
+        let result = store.compare_tasks_with(
+            &path,
+            1,
+            json!([{"id":"accepted"},{"id":"new"}]),
+            |path, bytes| {
+                atomic_write(path, bytes)?;
+                fs::write(path, b"{unreadable").map_err(|error| error.to_string())?;
+                Err("post-replace storage failure".into())
+            },
+        );
+        assert!(result.is_err());
+        assert!(store.revisioned(&path).is_err());
+        assert!(store.compare_tasks(&path, 1, json!([])).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"{unreadable");
     }
 
     #[test]

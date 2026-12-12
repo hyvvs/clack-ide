@@ -25,7 +25,7 @@ import {
   CLACK_ATTACHMENT_PART_TYPE,
   isAttachmentMessagePart,
 } from "./attachmentMessages";
-import { workspaceEnvironmentFromId } from "./sessions";
+import { workspaceEnvironmentFromId, type TranscriptExecution } from "./sessions";
 
 export const PEER_TASK_SCHEMA_VERSION = 7;
 export const PEER_TASK_MAX_HOPS = 3;
@@ -185,6 +185,8 @@ export type PeerTask = {
   schemaVersion: typeof PEER_TASK_SCHEMA_VERSION;
   id: string;
   sourceSessionId: string;
+  /** Exact requesting execution; absent for legacy or idle-source tasks. */
+  sourceExecution?: TranscriptExecution;
   targetSessionId: string;
   sourceAgentId: string;
   sourceModelId: string;
@@ -306,6 +308,7 @@ export function compactPeerTasks(tasks: readonly PeerTask[]): PeerTask[] {
           task.status === "waiting" ||
           task.status === "queued" ||
           task.status === "running" ||
+          Boolean(task.sourceExecution) ||
           Boolean(task.recovery) ||
           Boolean(pendingPeerQuestion(task)) ||
           Boolean(task.worktree) ||
@@ -417,7 +420,9 @@ export function normalizePeerTask(value: unknown): PeerTask | null {
     !nonEmpty(task.workspaceRoot) ||
     !nonEmpty(task.prompt) ||
     !isKind(task.kind) ||
-    !isStatus(task.status)
+    !isStatus(task.status) ||
+    (task.sourceExecution !== undefined &&
+      (task.schemaVersion !== PEER_TASK_SCHEMA_VERSION || !validSourceExecution(task.sourceExecution)))
   ) {
     return null;
   }
@@ -460,6 +465,16 @@ export function normalizePeerTask(value: unknown): PeerTask | null {
         ? undefined
         : parsePeerCommunication(task.communication),
   };
+}
+
+function validSourceExecution(value: unknown): value is TranscriptExecution {
+  if (!value || typeof value !== "object" || Object.keys(value).length !== 4) return false;
+  const owner = value as TranscriptExecution;
+  return typeof owner.missionId === "string" &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(owner.missionId) &&
+    Number.isSafeInteger(owner.missionRevision) && owner.missionRevision > 0 &&
+    Number.isSafeInteger(owner.executionGeneration) && owner.executionGeneration > 0 &&
+    Number.isSafeInteger(owner.startedAt) && owner.startedAt >= 0;
 }
 
 export type PeerTaskContentReference = {

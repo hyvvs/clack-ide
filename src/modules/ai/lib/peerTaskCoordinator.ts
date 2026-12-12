@@ -1,7 +1,7 @@
 import type { UIMessage } from "@ai-sdk/react";
 import type { AttachmentRecord } from "./attachments";
 import type { AttachmentMessageReference } from "./attachmentMessages";
-import { workspaceEnvironmentFromId, type SessionMeta } from "./sessions";
+import { awaitSessionWrites, transcriptExecution, workspaceEnvironmentFromId, type SessionMeta } from "./sessions";
 import { workspacePathsEqual } from "@/modules/workspace";
 import { normalizeAiError } from "./errors";
 import {
@@ -46,7 +46,7 @@ import {
   acquireWorkspaceWriteLease,
   releaseWorkspaceWriteLeasesForSession,
 } from "./workspaceWriteLease";
-import { cancelRun, getChat, useChatStore } from "../store/chatStore";
+import { cancelRun, getChat, isObservedRun, useChatStore } from "../store/chatStore";
 import {
   sendMessageToSession,
   sendPeerCommunicationToSession,
@@ -87,7 +87,7 @@ export type PeerTaskRequestResult =
 
 function sourceRunIdentity(session: SessionMeta) {
   const run = session.run?.state === "running" ? session.run : undefined;
-  return JSON.stringify(run ? [run.startedAt, run.agentId, run.modelId, run.workspaceId, run.workspaceRoot, run.peerTaskId] : null);
+  return JSON.stringify(run ? [run.startedAt, run.agentId, run.modelId, run.workspaceId, run.workspaceRoot, run.peerTaskId, run.missionId, run.missionRevision, run.executionGeneration, run.recoveryAttempts] : null);
 }
 
 export async function requestPeerTask(
@@ -109,6 +109,10 @@ export async function requestPeerTask(
   const { source, target, parent, rootTaskId, hopCount, dependsOn } =
     validation;
   const sourceRun = source.run?.state === "running" ? source.run : undefined;
+  if (isObservedRun(source.id)) {
+    return { ok: false, code: "peer_request_stale", message: "The source run belongs to another renderer." };
+  }
+  const sourceExecution = transcriptExecution(sourceRun);
   const capturedSourceRun = sourceRunIdentity(source);
   const capturedProfiles = JSON.stringify([source.profile, target.profile]);
   const capturedRun = target.run;
@@ -161,6 +165,13 @@ export async function requestPeerTask(
     artifactRefs: artifacts,
     dependsOn,
   });
+  if (sourceExecution) {
+    try {
+      await awaitSessionWrites(source.id);
+    } catch {
+      return { ok: false, code: "peer_task_persistence_failed", message: "The source execution was not durably acknowledged." };
+    }
+  }
   const currentValidation = validateRequest(request, id);
   if (!currentValidation.ok) return currentValidation;
   if (!usePeerTaskStore.getState().recoveryReady) {
@@ -173,6 +184,7 @@ export async function requestPeerTask(
         currentValidation.target.profile,
       ]) ||
     currentValidation.rootTaskId !== rootTaskId ||
+    isObservedRun(source.id) ||
     sourceRunIdentity(currentValidation.source) !== capturedSourceRun ||
     currentValidation.parent !== parent ||
     (retry && (currentValidation.target.run !== capturedRun || getChat(target.id)?.messages !== capturedMessages))
@@ -195,6 +207,7 @@ export async function requestPeerTask(
     schemaVersion: PEER_TASK_SCHEMA_VERSION,
     id,
     sourceSessionId: source.id,
+    ...(sourceExecution ? { sourceExecution } : {}),
     targetSessionId: target.id,
     sourceAgentId: sourceRun?.agentId ?? source.profile?.agentId ?? "",
     sourceModelId: sourceRun?.modelId ?? source.profile?.modelId ?? "",
@@ -239,7 +252,9 @@ export async function requestPeerTask(
   } catch {
     return persistenceFailure();
   }
-  useChatStore.getState().recordPeerTaskStart(source.id);
+  const admittedSource = useChatStore.getState().sessions.find((session) => session.id === source.id);
+  if (sourceRun && admittedSource && !isObservedRun(source.id) && sourceRunIdentity(admittedSource) === capturedSourceRun)
+    useChatStore.getState().recordPeerTaskStart(source.id);
 
   const current = usePeerTaskStore
     .getState()
