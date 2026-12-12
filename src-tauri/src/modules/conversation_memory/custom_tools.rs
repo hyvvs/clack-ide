@@ -135,6 +135,7 @@ struct Access {
     workspace: String,
     agent: String,
     run: Option<u64>,
+    mission: Option<(String, u64)>,
 }
 enum Authority {
     Proposal,
@@ -767,6 +768,11 @@ fn access(app: &tauri::AppHandle, session_id: &str) -> Result<Access> {
         agent: agent.into(),
         run: if active {
             run["startedAt"].as_u64()
+        } else {
+            None
+        },
+        mission: if active {
+            mission::execution_identity(&originals.meta)?
         } else {
             None
         },

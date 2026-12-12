@@ -96,6 +96,22 @@ describe("T2 native execution client", () => {
     expect(invoke).toHaveBeenCalledTimes(1);
     expect(listen).not.toHaveBeenCalled();
   });
+  it("carries the canonical mission and generation only in the native preparation", async () => {
+    const identity = {
+      missionId: "11111111-1111-4111-8111-111111111111",
+      executionGeneration: 2,
+    };
+    vi.mocked(listen).mockResolvedValue(vi.fn());
+    vi.mocked(invoke)
+      .mockResolvedValueOnce({ ...record(), ...identity })
+      .mockResolvedValueOnce({ ...record("succeeded"), ...identity });
+    const result = await executeCustomTool({ ...options(), ...identity });
+    expect(invoke).toHaveBeenNthCalledWith(1, "custom_tool_prepare", {
+      request: expect.objectContaining({ runId: 1, ...identity }),
+    });
+    expect(invoke).toHaveBeenNthCalledWith(2, "custom_tool_execute", { executionId: "call" });
+    expect(result).toMatchObject(identity);
+  });
   it("cancels a preparation that completed after Stop without executing", async () => {
     const ready = deferred<ExecutionRecord>();
     vi.mocked(invoke).mockImplementation(async (command) =>

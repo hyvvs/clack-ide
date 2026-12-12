@@ -6,6 +6,7 @@ fn owner() -> Access {
         workspace: "local:/workspace".into(),
         agent: "builtin:coder".into(),
         run: None,
+        mission: None,
     }
 }
 fn config() -> Config {

@@ -32,6 +32,8 @@ pub struct Reference {
 pub struct Request {
     session_id: String,
     run_id: Option<u64>,
+    mission_id: Option<String>,
+    execution_generation: Option<u64>,
     call_id: String,
     tool: Reference,
     arguments: Value,
@@ -48,6 +50,10 @@ pub struct Record {
     workspace_id: String,
     agent_id: String,
     run_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mission_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    execution_generation: Option<u64>,
     task_id: Option<String>,
     tool: Reference,
     tool_name: String,
@@ -195,6 +201,8 @@ fn same_capture(record: &Record, captured: &Record) -> Result<()> {
         || record.workspace_id != captured.workspace_id
         || record.agent_id != captured.agent_id
         || record.run_id != captured.run_id
+        || record.mission_id != captured.mission_id
+        || record.execution_generation != captured.execution_generation
         || record.task_id != captured.task_id
         || record.tool != captured.tool
         || record.arguments_hash != captured.arguments_hash
@@ -437,6 +445,12 @@ fn read_ledger(store: &session_file::SessionFile, path: &Path) -> Result<Ledger>
             .any(|value| bounded(value, 2048).is_err())
             || !hash_valid(&record.tool.hash)
             || !hash_valid(&record.arguments_hash)
+            || !valid_mission_identity(
+                record.run_id,
+                record.mission_id.as_deref(),
+                record.execution_generation,
+                record.test,
+            )
             || record
                 .confinement
                 .as_ref()
@@ -590,6 +604,8 @@ fn native_browser_effect_record(owner: Access, consumed_approval: &str) -> Recor
         workspace_id: owner.workspace,
         agent_id: owner.agent,
         run_id: owner.run,
+        mission_id: owner.mission.as_ref().map(|(id, _)| id.clone()),
+        execution_generation: owner.mission.map(|(_, generation)| generation),
         task_id: None,
         tool: Reference {
             id: "tf.browser_operation.v1".into(),
@@ -671,14 +687,51 @@ fn policy(
         &serde_json::to_vec(profile).map_err(|_| "permission-denied")?,
     ))
 }
-fn resolve(app: &tauri::AppHandle, request: &Request, window: &str) -> Result<Prepared> {
-    bounded(&request.call_id, 256)?;
-    let captured = access(app, &request.session_id)?;
-    if (request.test && (captured.run.is_some() || request.run_id.is_some()))
+fn valid_mission_identity(
+    run: Option<u64>,
+    id: Option<&str>,
+    generation: Option<u64>,
+    test: bool,
+) -> bool {
+    match (id, generation) {
+        (None, None) => true, // historical records and legacy runs
+        (Some(id), Some(generation)) => {
+            !test
+                && run.is_some()
+                && mission::uuid_identity(id)
+                && (1..=9_007_199_254_740_991).contains(&generation)
+        }
+        _ => false,
+    }
+}
+
+fn guard_request(captured: &Access, request: &Request) -> Result<()> {
+    let expected = captured
+        .mission
+        .as_ref()
+        .map(|(id, generation)| (id.as_str(), *generation));
+    if !valid_mission_identity(
+        request.run_id,
+        request.mission_id.as_deref(),
+        request.execution_generation,
+        request.test,
+    ) || (request.test && (captured.run.is_some() || request.run_id.is_some()))
         || (!request.test && (request.run_id.is_none() || captured.run != request.run_id))
+        || expected
+            != request
+                .mission_id
+                .as_deref()
+                .zip(request.execution_generation)
     {
         return Err("run-changed".into());
     }
+    Ok(())
+}
+
+fn resolve(app: &tauri::AppHandle, request: &Request, window: &str) -> Result<Prepared> {
+    bounded(&request.call_id, 256)?;
+    let captured = access(app, &request.session_id)?;
+    guard_request(&captured, request)?;
     let mut originals = original_owner(app, &request.session_id)?;
     load_tasks(app, &mut originals)?;
     if !request.test {
@@ -760,6 +813,8 @@ fn resolve(app: &tauri::AppHandle, request: &Request, window: &str) -> Result<Pr
         workspace_id: captured.workspace.clone(),
         agent_id: captured.agent.clone(),
         run_id: captured.run,
+        mission_id: captured.mission.as_ref().map(|(id, _)| id.clone()),
+        execution_generation: captured.mission.as_ref().map(|(_, generation)| *generation),
         task_id: originals.meta["run"]["peerTaskId"]
             .as_str()
             .map(str::to_string),

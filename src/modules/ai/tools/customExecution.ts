@@ -20,6 +20,8 @@ import { z } from "zod";
 export function withCapabilityDiscovery(ctx: ToolContext, available: ToolSet): ToolSet {
   const capturedSession = ctx.getSessionId();
   const capturedRun = ctx.getRunId?.();
+  const missionId = ctx.getMissionId?.();
+  const generation = ctx.getExecutionGeneration?.();
   const candidate = Object.fromEntries(Object.entries(available).filter(([name]) =>
     resolveCurrentAgentPermission(name, {}, ctx).outcome !== "deny"));
   return {
@@ -35,7 +37,9 @@ export function withCapabilityDiscovery(ctx: ToolContext, available: ToolSet): T
       }),
       execute: async ({ query, limit }) => {
         if (!capturedSession || ctx.getSessionId() !== capturedSession ||
-            ctx.getRunId?.() !== capturedRun)
+            ctx.getRunId?.() !== capturedRun ||
+            ctx.getMissionId?.() !== missionId ||
+            ctx.getExecutionGeneration?.() !== generation)
           return { status: "unavailable", code: "run-changed", capabilities: [] };
         const allowed = Object.fromEntries(Object.entries(candidate).filter(([name]) =>
           resolveCurrentAgentPermission(name, {}, ctx).outcome !== "deny"));
@@ -62,14 +66,24 @@ export function withCapabilityDiscovery(ctx: ToolContext, available: ToolSet): T
 
 export async function buildRuntimeTools(ctx: ToolContext): Promise<ToolSet> {
   const builtins = buildTools(ctx);
-  if (!ctx.getWorkspaceId?.() || !ctx.getSessionId() || ctx.isPeerReplyOnly?.())
+  const sessionId = ctx.getSessionId();
+  const runId = ctx.getRunId?.();
+  const missionId = ctx.getMissionId?.();
+  const executionGeneration = ctx.getExecutionGeneration?.();
+  const isCurrent = () =>
+    ctx.getSessionId() === sessionId &&
+    ctx.getRunId?.() === runId &&
+    ctx.getMissionId?.() === missionId &&
+    ctx.getExecutionGeneration?.() === executionGeneration;
+  if (!ctx.getWorkspaceId?.() || !sessionId || ctx.isPeerReplyOnly?.())
     return builtins;
   let view: ToolRegistryView;
   try {
-    view = await customToolsClient(ctx.getSessionId() as string).loadEligible();
+    view = await customToolsClient(sessionId).loadEligible();
   } catch {
-    return withCapabilityDiscovery(ctx, builtins);
+    return isCurrent() ? withCapabilityDiscovery(ctx, builtins) : {};
   }
+  if (!isCurrent()) return {};
   if (
     view?.schemaVersion !== 1 ||
     !Array.isArray(view.entries) ||
@@ -77,7 +91,6 @@ export async function buildRuntimeTools(ctx: ToolContext): Promise<ToolSet> {
   )
     return withCapabilityDiscovery(ctx, builtins);
   const custom: ToolSet = {};
-  const runId = ctx.getRunId?.();
   const captured = ctx.getCapturedToolVersions?.();
   for (const entry of view.entries) {
     if (
@@ -110,17 +123,18 @@ export async function buildRuntimeTools(ctx: ToolContext): Promise<ToolSet> {
         definition.inputSchema as Parameters<typeof jsonSchema>[0],
       ),
       execute: async (args, options) => {
-        const sessionId = ctx.getSessionId();
-        if (!sessionId || runId === undefined || ctx.getRunId?.() !== runId)
+        if (runId === undefined || !isCurrent())
           return { error: "run-changed" };
         const record = await executeCustomTool({
           sessionId,
           runId,
+          missionId,
+          executionGeneration,
           callId: options.toolCallId,
           tool: reference,
           arguments: args,
           signal: options.abortSignal,
-          isCurrent: () => ctx.getRunId?.() === runId,
+          isCurrent,
           onRecord: (r) => {
             for (const [state] of r.transitions)
               ctx.onCustomToolActivity?.(

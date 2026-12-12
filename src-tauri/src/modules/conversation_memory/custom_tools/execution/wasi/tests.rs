@@ -29,6 +29,7 @@ fn fixture(wat: &str) -> (tempfile::TempDir, Prepared, PathBuf) {
             workspace: "local:/work".into(),
             agent: "builtin:coder".into(),
             run: Some(1),
+            mission: None,
         },
         record,
         definition,

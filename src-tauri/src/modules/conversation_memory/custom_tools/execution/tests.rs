@@ -40,6 +40,8 @@ pub(super) fn record() -> Record {
         workspace_id: "local:/work".into(),
         agent_id: "builtin:coder".into(),
         run_id: Some(1),
+        mission_id: None,
+        execution_generation: None,
         task_id: None,
         tool: Reference {
             id: "tool".into(),
@@ -65,6 +67,71 @@ pub(super) fn record() -> Record {
         mcp: None,
     }
 }
+#[test]
+fn canonical_request_and_approval_cannot_cross_execution_generation() {
+    let mission_id = "11111111-1111-4111-8111-111111111111";
+    let mut access = owner();
+    access.mission = Some((mission_id.into(), 2));
+    let mut request: Request = serde_json::from_value(json!({
+        "sessionId":"chat","runId":1,"missionId":mission_id,"executionGeneration":2,
+        "callId":"call","tool":{"id":"tool","version":1,"hash":"a".repeat(64)},
+        "arguments":{},"test":false
+    }))
+    .unwrap();
+    guard_request(&access, &request).unwrap();
+    request.execution_generation = Some(1);
+    assert!(guard_request(&access, &request).is_err());
+    request.execution_generation = None;
+    assert!(guard_request(&access, &request).is_err());
+    request.mission_id = None;
+    assert!(guard_request(&access, &request).is_err());
+    guard_request(&owner(), &request).unwrap();
+    request.execution_generation = Some(2);
+    request.mission_id = Some("22222222-2222-4222-8222-222222222222".into());
+    assert!(guard_request(&access, &request).is_err());
+    request.mission_id = Some(mission_id.into());
+    assert!(guard_request(&owner(), &request).is_err());
+
+    let mut captured = record();
+    captured.mission_id = Some(mission_id.into());
+    captured.execution_generation = Some(1);
+    captured.state = "awaiting-approval".into();
+    captured.native_id = None;
+    let mut replacement = captured.clone();
+    replacement.execution_generation = Some(2);
+    assert!(same_capture(&captured, &replacement).is_err());
+    assert!(consume(&mut captured, &replacement, "replacement-lease".into()).is_err());
+    assert!(captured.native_id.is_none());
+    assert_eq!(captured.state, "awaiting-approval");
+    let mut previous = access.clone();
+    previous.mission = Some((mission_id.into(), 1));
+    assert_ne!(previous, access);
+}
+
+#[test]
+fn durable_execution_provenance_preserves_legacy_and_rejects_partial_identity() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("clack-ai-tools.json");
+    let store = session_file::SessionFile::default();
+    let legacy = record();
+    let mut canonical = record();
+    canonical.id = "canonical".into();
+    canonical.mission_id = Some("11111111-1111-4111-8111-111111111111".into());
+    canonical.execution_generation = Some(2);
+    let mut ledger = Ledger {
+        version: 1,
+        records: vec![legacy, canonical],
+    };
+    write_ledger(&store, &path, &ledger).unwrap();
+    let reopened = read_ledger(&session_file::SessionFile::default(), &path).unwrap();
+    assert!(reopened.records[0].mission_id.is_none());
+    assert_eq!(reopened.records[1].mission_id, ledger.records[1].mission_id);
+    assert_eq!(reopened.records[1].execution_generation, Some(2));
+    ledger.records[1].execution_generation = None;
+    write_ledger(&store, &path, &ledger).unwrap();
+    assert!(read_ledger(&session_file::SessionFile::default(), &path).is_err());
+}
+
 #[test]
 fn arguments_validate_types_contract_size_and_untrusted_approval_fields() {
     let definition = definition();
@@ -180,6 +247,7 @@ fn mcp_restart_interrupted_effects_are_unknown_and_never_replayed() {
             workspace: "local:/work".into(),
             agent: "builtin:coder".into(),
             run: Some(2),
+            mission: None,
         })
     ));
     assert_eq!(interrupted.mcp, captured.mcp);
@@ -243,6 +311,7 @@ fn grouped_case11_native_browser_ledger_recovers_unknown_and_blocks_duplicate_an
         workspace: "local:/work".into(),
         agent: "builtin:coder".into(),
         run: Some(1),
+        mission: None,
     };
     let token = "fixture-consumed-approval";
     let mut record = native_browser_effect_record(owner.clone(), token);
@@ -765,6 +834,7 @@ fn owner() -> Access {
         workspace: "local:/work".into(),
         agent: "builtin:coder".into(),
         run: Some(1),
+        mission: None,
     }
 }
 fn authorized() -> Registry {

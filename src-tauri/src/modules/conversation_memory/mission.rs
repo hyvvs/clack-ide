@@ -99,6 +99,10 @@ fn lineage(meta: &Value) -> Result<Option<(Mission, Vec<Mission>)>> {
     Ok(Some((mission, history)))
 }
 
+pub(super) fn execution_identity(meta: &Value) -> Result<Option<(String, u64)>> {
+    Ok(lineage(meta)?.map(|(mission, _)| (mission.id, mission.generation)))
+}
+
 pub(super) fn guard_updates(old: &[Value], next: &[Value]) -> Result<()> {
     let mut previous_owners = BTreeMap::new();
     for entry in old {

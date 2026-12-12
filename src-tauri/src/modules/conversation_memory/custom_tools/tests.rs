@@ -6,6 +6,7 @@ fn access() -> Access {
         workspace: "local:/work/a".into(),
         agent: "builtin:coder".into(),
         run: Some(1),
+        mission: None,
     }
 }
 pub(super) fn definition() -> Definition {

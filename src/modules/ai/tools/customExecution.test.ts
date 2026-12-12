@@ -66,6 +66,51 @@ function fixture() {
   }));
   return { ctx, entry, reference };
 }
+it("a captured custom tool cannot borrow a new execution generation of the same run", async () => {
+  const { ctx, entry } = fixture();
+  let generation = 1;
+  const missionId = "11111111-1111-4111-8111-111111111111";
+  const context = {
+    ...ctx,
+    getMissionId: () => missionId,
+    getExecutionGeneration: () => generation,
+  };
+  vi.mocked(executeCustomTool).mockResolvedValue({
+    state: "succeeded", result: true, effect: "reported",
+  } as Awaited<ReturnType<typeof executeCustomTool>>);
+  const old = await buildRuntimeTools(context);
+  generation = 2;
+  const options = { toolCallId: "call", messages: [] };
+  expect(await old.discover_capabilities.execute?.({ query: "read_file", limit: 3 }, options))
+    .toMatchObject({ status: "unavailable", code: "run-changed" });
+  expect(await old[entry.current.definition.name].execute?.({ path: "README.md" }, options))
+    .toEqual({ error: "run-changed" });
+  expect(executeCustomTool).not.toHaveBeenCalled();
+  const current = await buildRuntimeTools(context);
+  await current[entry.current.definition.name].execute?.({ path: "README.md" }, options);
+  expect(executeCustomTool).toHaveBeenCalledWith(expect.objectContaining({
+    missionId, executionGeneration: 2, runId: 1,
+  }));
+  const captured = vi.mocked(executeCustomTool).mock.calls[0][0];
+  generation = 3;
+  expect(captured.isCurrent()).toBe(false);
+});
+
+it("does not adopt a replacement generation while loading executable definitions", async () => {
+  const { ctx, entry } = fixture();
+  let generation = 1;
+  const context = {
+    ...ctx,
+    getMissionId: () => "11111111-1111-4111-8111-111111111111",
+    getExecutionGeneration: () => generation,
+  };
+  vi.mocked(invoke).mockImplementation(async () => {
+    generation = 2;
+    return { schemaVersion: 1, revision: 3, entries: [entry] };
+  });
+  expect(await buildRuntimeTools(context)).toEqual({});
+});
+
 it("B1 receives actual executable custom schemas alongside unchanged builtins", async () => {
   const { ctx, entry } = fixture();
   const tools = await buildRuntimeTools(ctx);

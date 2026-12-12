@@ -13,6 +13,8 @@ export type ExecutionRecord = {
   agentId: string;
   workspaceId: string;
   runId: number | null;
+  missionId?: string;
+  executionGeneration?: number;
   taskId?: string;
   tool: CapturedToolVersion;
   toolName: string;
@@ -37,6 +39,8 @@ export const cancelExecution = (sessionId: string, executionId: string) =>
 export async function executeCustomTool(options: {
   sessionId: string;
   runId?: number;
+  missionId?: string;
+  executionGeneration?: number;
   callId: string;
   tool: CapturedToolVersion;
   arguments: unknown;
@@ -78,6 +82,8 @@ export async function executeCustomTool(options: {
       request: {
         sessionId: options.sessionId,
         runId: options.runId ?? null,
+        ...(options.missionId === undefined ? {} : { missionId: options.missionId }),
+        ...(options.executionGeneration === undefined ? {} : { executionGeneration: options.executionGeneration }),
         callId: options.callId,
         tool: options.tool,
         arguments: options.arguments,
