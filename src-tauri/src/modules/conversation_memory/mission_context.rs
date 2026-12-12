@@ -63,7 +63,12 @@ pub(super) fn read(app: &tauri::AppHandle, id: &str) -> Result<Value> {
 
 pub(super) fn read_completion(app: &tauri::AppHandle, id: &str) -> Result<Value> {
     read_with(app, id, true, |meta, projection, transcript| {
-        super::mission_completion::assess(meta, &projection, transcript)
+        super::mission_completion::assess_with_registry(
+            meta,
+            &projection,
+            transcript,
+            Some(&app.state::<crate::modules::workspace::WorkspaceRegistry>()),
+        )
     })
 }
 
@@ -554,6 +559,7 @@ mod tests {
             &projection(&prior, &snapshot),
             &snapshot,
             2,
+            None,
             || store.compare_sessions(&path, &json!([prior]), json!([ended.clone()])),
         )
         .unwrap()

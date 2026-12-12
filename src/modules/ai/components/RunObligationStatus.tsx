@@ -203,7 +203,9 @@ export function RunObligationEvidence({
         Task status:{" "}
         {nativeReviewRequired
           ? nativeReview?.outcome === "verified"
-            ? "verified at native snapshot (exact response only)"
+            ? nativeReview.verification?.kind === "artifact-digest-v1"
+              ? "verified at native snapshot (artifact bytes only)"
+              : "verified at native snapshot (exact response only)"
             : nativeReview?.outcome.replace(/-/g, " ") ?? "unverified — native review unavailable"
           : report.outcome === "verified"
           ? "independently verified"

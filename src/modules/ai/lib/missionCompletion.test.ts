@@ -19,6 +19,19 @@ const receipt: MissionCompletionReview = {
 };
 
 describe("native completion receipt", () => {
+  it("accepts a source-bound artifact digest only for the captured workspace", () => {
+    const workspaceRun = { ...run, workspaceId: "local:/project" };
+    const verification = {
+      kind: "artifact-digest-v1", instructionId: "one", instructionDigest: "b".repeat(64),
+      workspaceId: workspaceRun.workspaceId, path: "result.txt",
+      expectedSha256: "d".repeat(64), observedSha256: "d".repeat(64),
+      canonicalPathDigest: "e".repeat(64),
+    };
+    const report = { ...receipt, verification };
+    expect(completionReviewForRun(report, "chat-a", workspaceRun)).toEqual(report);
+    expect(completionReviewForRun(report, "chat-a", { ...workspaceRun, workspaceId: "local:/other" })).toBeNull();
+    expect(completionReviewForRun({ ...report, verification: { ...verification, observedSha256: "f".repeat(64) } }, "chat-a", workspaceRun)).toBeNull();
+  });
   it("accepts only the exact terminal execution", () => {
     expect(completionReviewForRun(receipt, "chat-a", run)).toEqual(receipt);
     expect(completionReviewForRun(receipt, "chat-b", run)).toBeNull();

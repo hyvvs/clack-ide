@@ -14,7 +14,10 @@ export type MissionCompletionReview = {
   sourceDigest: string;
   outcome: CompletionOutcome;
   obligations: { kind: string; id: string | number; state: CompletionObligationState; reason: string }[];
-  verification: { kind: "exact-response-v1"; instructionId: string; instructionDigest: string; responseId: string; responseDigest: string } | null;
+  verification:
+    | { kind: "exact-response-v1"; instructionId: string; instructionDigest: string; responseId: string; responseDigest: string }
+    | { kind: "artifact-digest-v1"; instructionId: string; instructionDigest: string; workspaceId: string | null; path: string; expectedSha256: string; observedSha256?: string; canonicalPathDigest?: string }
+    | null;
 };
 
 const outcomes = new Set(["verified", "unverified", "unfinished", "failed", "blocked", "uncertain-external-outcome"]);
@@ -39,12 +42,24 @@ export function completionReviewForRun(value: unknown, sessionId: string, run: S
       report.obligations.some(row => !row || typeof row.kind !== "string" ||
         (typeof row.id !== "string" && typeof row.id !== "number") ||
         !states.has(row.state) || typeof row.reason !== "string")) return null;
-  if (report.outcome === "verified" &&
-      (report.verification?.kind !== "exact-response-v1" ||
-       typeof report.verification.instructionId !== "string" ||
-       typeof report.verification.responseId !== "string" ||
-       !digest(report.verification.instructionDigest) || !digest(report.verification.responseDigest) ||
-       report.obligations.some(row => row.state !== "verified-complete"))) return null;
+  if (report.outcome === "verified") {
+    const proof = report.verification;
+    if (!proof || typeof proof.instructionId !== "string" ||
+        !digest(proof.instructionDigest) ||
+        report.obligations.some(row => row.state !== "verified-complete")) return null;
+    if (proof.kind === "exact-response-v1") {
+      if (typeof proof.responseId !== "string" || !digest(proof.responseDigest)) return null;
+    } else if (proof.kind === "artifact-digest-v1") {
+      if (typeof proof.workspaceId !== "string" || !proof.workspaceId.startsWith("local:") ||
+          proof.workspaceId !== run.workspaceId ||
+          (run.checkoutId != null && run.checkoutId !== proof.workspaceId) ||
+          (run.checkoutRoot != null && run.checkoutRoot !== run.workspaceRoot) ||
+          run.peerTaskId != null ||
+          typeof proof.path !== "string" || !proof.path || proof.path.length > 1024 ||
+          !digest(proof.expectedSha256) || proof.expectedSha256 !== proof.observedSha256 ||
+          !digest(proof.canonicalPathDigest)) return null;
+    } else return null;
+  }
   return report;
 }
 

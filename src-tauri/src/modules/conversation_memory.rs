@@ -1795,6 +1795,10 @@ pub async fn conversation_source_set(
                                     &projection,
                                     transcript,
                                     request.transcript_revision,
+                                    Some(
+                                        &app.state::<crate::modules::workspace::WorkspaceRegistry>(
+                                        ),
+                                    ),
                                     || commit(value.clone()),
                                 )
                             },

@@ -442,6 +442,59 @@ fn same_checkout(baseline: &str, current: &str) -> bool {
     old_root == new_root && old_branch == new_branch && !old_branch.is_empty()
 }
 
+/// Observe only the explicitly requested artifact in the captured direct
+/// workspace. Reuse the bounded double-read and sensitive-path policy.
+/// An ended isolated checkout must never silently resolve to its base root.
+pub(in crate::modules::conversation_memory) fn completion_artifact(
+    registry: &WorkspaceRegistry,
+    originals: &Originals,
+    path: &str,
+) -> Result<(String, String)> {
+    let profile = &originals.meta["profile"];
+    let run = &originals.meta["run"];
+    let workspace_id = profile["workspaceId"]
+        .as_str()
+        .filter(|id| id.starts_with("local:"))
+        .ok_or("completion_workspace_unbound")?;
+    let root = profile["workspaceRoot"]
+        .as_str()
+        .ok_or("completion_workspace_unbound")?;
+    if run["workspaceId"].as_str() != Some(workspace_id)
+        || run["workspaceRoot"].as_str() != Some(root)
+        || !run["peerTaskId"].is_null()
+        || (!run["checkoutRoot"].is_null() && run["checkoutRoot"].as_str() != Some(root))
+        || (!run["checkoutId"].is_null() && run["checkoutId"].as_str() != Some(workspace_id))
+    {
+        return Err("completion_workspace_mismatch".into());
+    }
+    let access = bind(registry, originals)?;
+    let mut batch = Batch::new(registry, Path::new(root))?;
+    if access.scope.checkout != access.scope.workspace
+        || identity("local", &to_canon(&batch.root)) != access.scope.workspace
+    {
+        return Err("completion_workspace_mismatch".into());
+    }
+    let observed = batch.read(&DependencyInput {
+        path: path.into(),
+        environment: false,
+    })?;
+    let current = fs::canonicalize(batch.root.join(path.replace('\\', "/")))
+        .map_err(|_| "completion_artifact_changed")?;
+    if bind(registry, originals)? != access
+        || fs::canonicalize(root).ok().as_ref() != Some(&batch.root)
+        || !registry.is_authorized(&batch.root)
+        || !current.starts_with(&batch.root)
+        || to_canon(&current) != observed.dependency.canonical
+        || !registry.is_authorized(&current)
+    {
+        return Err("completion_workspace_changed".into());
+    }
+    Ok((
+        observed.dependency.content_hash,
+        digest(observed.dependency.canonical.as_bytes()),
+    ))
+}
+
 pub(in crate::modules::conversation_memory) fn checkpoint_observation(
     registry: &WorkspaceRegistry,
     originals: &Originals,

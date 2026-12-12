@@ -1,7 +1,8 @@
 //! Deterministic completion review of a locked, acknowledged mission snapshot.
 //! A terminal provider response, Todo status, and delegated response digest
 //! are observations, not proof of semantic fulfillment.
-use super::{hash, Result};
+use super::{hash, project::freshness::completion_artifact, valid_hash, Originals, Result};
+use crate::modules::workspace::WorkspaceRegistry;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -45,10 +46,11 @@ pub(super) fn commit_review(
     projection: &Value,
     transcript: &Value,
     expected_revision: u64,
+    registry: Option<&WorkspaceRegistry>,
     commit: impl FnOnce() -> Result<()>,
 ) -> Result<Option<Value>> {
     let report = if transcript["revision"].as_u64() == Some(expected_revision) {
-        assess(meta, projection, transcript).ok()
+        assess_with_registry(meta, projection, transcript, registry).ok()
     } else {
         None
     };
@@ -89,7 +91,19 @@ struct ExactResponse {
     response_equals: String,
 }
 
-fn exact_response(meta: &Value, projection: &Value, messages: &[Value]) -> Option<(State, Value)> {
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ExactArtifact {
+    clack_acceptance: u32,
+    artifact_path: String,
+    artifact_sha256: String,
+}
+
+fn contract_response<'a>(
+    meta: &Value,
+    projection: &'a Value,
+    messages: &'a [Value],
+) -> Option<(&'a Value, &'a str, &'a Value, String)> {
     let instructions = projection["instructions"].as_array()?;
     if instructions.len() != 1
         || !meta["run"]["peerTaskId"].is_null()
@@ -116,13 +130,6 @@ fn exact_response(meta: &Value, projection: &Value, messages: &[Value]) -> Optio
     if source.len() > 32_768 {
         return None;
     }
-    let contract: ExactResponse = serde_json::from_str(source).ok()?;
-    if contract.clack_acceptance != 1
-        || contract.response_equals.is_empty()
-        || contract.response_equals.len() > 4096
-    {
-        return None;
-    }
     let start = messages.iter().position(|message| message == original)?;
     let tail = &messages[start + 1..];
     if tail.len() != 1 || tail[0]["role"] != "assistant" {
@@ -145,6 +152,18 @@ fn exact_response(meta: &Value, projection: &Value, messages: &[Value]) -> Optio
             _ => return None,
         }
     }
+    Some((original, source, response, visible))
+}
+
+fn exact_response(meta: &Value, projection: &Value, messages: &[Value]) -> Option<(State, Value)> {
+    let (original, source, response, visible) = contract_response(meta, projection, messages)?;
+    let contract: ExactResponse = serde_json::from_str(source).ok()?;
+    if contract.clack_acceptance != 1
+        || contract.response_equals.is_empty()
+        || contract.response_equals.len() > 4096
+    {
+        return None;
+    }
     let state = if visible == contract.response_equals {
         State::Verified
     } else {
@@ -162,7 +181,64 @@ fn exact_response(meta: &Value, projection: &Value, messages: &[Value]) -> Optio
     ))
 }
 
+fn exact_artifact(
+    meta: &Value,
+    projection: &Value,
+    messages: &[Value],
+    registry: Option<&WorkspaceRegistry>,
+) -> Option<(State, Value)> {
+    let (original, source, _, _) = contract_response(meta, projection, messages)?;
+    let contract: ExactArtifact = serde_json::from_str(source).ok()?;
+    if contract.clack_acceptance != 1
+        || contract.artifact_path.is_empty()
+        || contract.artifact_path.len() > 1024
+        || !valid_hash(&contract.artifact_sha256)
+    {
+        return None;
+    }
+    let originals = Originals {
+        meta: meta.clone(),
+        messages: messages.to_vec(),
+        tasks: vec![],
+        session_ids: Default::default(),
+    };
+    let observation = registry
+        .ok_or_else(|| "completion_registry_unavailable".to_owned())
+        .and_then(|registry| completion_artifact(registry, &originals, &contract.artifact_path));
+    let mut proof = json!({
+        "kind": "artifact-digest-v1",
+        "instructionId": original["id"],
+        "instructionDigest": hash(original).ok()?,
+        "workspaceId": meta["run"]["workspaceId"],
+        "path": contract.artifact_path,
+        "expectedSha256": contract.artifact_sha256,
+    });
+    match observation {
+        Ok((digest, canonical_path_digest)) => {
+            let state = if proof["expectedSha256"].as_str() == Some(&digest) {
+                State::Verified
+            } else {
+                State::Failed
+            };
+            proof["observedSha256"] = json!(digest);
+            proof["canonicalPathDigest"] = json!(canonical_path_digest);
+            Some((state, proof))
+        }
+        Err(_) => Some((State::Blocked, proof)),
+    }
+}
+
+#[cfg(test)]
 pub(super) fn assess(meta: &Value, projection: &Value, transcript: &Value) -> Result<Value> {
+    assess_with_registry(meta, projection, transcript, None)
+}
+
+pub(super) fn assess_with_registry(
+    meta: &Value,
+    projection: &Value,
+    transcript: &Value,
+    registry: Option<&WorkspaceRegistry>,
+) -> Result<Value> {
     if meta["run"]["state"] != "completed" || meta["id"] != projection["sessionId"] {
         return Err("mission_completion_not_terminal".into());
     }
@@ -188,7 +264,11 @@ pub(super) fn assess(meta: &Value, projection: &Value, transcript: &Value) -> Re
     {
         return Err("mission_completion_instruction_coverage".into());
     }
-    let contract = exact_response(meta, projection, messages);
+    let contract = exact_response(meta, projection, messages)
+        .or_else(|| exact_artifact(meta, projection, messages, registry));
+    let artifact = contract
+        .as_ref()
+        .is_some_and(|(_, proof)| proof["kind"] == "artifact-digest-v1");
     let mut rows = Vec::new();
     let mut aggregate = State::Verified;
     let mut push = |kind: &str, id: &Value, state: State, reason: &str| {
@@ -238,6 +318,9 @@ pub(super) fn assess(meta: &Value, projection: &Value, transcript: &Value) -> Re
             &instruction["revision"],
             state,
             match state {
+                State::Verified if artifact => "artifact-digest-contract-matched",
+                State::Failed if artifact => "artifact-digest-contract-mismatch",
+                State::Blocked if artifact => "artifact-source-unavailable-or-denied",
                 State::Verified => "exact-response-contract-matched",
                 State::Failed => "exact-response-contract-mismatch",
                 State::Blocked => "original-admission-unavailable",
@@ -385,7 +468,8 @@ pub(super) fn assess(meta: &Value, projection: &Value, transcript: &Value) -> Re
         "transcriptRevision": transcript["revision"],
         "requirementRevision": projection["requirements"]["revision"],
         "peerRevision": projection["peerRevision"],
-        "sourceDigest": hash(&json!({"meta": meta, "projection": projection, "transcript": transcript}))?,
+        "sourceDigest": hash(&json!({"meta": meta, "projection": projection, "transcript": transcript,
+            "verification": contract.as_ref().map(|(_, proof)| proof)}))?,
         "outcome": outcome,
         "obligations": rows,
         "verification": contract.map(|(_, proof)| proof),
@@ -410,11 +494,83 @@ mod tests {
     }
 
     #[test]
+    fn artifact_contract_rechecks_real_bytes_and_never_uses_an_unbound_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = WorkspaceRegistry::default();
+        registry.authorize(dir.path()).unwrap();
+        let file = dir.path().join("result.txt");
+        std::fs::write(&file, "observed result").unwrap();
+        let expected = super::super::digest(b"observed result");
+        let contract =
+            json!({"clackAcceptance":1,"artifactPath":"result.txt","artifactSha256":expected});
+        let (mut meta, packet, transcript) = fixture(&contract.to_string(), "Done");
+        let root = crate::modules::fs::to_canon(dir.path());
+        let workspace_id = format!(
+            "local:{}",
+            if cfg!(windows) {
+                root.to_lowercase()
+            } else {
+                root.clone()
+            }
+        );
+        meta["profile"] =
+            json!({"workspaceId":workspace_id,"workspaceRoot":root,"agentId":"coder"});
+        meta["run"]["workspaceId"] = json!(workspace_id);
+        meta["run"]["workspaceRoot"] = json!(root);
+        let review = |meta: &Value, registry: &WorkspaceRegistry| {
+            assess_with_registry(meta, &packet, &transcript, Some(registry)).unwrap()
+        };
+        let verified = review(&meta, &registry);
+        assert_eq!(verified["outcome"], "verified", "{verified}");
+        assert_eq!(verified["verification"]["kind"], "artifact-digest-v1");
+        assert_eq!(verified["verification"]["observedSha256"], expected);
+        assert!(!verified.to_string().contains("observed result"));
+        assert_eq!(verified, review(&meta, &registry));
+        assert_eq!(
+            review(&meta, &WorkspaceRegistry::default())["outcome"],
+            "blocked"
+        );
+        let mut foreign = meta.clone();
+        foreign["run"]["checkoutRoot"] = json!("elsewhere");
+        assert_eq!(review(&foreign, &registry)["outcome"], "blocked");
+        let mut unrelated = packet.clone();
+        unrelated["requirements"]["todos"] = json!([{"id":"other","status":"completed"}]);
+        assert_eq!(
+            assess_with_registry(&meta, &unrelated, &transcript, Some(&registry)).unwrap()
+                ["outcome"],
+            "unverified"
+        );
+        let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
+        std::fs::write(&file, "changed result!").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        let changed = review(&meta, &registry);
+        assert_eq!(changed["outcome"], "failed");
+        assert_ne!(verified["sourceDigest"], changed["sourceDigest"]);
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(review(&meta, &registry)["outcome"], "blocked");
+
+        for path in ["../outside.txt", ".env", "result.txt"] {
+            std::fs::write(&file, "-----BEGIN synthetic sensitive marker").unwrap();
+            let contract = json!({"clackAcceptance":1,"artifactPath":path,"artifactSha256":super::super::digest(b"-----BEGIN synthetic sensitive marker")});
+            let (_, packet, transcript) = fixture(&contract.to_string(), "Done");
+            let denied =
+                assess_with_registry(&meta, &packet, &transcript, Some(&registry)).unwrap();
+            assert_ne!(denied["outcome"], "verified", "{path}: {denied}");
+            assert!(!denied.to_string().contains("synthetic sensitive marker"));
+        }
+    }
+
+    #[test]
     fn terminal_receipt_requires_matching_revision_and_commit_acknowledgement() {
         let (meta, packet, transcript) =
             fixture(r#"{"clackAcceptance":1,"responseEquals":"OK"}"#, "OK");
         let mut writes = 0;
-        let report = commit_review(&meta, &packet, &transcript, 2, || {
+        let report = commit_review(&meta, &packet, &transcript, 2, None, || {
             writes += 1;
             Ok(())
         })
@@ -422,14 +578,14 @@ mod tests {
         .unwrap();
         assert_eq!(report["outcome"], "verified");
         assert_eq!(writes, 1);
-        assert!(commit_review(&meta, &packet, &transcript, 1, || {
+        assert!(commit_review(&meta, &packet, &transcript, 1, None, || {
             writes += 1;
             Ok(())
         })
         .unwrap()
         .is_none());
         assert_eq!(writes, 2);
-        assert!(commit_review(&meta, &packet, &transcript, 2, || {
+        assert!(commit_review(&meta, &packet, &transcript, 2, None, || {
             Err("simulated uncertain write".into())
         })
         .is_err());
