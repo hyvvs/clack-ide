@@ -67,6 +67,7 @@ vi.mock("@/modules/ai/lib/todos", async (original) => ({
 }));
 
 import { agentPermissionAuthoritySnapshot } from "@/modules/ai/lib/permissions";
+import { saveTodos } from "@/modules/ai/lib/todos";
 import { contextDigest } from "@/modules/ai/lib/targetContext";
 import {
   awaitSessionWrites,
@@ -79,7 +80,7 @@ import { usePreferencesStore } from "@/modules/settings/preferences";
 import { getOrCreateChat, retryInterruptedRun, shouldAutomaticallySendSession } from "./chatRuntime";
 import { chats, seedMessages, useChatStore } from "./chatStore";
 import { usePlanStore } from "./planStore";
-import { useTodosStore } from "./todoStore";
+import { flushTodoPersistence, useTodosStore } from "./todoStore";
 
 type FixtureRequest =
   | { kind: "write"; id: string; path: string; content: string }
@@ -1121,6 +1122,49 @@ describe("Track R same-logical-Agent request-failure recovery (real Chat and tra
       expect(mutateDuringDispatchedSave).toBeNull();
     },
   );
+
+  it.each([1, null])("blocks automatic recovery when an effect with run %s appears during the dispatch save", async runId => {
+    requests = [{ kind: "fail", code: "stream-idle-timeout" }, { kind: "finish" }];
+    mutateDuringDispatchedSave = () => {
+      history.mockResolvedValue([{ runId, state: "interrupted", effect: "unknown", toolName: "custom" }]);
+    };
+    const chat = getOrCreateChat(sessionId);
+    await chat.sendMessage({ text: "Task" });
+    await settle(() => run().state === "failed" || requestCount > 1);
+    expect(requestCount).toBe(1);
+    expect(run().error?.message).toContain("reconciliation");
+  });
+
+  it("blocks automatic recovery when an unchanged Todo snapshot fails its late durable save", async () => {
+    requests = [{ kind: "fail", code: "stream-idle-timeout" }, { kind: "finish" }];
+    mutateDuringDispatchedSave = () => {
+      vi.mocked(saveTodos).mockRejectedValueOnce(new Error("Todo disk unavailable"));
+      useTodosStore.getState().setTodos(sessionId, useTodosStore.getState().bySession[sessionId] ?? []);
+    };
+    const chat = getOrCreateChat(sessionId);
+    try {
+      await chat.sendMessage({ text: "Task" });
+      await settle(() => run().state === "failed" || requestCount > 1);
+      expect(requestCount).toBe(1);
+      expect(run().error?.message).toContain("todo-persistence-failed");
+    } finally {
+      useTodosStore.getState().setTodos(sessionId, useTodosStore.getState().bySession[sessionId] ?? []);
+      await flushTodoPersistence();
+    }
+  });
+
+  it.each([1, null])("blocks explicit recovery when an effect with run %s appears during the preflight save", async runId => {
+    requests = [{ kind: "finish" }, { kind: "finish" }];
+    const chat = getOrCreateChat(sessionId);
+    await chat.sendMessage({ text: "Task" });
+    useChatStore.getState().finishRun(sessionId, "failed");
+    mutateDuringExplicitRetrySave = () => {
+      history.mockResolvedValue([{ runId, state: "interrupted", effect: "unknown", toolName: "custom" }]);
+    };
+    expect(await retryInterruptedRun(sessionId)).toBe(false);
+    expect(requestCount).toBe(1);
+    expect(run().error?.message).toContain("reconciliation");
+  });
 
   it("denies a second native session-store writer changing messages after the first transcript checkpoint", async () => {
     requests = [{ kind: "fail", code: "stream-idle-timeout" }];

@@ -329,7 +329,8 @@ describe("D3 actual Chat, transport, run store and persistence boundary", () => 
         answerParts(chat.messages[1]).filter((p) => p.type === "text"),
       ).toMatchObject([{ text: `${partial} Finished.` }]);
       expect(readAnswer(chat.messages[1])?.segments).toHaveLength(2);
-      expect(history).toHaveBeenCalledExactlyOnceWith(id);
+      // Check the existing native effect ledger at preparation and dispatch.
+      expect(history.mock.calls).toEqual([[id], [id]]);
     } finally {
       useAgentsStore.setState(agents, true);
       usePreferencesStore.setState({ customInstructions: instructions });

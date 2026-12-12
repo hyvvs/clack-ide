@@ -771,13 +771,29 @@ async function resumeAgentAfterProviderFailure(
     const finalStored = await wait(loadExactStoredMessages(sessionId));
     if (!finalStored || await wait(contextDigest(finalStored)) !== checkpoint.transcriptDigest)
       throw new Error("Persisted Agent transcript changed before recovery dispatch.");
+    // The effect ledger and Todo writer can change while the dispatched
+    // checkpoint settles, even when the visible transcript is unchanged.
+    const admission = environment();
+    const admissionKey = JSON.stringify(admission);
+    const admissionBudget = current()?.run?.budget;
+    const admissionBudgetKey = JSON.stringify(admissionBudget);
+    if (await wait(contextDigest(admission.permissions)) !== checkpoint.permissionsDigest ||
+        await wait(contextDigest(admission.todos)) !== checkpoint.todoDigest ||
+        await wait(contextDigest(admission.plan)) !== checkpoint.planDigest ||
+        await wait(contextDigest(admissionBudget)) !== checkpoint.budgetDigest)
+      throw new Error("Recovery authorization changed during final transcript verification.");
+    await wait(flushTodoPersistence());
+    if (unresolvedExecution(await wait(executionHistory(sessionId)), startedAt))
+      throw new Error("Native custom tool effects require reconciliation; nothing was replayed.");
     if (current()?.run?.state !== "running" ||
         current()?.run?.agentRequestRecovery?.phase !== "dispatched" ||
         current()?.run?.stop ||
         !sameAgentRequestOwner(checkpoint, current()) ||
         useChatStore.getState().pendingApprovalsBySession[sessionId]?.length ||
         chat.status !== "error" ||
-        await wait(contextDigest(chat.messages)) !== checkpoint.transcriptDigest)
+        JSON.stringify(environment()) !== admissionKey ||
+        JSON.stringify(current()?.run?.budget) !== admissionBudgetKey ||
+        JSON.stringify(chat.messages) !== original)
       throw new Error("Recovery owner changed during final transcript verification.");
     chat.clearError();
     clearTimeout(deadline);
@@ -1229,6 +1245,8 @@ export async function retryInterruptedRun(sessionId: string): Promise<boolean> {
         throw new Error("Interrupted-run recovery workspace changed before dispatch.");
     }
     await waitForRecovery(flushTodoPersistence(), preparation.signal);
+    if (unresolvedExecution(await waitForRecovery(executionHistory(sessionId), preparation.signal), run.startedAt))
+      throw new Error("Tool effects require reconciliation. No inference or tool was replayed.");
     checkOwner();
     checkTranscript();
     lifecycle.update("completed");
