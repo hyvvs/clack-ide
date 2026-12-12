@@ -313,8 +313,24 @@ beforeEach(() => {
         mutateDuringDispatchedSave = null;
         mutate();
       }
+      if (args.key.startsWith("messages:") || args.admission) {
+        const id = args.admission?.sessionId ?? args.key.slice("messages:".length);
+        const revisionKey = `transcript-revision:${id}`;
+        const revision = Number(disk.get(revisionKey) ?? 0);
+        if ((args.admission?.expectedTranscriptRevision ?? args.expected?.revision) !== revision)
+          throw new Error("transcript_source_stale");
+        if (args.admission) disk.set(`messages:${id}`, [
+          ...((disk.get(`messages:${id}`) ?? []) as unknown[]), structuredClone(args.admission.message),
+        ]);
+        disk.set(revisionKey, revision + 1);
+      }
       disk.set(args.key, structuredClone(args.value));
       return;
+    }
+    if (command === "conversation_session_get" && args.key.startsWith("transcript:")) {
+      const id = args.key.slice("transcript:".length);
+      return structuredClone({ revision: disk.get(`transcript-revision:${id}`) ?? 0,
+        messages: disk.get(`messages:${id}`) ?? null });
     }
     if (command === "conversation_session_get")
       return structuredClone(disk.get(args.key) ?? null);
@@ -1300,7 +1316,7 @@ describe("Track R same-logical-Agent request-failure recovery (real Chat and tra
     const persisted = disk.get("sessions") as typeof saved | undefined;
     expect(persisted?.[0].run?.agentRequestRecovery?.consumedBy).toBe(code);
     expect(persisted?.[0].run?.agentRequestRecovery?.attempts).toBe(1);
-    const messages = await loadMessages(sessionId);
+    const messages = await loadMessages(sessionId, true);
     expect(saved[0].run?.agentRequestRecovery?.checkpoint).toBeDefined();
     const interrupted = recoverInterruptedSessions(saved).sessions;
     expect(interrupted[0].run?.state).toBe("interrupted");

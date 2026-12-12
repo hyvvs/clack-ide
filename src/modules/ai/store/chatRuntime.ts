@@ -57,6 +57,7 @@ import {
 } from "@/modules/ai/lib/managedLocalModels";
 import { native } from "@/modules/ai/lib/native";
 import {
+  adoptTranscriptSource,
   loadMessages,
   loadExactStoredMessages,
   workspaceEnvironmentFromId,
@@ -127,6 +128,12 @@ export async function sendPeerCommunicationToSession(
     previous.state === "interrupted"
   ) {
     throw new Error("The existing run has no authorized continuation budget.");
+  }
+  if (!chats.has(sessionId) && !seedMessages.has(sessionId)) {
+    await prepareSessionChat(sessionId);
+    if (useChatStore.getState().sessions.find((item) => item.id === sessionId)?.run !== previous)
+      throw new Error("The communication recipient changed.");
+    return sendPeerCommunicationToSession(sessionId, text, replyOnly, expected);
   }
   const chat = getOrCreateChat(sessionId);
   if (chat.status === "submitted" || chat.status === "streaming")
@@ -555,6 +562,7 @@ function makeChat(sessionId: string): Chat<UIMessage> {
   });
 
   const initialMessages = seedMessages.get(sessionId);
+  adoptTranscriptSource(sessionId, initialMessages);
   seedMessages.delete(sessionId);
 
   const chat = new Chat<UIMessage>({
@@ -576,8 +584,8 @@ function makeChat(sessionId: string): Chat<UIMessage> {
 
 export async function prepareSessionChat(sessionId: string): Promise<void> {
   if (!chats.has(sessionId) && !seedMessages.has(sessionId)) {
-    const messages = await loadMessages(sessionId);
-    if (messages && messages.length > 0 && !chats.has(sessionId)) {
+    const messages = await loadMessages(sessionId, true);
+    if (messages && !chats.has(sessionId)) {
       seedMessages.set(sessionId, messages);
     }
   }

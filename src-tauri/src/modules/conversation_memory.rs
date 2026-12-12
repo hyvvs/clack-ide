@@ -1349,6 +1349,13 @@ pub async fn conversation_session_get(app: tauri::AppHandle, key: String) -> Res
                 .map(Some)
                 .map_err(|e| e.to_string());
         }
+        if let Some(id) = key.strip_prefix("transcript:") {
+            return app
+                .state::<MemoryState>()
+                .sessions
+                .transcript(&session_path(&app)?, id)
+                .map(Some);
+        }
         app.state::<MemoryState>()
             .sessions
             .get(&session_path(&app)?, &key)
@@ -1676,9 +1683,6 @@ pub async fn conversation_source_set(
                 })
                 .collect::<std::result::Result<_, _>>()?
         } else if let Some(id) = key.strip_prefix("messages:") {
-            if expected.is_some() {
-                return Err("memory_invalid_session_key".into());
-            }
             BTreeSet::from([id.into()])
         } else {
             return Err("memory_invalid_session_key".into());
@@ -1715,8 +1719,13 @@ pub async fn conversation_source_set(
             } else {
                 state.sessions.compare_sessions(&path, expected, value)?;
             }
-        } else {
-            state.sessions.set(&path, &key, Some(value))?;
+        } else if let Some(id) = key.strip_prefix("messages:") {
+            let expected: session_file::TranscriptExpected =
+                serde_json::from_value(expected.ok_or("transcript_expected_missing")?)
+                    .map_err(|_| "transcript_expected_invalid")?;
+            state
+                .sessions
+                .compare_transcript(&path, id, &expected, value)?;
         }
         for id in ids {
             if let Ok(originals) = originals(&app, &id) {

@@ -40,6 +40,8 @@ import {
   saveActiveId,
   saveMessages,
   saveSessionsList,
+  transcriptExecution,
+  type TranscriptExecution,
   validateConversationProfileForRun,
   type SessionMeta,
   type SessionRunState,
@@ -428,8 +430,16 @@ function permissionModeForAgent(agentId: string) {
 const PERSIST_DEBOUNCE_MS = 300;
 const pendingPersist = new Map<
   string,
-  { latest: UIMessage[]; timer: ReturnType<typeof setTimeout> }
+  { latest: UIMessage[]; execution?: TranscriptExecution; timer: ReturnType<typeof setTimeout> }
 >();
+
+function sourceExecution(id: string): TranscriptExecution | undefined {
+  return transcriptExecution(useChatStore.getState().sessions.find((session) => session.id === id)?.run);
+}
+
+function saveOwnedMessages(id: string, messages: UIMessage[], execution: TranscriptExecution | undefined): Promise<void> {
+  return execution ? saveMessages(id, messages, execution) : saveMessages(id, messages);
+}
 
 function flushPersistEntry(id: string) {
   const entry = pendingPersist.get(id);
@@ -440,7 +450,7 @@ function flushPersistEntry(id: string) {
   const current = chats.get(id)?.messages;
   if (current && current !== entry.latest) return;
   if (!hasCurrentInstruction(id, entry.latest)) return;
-  void saveMessages(id, entry.latest).catch(console.error);
+  void saveOwnedMessages(id, entry.latest, entry.execution).catch(console.error);
 }
 
 function hasCurrentInstruction(id: string, messages: UIMessage[]): boolean {
@@ -474,7 +484,7 @@ export async function persistCompactionSource(
     pendingPersist.delete(id);
   }
   // Synchronize at preparation and stop boundaries; the React bridge may be gone.
-  await saveMessages(id, messages);
+  await saveOwnedMessages(id, messages, sourceExecution(id));
 }
 
 export async function chargeCompactionCall(
@@ -1264,11 +1274,13 @@ export const useChatStore = create<StoreState>((set, get) => ({
     if (ownedActive) {
       nextSessions = sessions;
       freshId = ownedActive.id;
-      const messages = await loadMessages(freshId);
-      if (messages && messages.length > 0) seedMessages.set(freshId, messages);
+      const messages = await loadMessages(freshId, true);
+      if (messages) seedMessages.set(freshId, messages);
     } else if (reusable) {
       nextSessions = sessions;
       freshId = reusable.id;
+      const messages = await loadMessages(freshId, true);
+      if (messages) seedMessages.set(freshId, messages);
     } else {
       freshId = newSessionId();
       const fresh: SessionMeta = {
@@ -1370,8 +1382,8 @@ export const useChatStore = create<StoreState>((set, get) => ({
       flip();
       return;
     }
-    void loadMessages(id).then((m) => {
-      if (m && m.length > 0 && !chats.has(id)) seedMessages.set(id, m);
+    void loadMessages(id, true).then((m) => {
+      if (m && !chats.has(id)) seedMessages.set(id, m);
       flip();
     });
   },
@@ -1534,9 +1546,9 @@ export const useChatStore = create<StoreState>((set, get) => ({
       const current = chats.get(id)?.messages;
       if (current && current !== entry.latest) return;
       if (!hasCurrentInstruction(id, entry.latest)) return;
-      void saveMessages(id, entry.latest).catch(console.error);
+      void saveOwnedMessages(id, entry.latest, entry.execution).catch(console.error);
     }, PERSIST_DEBOUNCE_MS);
-    pendingPersist.set(id, { latest: messages, timer });
+    pendingPersist.set(id, { latest: messages, execution: sourceExecution(id), timer });
 
     // Update zustand session list only when the derived title actually
     // changes — otherwise we'd rewrite the sessions array (and trigger

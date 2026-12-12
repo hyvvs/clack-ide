@@ -182,9 +182,9 @@ export async function runLocalAgentAcceptance(
     "Forbidden public API changed",
   );
   for (const session of sessions) {
-    const messages = chats.get(session.id)?.messages;
-    if (messages) seedMessages.set(session.id, messages);
     await awaitSessionWrites(session.id);
+    const messages = await loadMessages(session.id, true);
+    if (messages) seedMessages.set(session.id, messages);
   }
   await flushTodoPersistence();
   return {

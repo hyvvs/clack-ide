@@ -1269,7 +1269,11 @@ describe("sendMessageToSession", () => {
     expect(chat.messages[0].parts).toEqual([{ type: "text", text: "Retain the accepted objective" }]);
     expect(useChatStore.getState().sessions[0].mission?.instructionIds).toEqual([chat.messages[0].id]);
     expect(useChatStore.getState().sessions[0].run?.state).toBe("cancelled");
-    expect(saveMessages).toHaveBeenCalledWith(SESSION_ID, chat.messages);
+    const run = useChatStore.getState().sessions[0].run!;
+    expect(saveMessages).toHaveBeenCalledWith(SESSION_ID, chat.messages, {
+      missionId: run.missionId, missionRevision: run.missionRevision,
+      executionGeneration: run.executionGeneration, startedAt: run.startedAt,
+    });
   });
 
   it("does not publish an optimistic original or dispatch after a rejected admission", async () => {

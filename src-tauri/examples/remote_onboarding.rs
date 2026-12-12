@@ -74,7 +74,7 @@ async fn run(app: tauri::AppHandle, root: std::path::PathBuf) -> Result<(), Stri
         app.state::<conversation_memory::MemoryState>(),
         "messages:remote-lifecycle-saved-chat".into(),
         history.clone(),
-        None,
+        Some(json!({"revision":0})),
         None,
     )
     .await?;

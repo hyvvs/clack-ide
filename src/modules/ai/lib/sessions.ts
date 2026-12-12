@@ -99,18 +99,79 @@ const messagesKey = (id: string) => `messages:${id}`;
 const sourceWrites = new Map<string, Promise<void>>();
 let metadataWriteFailure: Error | undefined;
 
+export type TranscriptExecution = {
+  missionId: string;
+  missionRevision: number;
+  executionGeneration: number;
+  startedAt: number;
+};
+export function transcriptExecution(run: SessionRun | undefined): TranscriptExecution | undefined {
+  if (!run?.missionId) return undefined;
+  if (run.missionRevision === undefined || run.executionGeneration === undefined)
+    throw new Error("Transcript execution identity is incomplete.");
+  return { missionId: run.missionId, missionRevision: run.missionRevision,
+    executionGeneration: run.executionGeneration, startedAt: run.startedAt };
+}
+type TranscriptBase = { revision: number; legacyMessages?: UIMessage[] };
+type TranscriptWriter = {
+  base: TranscriptBase;
+  tail?: { base: TranscriptBase; ready: Promise<void> };
+  failure?: Error;
+};
+const transcriptWriters = new Map<string, TranscriptWriter>();
+// An observation may carry its native source, but only the Chat consuming
+// that exact hydrated array adopts it as its write base.
+const transcriptSources = new WeakMap<UIMessage[], TranscriptBase>();
+export function adoptTranscriptSource(id: string, messages: UIMessage[] | undefined): void {
+  if (transcriptWriters.get(id)?.tail)
+    throw new Error("Previous transcript publication is still pending.");
+  transcriptWriters.set(id, { base: (messages && transcriptSources.get(messages)) ?? { revision: 0 } });
+}
+
+function commitTranscript(
+  id: string,
+  write: (expected: TranscriptBase, preceding: Promise<void> | undefined) => Promise<void>,
+): Promise<void> {
+  let writer = transcriptWriters.get(id);
+  if (!writer) {
+    writer = { base: { revision: 0 } };
+    transcriptWriters.set(id, writer);
+  }
+  const expected = writer.tail?.base ?? writer.base;
+  if (!Number.isSafeInteger(expected.revision + 1))
+    return Promise.reject(new Error("Transcript revision exhausted."));
+  const base = { revision: expected.revision + 1 };
+  const current = writer;
+  const ready = write(expected, writer.tail?.ready).then(() => {
+    current.base = base;
+    current.failure = undefined;
+  }).catch((error) => {
+    current.failure = new Error(`Transcript was not acknowledged: ${String(error)}`);
+    throw error;
+  }).finally(() => {
+    if (current.tail?.ready === ready) current.tail = undefined;
+  });
+  writer.tail = { base, ready };
+  return ready;
+}
+
 export async function awaitSessionWrites(id: string): Promise<void> {
   // Drain writes appended while a previous IPC is settling. A settled rejected
   // metadata write must not become an apparently successful admission fence.
   for (;;) {
     const metadata = sourceWrites.get(KEY_SESSIONS);
     const messages = sourceWrites.get(messagesKey(id));
+    const transcript = transcriptWriters.get(id)?.tail?.ready;
     await metadata;
     await messages;
+    await transcript;
     if ((!sourceWrites.has(KEY_SESSIONS) || sourceWrites.get(KEY_SESSIONS) === metadata) &&
-        (!sourceWrites.has(messagesKey(id)) || sourceWrites.get(messagesKey(id)) === messages)) break;
+        (!sourceWrites.has(messagesKey(id)) || sourceWrites.get(messagesKey(id)) === messages) &&
+        (!transcriptWriters.get(id)?.tail || transcriptWriters.get(id)?.tail?.ready === transcript)) break;
   }
   if (metadataWriteFailure) throw metadataWriteFailure;
+  const failure = transcriptWriters.get(id)?.failure;
+  if (failure) throw failure;
 }
 
 function writeSource(key: string, write: () => Promise<void>): Promise<void> {
@@ -304,22 +365,32 @@ export async function loadExactStoredMessages(id: string): Promise<UIMessage[] |
   );
 }
 
-export async function loadMessages(id: string): Promise<UIMessage[] | null> {
-  const messages = await loadExactStoredMessages(id);
+export async function loadMessages(id: string, forChat = false): Promise<UIMessage[] | null> {
+  if (forChat) await transcriptWriters.get(id)?.tail?.ready.catch(() => undefined);
+  const source = forChat
+    ? await invoke<{ revision: number; messages: UIMessage[] | null }>("conversation_session_get", { key: `transcript:${id}` })
+    : undefined;
+  if (forChat && (!source || !Number.isSafeInteger(source.revision) || source.revision < 0 ||
+      (source.messages !== null && !Array.isArray(source.messages)) ||
+      (source.revision !== 0 && source.messages === null)))
+    throw new Error("Invalid native transcript snapshot.");
+  const messages = source ? source.messages : await loadExactStoredMessages(id);
   if (!messages) return null;
   // Migration is a legacy representation rewrite, not authority to change
   // a mission-bound original. Only read metadata when legacy files exist.
-  const hasLegacyFiles = messages.some((message) => message.parts.some((part) =>
+  const hasLegacyFiles = forChat && messages.some((message) => message.parts.some((part) =>
     part.type === "file" && part.url.startsWith("data:")));
   const meta = hasLegacyFiles
     ? (await invoke<SessionMeta[] | null>("conversation_session_get", { key: KEY_SESSIONS }))
         ?.find((session) => session.id === id)
     : undefined;
-  const migrated = await migrateLegacyDataUrlAttachments(messages, undefined,
-    new Set(boundInstructionIds(meta?.mission, meta?.missionHistory)));
-  if (migrated.changed) await saveMessages(id, migrated.messages);
+  const migrated = hasLegacyFiles ? await migrateLegacyDataUrlAttachments(messages, undefined,
+    new Set(boundInstructionIds(meta?.mission, meta?.missionHistory))) : { messages };
   const { recoverAnswerMessages } = await import("@/modules/ai/lib/answerContinuation");
-  return recoverAnswerMessages(migrated.messages);
+  const restored = recoverAnswerMessages(migrated.messages);
+  if (source) transcriptSources.set(restored, { revision: source.revision,
+    ...(source.revision === 0 ? { legacyMessages: structuredClone(messages) } : {}) });
+  return restored;
 }
 
 export function saveSessionsList(sessions: SessionMeta[], expected: SessionMeta[],
@@ -329,18 +400,21 @@ export function saveSessionsList(sessions: SessionMeta[], expected: SessionMeta[
   const value = structuredClone(sessions);
   const base = structuredClone(expected);
   const source = admission && structuredClone(admission);
-  const precedingMessages = source && sourceWrites.get(messagesKey(source.sessionId));
-  return writeSource(KEY_SESSIONS, async () => {
+  const write = (expectedTranscript?: TranscriptBase, precedingMessages?: Promise<void>) => writeSource(KEY_SESSIONS, async () => {
     try {
       await precedingMessages;
       await invoke("conversation_source_set", { key: KEY_SESSIONS, value, expected: base,
-        ...(source ? { admission: source } : {}) });
+        ...(source && expectedTranscript ? { admission: { ...source,
+          expectedTranscriptRevision: expectedTranscript.revision,
+          ...(expectedTranscript.legacyMessages ? { expectedLegacyMessages: expectedTranscript.legacyMessages } : {}),
+        } } : {}) });
       metadataWriteFailure = undefined;
     } catch (error) {
       metadataWriteFailure = new Error(`Session metadata was not acknowledged: ${String(error)}`);
       throw error;
     }
   });
+  return source ? commitTranscript(source.sessionId, write) : write();
 }
 
 export async function saveActiveId(id: string | null): Promise<void> {
@@ -352,19 +426,27 @@ export async function saveActiveId(id: string | null): Promise<void> {
 export async function saveMessages(
   id: string,
   messages: UIMessage[],
+  execution?: TranscriptExecution,
 ): Promise<void> {
-  await writeSource(messagesKey(id), () =>
-    invoke("conversation_source_set", {
+  const value = structuredClone(messages);
+  const owner = execution && structuredClone(execution);
+  const metadata = sourceWrites.get(KEY_SESSIONS);
+  await commitTranscript(id, (expected, preceding) => writeSource(messagesKey(id), async () => {
+    await preceding;
+    await metadata;
+    await invoke("conversation_source_set", {
       key: messagesKey(id),
-      value: messages,
-    }),
-  );
+      value,
+      expected: { ...expected, ...(owner ? { execution: owner } : {}) },
+    });
+  }));
 }
 
 export async function deleteSessionData(id: string): Promise<void> {
   await writeSource(messagesKey(id), () =>
     invoke("conversation_source_delete", { sessionId: id }),
   );
+  transcriptWriters.delete(id);
   await reconcilePersistedAttachmentContent();
 }
 

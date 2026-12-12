@@ -4,6 +4,51 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+const MAX_TRANSCRIPT_REVISION: u64 = 9_007_199_254_740_991;
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct TranscriptExpected {
+    revision: u64,
+    execution: Option<mission::TranscriptExecution>,
+    legacy_messages: Option<Value>,
+}
+
+fn transcript_revision(cache: &Map<String, Value>, id: &str) -> Result<u64> {
+    let messages = cache.get(&format!("messages:{id}"));
+    let revision = cache.get(&format!("transcript-revision:{id}"));
+    if messages.is_some_and(|value| !value.is_array()) || (revision.is_some() && messages.is_none())
+    {
+        return Err("transcript_source_invalid".into());
+    }
+    match revision {
+        None => Ok(0), // Legacy original source; the first CAS establishes revision 1.
+        Some(value) => value
+            .as_u64()
+            .filter(|rev| *rev > 0 && *rev <= MAX_TRANSCRIPT_REVISION)
+            .ok_or_else(|| "transcript_revision_invalid".into()),
+    }
+}
+
+fn next_transcript_revision(
+    cache: &Map<String, Value>,
+    id: &str,
+    expected: u64,
+    legacy: Option<&Value>,
+) -> Result<u64> {
+    let actual = transcript_revision(cache, id)?;
+    if actual != expected
+        || (actual == 0 && cache.get(&format!("messages:{id}")) != legacy)
+        || (actual != 0 && legacy.is_some())
+    {
+        return Err("transcript_source_stale: reload before replacing original messages".into());
+    }
+    actual
+        .checked_add(1)
+        .filter(|rev| *rev <= MAX_TRANSCRIPT_REVISION)
+        .ok_or_else(|| "transcript_revision_exhausted".into())
+}
+
 /// One native process owns the session profile for its lifetime. Lock a
 /// separate, stable file because the JSON store itself is atomically replaced.
 /// Never unlink the lock file: another process could still hold its inode.
@@ -168,6 +213,72 @@ impl SessionFile {
         })
     }
 
+    pub(super) fn transcript(&self, path: &Path, id: &str) -> Result<Value> {
+        super::valid_id(id)?;
+        self.with_cache(path, |cache| {
+            Ok(serde_json::json!({
+                "revision": transcript_revision(cache, id)?,
+                "messages": cache.get(&format!("messages:{id}"))
+            }))
+        })
+    }
+
+    pub(super) fn compare_transcript(
+        &self,
+        path: &Path,
+        id: &str,
+        expected: &TranscriptExpected,
+        next: Value,
+    ) -> Result<()> {
+        self.compare_transcript_with(path, id, expected, next, atomic_write)
+    }
+
+    fn compare_transcript_with(
+        &self,
+        path: &Path,
+        id: &str,
+        expected: &TranscriptExpected,
+        next: Value,
+        persist: impl FnOnce(&Path, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let mut cache = self.0.lock().map_err(|e| e.to_string())?;
+        if cache.is_none() {
+            *cache = Some(Self::read_file(path)?);
+        }
+        let current = cache.as_ref().ok_or("session_store_unavailable")?;
+        let revision = next_transcript_revision(
+            current,
+            id,
+            expected.revision,
+            expected.legacy_messages.as_ref(),
+        )?;
+        let sessions = current
+            .get("sessions")
+            .and_then(Value::as_array)
+            .ok_or("memory_invalid_sessions")?;
+        validate_session_entries(sessions)?;
+        let meta = sessions
+            .iter()
+            .find(|entry| entry["id"].as_str() == Some(id))
+            .ok_or("memory_missing_session")?;
+        mission::guard_transcript_execution(meta, expected.execution.as_ref())?;
+        if !next.is_array() {
+            return Err("transcript_source_invalid".into());
+        }
+        let key = format!("messages:{id}");
+        mission::guard_transcript(meta, current.get(&key).unwrap_or(&Value::Null), &next)?;
+        let mut candidate = current.clone();
+        candidate.insert(key, next);
+        candidate.insert(format!("transcript-revision:{id}"), revision.into());
+        let bytes = serde_json::to_vec(&candidate).map_err(|e| e.to_string())?;
+        if let Err(error) = persist(path, &bytes) {
+            *cache = Self::read_file(path).ok();
+            return Err(error);
+        }
+        *cache = Some(candidate);
+        Ok(())
+    }
+
     pub(super) fn set(&self, path: &Path, key: &str, value: Option<Value>) -> Result<()> {
         self.update(path, key, value, atomic_write)
     }
@@ -225,6 +336,12 @@ impl SessionFile {
         mission::admission_source(old_entries, new_entries, source)?;
         let mut candidate = current.clone();
         if let Some(source) = source {
+            let revision = next_transcript_revision(
+                current,
+                &source.session_id,
+                source.expected_transcript_revision,
+                source.expected_legacy_messages.as_ref(),
+            )?;
             let key = format!("messages:{}", source.session_id);
             let messages = candidate
                 .entry(key)
@@ -246,6 +363,10 @@ impl SessionFile {
             // Validate every bound original (including historical objectives)
             // before acknowledging another instruction.
             mission::guard_transcript(meta, messages, messages)?;
+            candidate.insert(
+                format!("transcript-revision:{}", source.session_id),
+                revision.into(),
+            );
         }
         candidate.insert("sessions".into(), next);
         let bytes = serde_json::to_vec(&candidate).map_err(|e| e.to_string())?;
@@ -279,6 +400,12 @@ impl SessionFile {
     ) -> Result<()> {
         self.with_cache(path, |cache| {
             let previous = cache.get(key).cloned();
+            let revision_key = key
+                .strip_prefix("messages:")
+                .map(|id| format!("transcript-revision:{id}"));
+            let previous_revision = revision_key
+                .as_ref()
+                .and_then(|key| cache.get(key).cloned());
             if let Some(id) = key.strip_prefix("messages:") {
                 if let Some(meta) =
                     cache
@@ -304,6 +431,9 @@ impl SessionFile {
                 }
                 None => {
                     cache.remove(key);
+                    if let Some(key) = &revision_key {
+                        cache.remove(key);
+                    }
                 }
             }
             let result = serde_json::to_vec(cache)
@@ -318,6 +448,9 @@ impl SessionFile {
                 {
                     *cache = disk;
                 } else {
+                    if let (Some(key), Some(revision)) = (revision_key, previous_revision) {
+                        cache.insert(key, revision);
+                    }
                     match previous {
                         Some(previous) => {
                             cache.insert(key.into(), previous);
@@ -349,7 +482,151 @@ mod tests {
         mission::AdmissionSource {
             session_id: "a".into(),
             message: json!({"id":id,"role":"user","parts":[{"type":"text","text":text}]}),
+            expected_transcript_revision: 0,
+            expected_legacy_messages: None,
         }
+    }
+
+    fn transcript_expected(revision: u64, generation: u64) -> TranscriptExpected {
+        serde_json::from_value(json!({"revision":revision,"execution":{
+            "missionId":"11111111-1111-4111-8111-111111111111",
+            "missionRevision":1,"executionGeneration":generation,"startedAt":10
+        }}))
+        .unwrap()
+    }
+
+    #[test]
+    fn transcript_cas_rejects_competing_writers_and_old_execution_even_at_current_revision() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sessions.json");
+        let store = SessionFile::default();
+        let base = json!([{"id":"a"}]);
+        store
+            .compare_sessions(&path, &json!([]), base.clone())
+            .unwrap();
+        let admitted = bound_mission(10, "new");
+        let source = instruction("new", "objective");
+        store
+            .admit_session(&path, &base, admitted.clone(), &source)
+            .unwrap();
+        let make = |id: &str| json!([source.message, {"id":id,"role":"assistant","parts":[]}]);
+        let expected = transcript_expected(1, 1);
+        std::thread::scope(|scope| {
+            let a = scope.spawn(|| store.compare_transcript(&path, "a", &expected, make("first")));
+            let b = scope.spawn(|| store.compare_transcript(&path, "a", &expected, make("second")));
+            assert_ne!(a.join().unwrap().is_ok(), b.join().unwrap().is_ok());
+        });
+        let actual = store.transcript(&path, "a").unwrap();
+        assert_eq!(actual["revision"], 2);
+        assert_eq!(
+            SessionFile::default().transcript(&path, "a").unwrap(),
+            actual
+        );
+        let mut interrupted = admitted.clone();
+        interrupted[0]["run"]["state"] = json!("interrupted");
+        store
+            .compare_sessions(&path, &admitted, interrupted.clone())
+            .unwrap();
+        let mut recovered = interrupted.clone();
+        recovered[0]["run"]["state"] = json!("running");
+        recovered[0]["run"]["executionGeneration"] = 2.into();
+        recovered[0]["run"]["recoveryAttempts"] = 1.into();
+        recovered[0]["mission"]["generation"] = 2.into();
+        recovered[0]["mission"]["recoveryStarts"] = json!([10]);
+        store
+            .compare_sessions(&path, &interrupted, recovered)
+            .unwrap();
+        assert!(store
+            .compare_transcript(&path, "a", &transcript_expected(2, 1), make("old"))
+            .is_err());
+        assert_eq!(store.transcript(&path, "a").unwrap(), actual);
+        store
+            .compare_transcript(
+                &path,
+                "a",
+                &transcript_expected(2, 2),
+                actual["messages"].clone(),
+            )
+            .unwrap();
+        assert_eq!(store.transcript(&path, "a").unwrap()["revision"], 3);
+    }
+
+    #[test]
+    fn transcript_admission_requires_the_exact_legacy_source_and_revision() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sessions.json");
+        let store = SessionFile::default();
+        let base = json!([{"id":"a"}]);
+        store
+            .compare_sessions(&path, &json!([]), base.clone())
+            .unwrap();
+        let old = json!([{"id":"old","role":"assistant","parts":[]}]);
+        store.set(&path, "messages:a", Some(old.clone())).unwrap();
+        let mut source = instruction("new", "objective");
+        let admitted = bound_mission(10, "new");
+        assert!(store
+            .admit_session(&path, &base, admitted.clone(), &source)
+            .is_err());
+        let expected: TranscriptExpected =
+            serde_json::from_value(json!({"revision":0,"legacyMessages":old})).unwrap();
+        let newer = json!([old[0], {"id":"later","role":"assistant","parts":[]}]);
+        store
+            .compare_transcript(&path, "a", &expected, newer.clone())
+            .unwrap();
+        source.expected_legacy_messages = Some(old);
+        assert!(store
+            .admit_session(&path, &base, admitted.clone(), &source)
+            .is_err());
+        source.expected_legacy_messages = None;
+        source.expected_transcript_revision = 1;
+        store
+            .admit_session(&path, &base, admitted, &source)
+            .unwrap();
+        assert_eq!(
+            store.transcript(&path, "a").unwrap(),
+            json!({"revision":2,
+            "messages":[newer[0], newer[1], source.message]})
+        );
+    }
+
+    #[test]
+    fn transcript_revision_and_bytes_share_pre_and_post_replace_failure_boundary() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sessions.json");
+        let store = SessionFile::default();
+        let base = json!([{"id":"a"}]);
+        store
+            .compare_sessions(&path, &json!([]), base.clone())
+            .unwrap();
+        let source = instruction("new", "objective");
+        store
+            .admit_session(&path, &base, bound_mission(10, "new"), &source)
+            .unwrap();
+        let old = store.transcript(&path, "a").unwrap();
+        let next = json!([source.message, {"id":"result","role":"assistant","parts":[]}]);
+        let expected = transcript_expected(1, 1);
+        assert!(store
+            .compare_transcript_with(&path, "a", &expected, next.clone(), |_, _| Err(
+                "disk full".into()
+            ))
+            .is_err());
+        assert_eq!(store.transcript(&path, "a").unwrap(), old);
+        assert_eq!(SessionFile::default().transcript(&path, "a").unwrap(), old);
+        assert!(store
+            .compare_transcript_with(&path, "a", &expected, next.clone(), |path, bytes| {
+                atomic_write(path, bytes)?;
+                Err("post replace".into())
+            })
+            .is_err());
+        let actual = json!({"revision":2,"messages":next});
+        assert_eq!(store.transcript(&path, "a").unwrap(), actual);
+        assert_eq!(
+            SessionFile::default().transcript(&path, "a").unwrap(),
+            actual
+        );
+        assert!(store
+            .compare_transcript(&path, "a", &expected, old["messages"].clone())
+            .is_err());
     }
 
     #[test]
@@ -364,7 +641,8 @@ mod tests {
             .unwrap();
         store.set(&path, "messages:a", Some(old.clone())).unwrap();
         let next = bound_mission(10, "new");
-        let source = instruction("new", "accepted objective");
+        let mut source = instruction("new", "accepted objective");
+        source.expected_legacy_messages = Some(old.clone());
         assert!(store.compare_sessions(&path, &base, next.clone()).is_err());
         assert!(store
             .admit_session(&path, &base, next.clone(), &instruction("wrong", "wrong"))

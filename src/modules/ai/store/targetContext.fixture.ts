@@ -15,6 +15,9 @@ export async function targetContextFixture(
     owner: MemoryOwner;
     request: { expectedSession: SessionMeta; modelId: string; key: string };
   };
+  if (command === "conversation_session_get" &&
+      (args as { key?: string }).key?.startsWith("transcript:"))
+    return { revision: 0, messages: null };
   if (command === "target_context_begin") {
     const session = useChatStore
       .getState()

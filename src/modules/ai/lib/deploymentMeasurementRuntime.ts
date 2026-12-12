@@ -47,9 +47,9 @@ import { admittedManagedLocalRoute, type ManagedLocalNativeStatus } from "./mana
 import { projectModelResourceProfile } from "./modelResourceProfile";
 import { nativeHardwareObservationSchema } from "./hardwareProfile";
 import type { SelfHostedState } from "./selfHostedProfiles";
-import { chats, useChatStore } from "@/modules/ai/store/chatStore";
+import { chats, persistCompactionSource, useChatStore } from "@/modules/ai/store/chatStore";
 import { getOrCreateChat, prepareSessionChat, sendMessageToSession } from "@/modules/ai/store/chatRuntime";
-import { awaitSessionWrites, saveMessages } from "./sessions";
+import { awaitSessionWrites } from "./sessions";
 import { cancelSessionInference, sessionInference } from "./inferenceLifecycle";
 import { usePreferencesStore } from "@/modules/settings/preferences";
 import { updateQualifiedSelfHostedProfiles } from "@/modules/settings/store";
@@ -587,7 +587,7 @@ export async function runBoundedDeploymentMeasurement(
         // an accepted measurement. Preserve failed attempts in memory, but
         // do not commit a positive measurement ledger from failed writes.
         try {
-          await deadline.within(() => saveMessages(sessionId!, messages));
+          await deadline.within(() => persistCompactionSource(sessionId!, messages));
           await deadline.within(() => awaitSessionWrites(sessionId!));
         } catch {
           unsafeToDispatchAgain = true;

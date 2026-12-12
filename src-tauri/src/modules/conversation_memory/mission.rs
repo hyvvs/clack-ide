@@ -270,6 +270,38 @@ pub(super) fn guard_updates(old: &[Value], next: &[Value]) -> Result<()> {
 pub struct AdmissionSource {
     pub session_id: String,
     pub message: Value,
+    pub expected_transcript_revision: u64,
+    #[serde(default)]
+    pub expected_legacy_messages: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct TranscriptExecution {
+    mission_id: String,
+    mission_revision: u64,
+    execution_generation: u64,
+    started_at: u64,
+}
+
+/// Terminal tail persistence is permitted for the exact execution, but a
+/// recovered or replacement generation cannot borrow that authority.
+pub(super) fn guard_transcript_execution(
+    meta: &Value,
+    expected: Option<&TranscriptExecution>,
+) -> Result<()> {
+    match (lineage(meta)?, expected) {
+        (None, None) => Ok(()), // Pre-canonical legacy sessions.
+        (Some((mission, _)), Some(owner))
+            if mission.id == owner.mission_id
+                && mission.revision == owner.mission_revision
+                && mission.generation == owner.execution_generation
+                && meta["run"]["startedAt"].as_u64() == Some(owner.started_at) =>
+        {
+            Ok(())
+        }
+        _ => Err("transcript_execution_stale".into()),
+    }
 }
 
 /// Called inside the same SessionFile transaction as the metadata CAS.
@@ -410,6 +442,8 @@ mod tests {
         follow["mission"]["instructionIds"] = json!([null, "new"]);
         let source = AdmissionSource {
             session_id: "chat".into(),
+            expected_transcript_revision: 0,
+            expected_legacy_messages: None,
             message: json!({"id":"new","role":"user","parts":[{"type":"text","text":"Follow up"}]}),
         };
         guard_updates(std::slice::from_ref(&legacy), std::slice::from_ref(&follow)).unwrap();

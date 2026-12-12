@@ -241,6 +241,13 @@ it("restores the conversation agent binding after serialization and restart reco
   await sendMessageToSession("chat-a", { text: "Hello" });
   const recovered = recoverInterruptedSessions(JSON.parse(JSON.stringify(useChatStore.getState().sessions)));
   expect(recovered.sessions[0].profile?.agentId).toBe(pooper.id);
+  const persisted = structuredClone(chats.get("chat-a")?.messages ?? []);
+  const previousInvoke = vi.mocked(invoke).getMockImplementation();
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === "conversation_session_get" && (args as { key?: string }).key === "transcript:chat-a")
+      return { revision: 1, messages: persisted } as never;
+    return previousInvoke?.(command, args) as never;
+  });
   capturedAgentPersonas.clear();
   chats.clear();
   seedMessages.clear();

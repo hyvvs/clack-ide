@@ -97,8 +97,24 @@ beforeEach(async () => {
     if (command === "shell_identity")
       return { name: "/bin/sh", syntax: "POSIX sh" };
     if (command === "conversation_source_set") {
+      if (args.key.startsWith("messages:") || args.admission) {
+        const id = args.admission?.sessionId ?? args.key.slice("messages:".length);
+        const revisionKey = `transcript-revision:${id}`;
+        const revision = Number(disk.get(revisionKey) ?? 0);
+        if ((args.admission?.expectedTranscriptRevision ?? args.expected?.revision) !== revision)
+          throw new Error("transcript_source_stale");
+        if (args.admission) disk.set(`messages:${id}`, [
+          ...((disk.get(`messages:${id}`) ?? []) as unknown[]), structuredClone(args.admission.message),
+        ]);
+        disk.set(revisionKey, revision + 1);
+      }
       disk.set(args.key, structuredClone(args.value));
       return;
+    }
+    if (command === "conversation_session_get" && args.key.startsWith("transcript:")) {
+      const id = args.key.slice("transcript:".length);
+      return structuredClone({ revision: disk.get(`transcript-revision:${id}`) ?? 0,
+        messages: disk.get(`messages:${id}`) ?? null });
     }
     if (command === "conversation_session_get")
       return structuredClone(disk.get(args.key) ?? null);
