@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { AttachmentRecord } from "../lib/attachments";
 import type { AttachmentCapabilityStatus } from "../lib/modelCapabilities";
 import { ChipsRow } from "./ChipsRow";
+import { FileAttachmentChips } from "./FileAttachmentChips";
 
 const IMAGE: AttachmentRecord = {
   id: "image-1",
@@ -22,20 +23,30 @@ const IMAGE: AttachmentRecord = {
 
 function render(status: AttachmentCapabilityStatus): string {
   return renderToStaticMarkup(
-    <ChipsRow
+    <FileAttachmentChips
       files={[IMAGE]}
       attachmentCapabilities={{ [IMAGE.id]: status }}
       onRemoveFile={() => {}}
       onMaterializeArchiveEntry={async () => {}}
-      snippets={[]}
-      onRemoveSnippet={() => {}}
-      commands={[]}
-      onRemoveCommand={() => {}}
     />,
   );
 }
 
-describe("ChipsRow model capability state", () => {
+describe("deferred file chips model capability state", () => {
+  it("keeps an immediately readable file placeholder during the lazy attachment load", () => {
+    const html = renderToStaticMarkup(
+      <ChipsRow
+        files={[IMAGE]}
+        onRemoveFile={() => {}}
+        onMaterializeArchiveEntry={async () => {}}
+        snippets={[]}
+        onRemoveSnippet={() => {}}
+        commands={[]}
+        onRemoveCommand={() => {}}
+      />,
+    );
+    expect(html).toContain("screen.png");
+  });
   it("shows an explicit selected-model incompatibility", () => {
     const html = render({
       state: "blocked",
@@ -61,14 +72,10 @@ describe("ChipsRow model capability state", () => {
 
   it("shows processing while the shared normalizer is reading a file", () => {
     const html = renderToStaticMarkup(
-      <ChipsRow
+      <FileAttachmentChips
         files={[{ ...IMAGE, processingState: "processing" }]}
         onRemoveFile={() => {}}
         onMaterializeArchiveEntry={async () => {}}
-        snippets={[]}
-        onRemoveSnippet={() => {}}
-        commands={[]}
-        onRemoveCommand={() => {}}
       />,
     );
     expect(html).toContain("Processing image");
@@ -118,14 +125,10 @@ describe("ChipsRow model capability state", () => {
       },
     } satisfies AttachmentRecord;
     const html = renderToStaticMarkup(
-      <ChipsRow
+      <FileAttachmentChips
         files={[archive]}
         onRemoveFile={() => {}}
         onMaterializeArchiveEntry={async () => {}}
-        snippets={[]}
-        onRemoveSnippet={() => {}}
-        commands={[]}
-        onRemoveCommand={() => {}}
       />,
     );
     expect(html).toContain("project.zip");
