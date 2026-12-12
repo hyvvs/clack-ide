@@ -221,6 +221,29 @@ describe("model switching in an existing chat", () => {
     expect(chat.error?.message).toContain("Native mission context is missing");
     expect(requests).toHaveLength(0);
   });
+  it("carries native pending approvals and uncertain receipts into a real SDK provider request", async () => {
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      const source = await targetContextFixture(command, args);
+      if (command === "conversation_session_get" && (args as { key?: string }).key?.startsWith("mission-context:") && source && typeof source === "object") {
+        return { ...source, toolEffects: [
+          { id: "native-pending-approval", state: "awaiting-approval", effect: "none", attribution: "mission" },
+          { id: "native-interrupted-http", state: "interrupted", effect: "unknown", attribution: "mission" },
+        ], unattributedToolEffects: [
+          { id: "native-older-mission", state: "interrupted", effect: "unknown", attribution: "other-mission" },
+        ] };
+      }
+      return source;
+    });
+    const chat = getOrCreateChat("chat-a");
+    await sendMessageToSession("chat-a", { text: "Reconcile the unfinished work" });
+    expect(chat.error).toBeUndefined();
+    expect(requests).toHaveLength(1);
+    const wire = JSON.stringify(requests[0]);
+    expect(wire).toContain("native-pending-approval");
+    expect(wire).toContain("native-interrupted-http");
+    expect(wire).toContain("native-older-mission");
+    expect(wire).toContain("Never replay a possible or unknown effect");
+  });
   it("switches real provider requests while retaining text, tool history and instructions", async () => {
     const openrouterFetch = vi.mocked(fetch).getMockImplementation();
     if (!openrouterFetch) throw new Error("Missing OpenRouter test transport");

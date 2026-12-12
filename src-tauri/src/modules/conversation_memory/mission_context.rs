@@ -14,6 +14,15 @@ pub(super) fn read(app: &tauri::AppHandle, id: &str) -> Result<Value> {
     reconcile_session_startup(app, &state)?;
     let lock = state.owner(id)?;
     let _owner = lock.lock().map_err(|e| e.to_string())?;
+    // The T2 reader can persist interruption recovery. Hold its existing
+    // gate for the same source cut, including selection of delegated tasks.
+    // Internal owner names currently share the session lock namespace.
+    let tools_lock = state.owner("custom-tools")?;
+    let _tools = if std::sync::Arc::ptr_eq(&lock, &tools_lock) {
+        None
+    } else {
+        Some(tools_lock.lock().map_err(|e| e.to_string())?)
+    };
     let path = session_path(app)?;
     let sessions = state
         .sessions
@@ -41,13 +50,21 @@ pub(super) fn read(app: &tauri::AppHandle, id: &str) -> Result<Value> {
     let todos = serde_json::to_value(todos).map_err(|e| e.to_string())?;
     // Both Todo and PeerTask CAS take metadata before their owner locks.
     // These sources cannot change while this read projection is assembled.
-    project(
+    let mut projection = project(
         meta,
         &transcript,
         &todos,
         &peer_ledger::read(app)?,
         sessions,
-    )
+    )?;
+    let tasks = projection["tasks"]
+        .as_array()
+        .ok_or("mission_context_peer_ledger_invalid")?;
+    let (effects, unattributed) =
+        super::custom_tools::execution::mission_effects_locked(app, meta, tasks)?;
+    projection["toolEffects"] = json!(effects);
+    projection["unattributedToolEffects"] = json!(unattributed);
+    Ok(projection)
 }
 
 fn project(
@@ -169,6 +186,7 @@ fn project(
                 "prompt",
                 "sourceSessionId",
                 "targetSessionId",
+                "targetAgentId",
                 "sourceExecution",
                 "sourceParentTaskId",
                 "targetExecution",

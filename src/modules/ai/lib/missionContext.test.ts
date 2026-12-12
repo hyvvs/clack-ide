@@ -18,6 +18,7 @@ const snapshot = () => ({
   transcriptRevision: 8, instructions: originals.map((original, index) => ({ revision: index + 1, original: structuredClone(original) as UIMessage | null })),
   requirements: { revision: 2, todos: [{ id: "retained", title: "Verify output", description: "Check the deliverable", status: "pending" }] },
   peerRevision: 7, tasks: [{ id: "child", status: "completed", resultSource: "source-session-unavailable" }], unattributedTaskIds: ["legacy"],
+  toolEffects: [], unattributedToolEffects: [],
 });
 
 describe("deterministic mission context", () => {
@@ -54,6 +55,15 @@ describe("deterministic mission context", () => {
     const malformed = snapshot();
     malformed.requirements.todos[0].status = "invented";
     expect(() => compileMissionContext(malformed, session, originals)).toThrow(/invalid/);
+  });
+  it("retains effect receipts and distinguishes unbound uncertainty from mission evidence", () => {
+    const source = { ...snapshot(), toolEffects: [{ id: "http-receipt", state: "interrupted", effect: "unknown" }], unattributedToolEffects: [{ id: "legacy-receipt", effect: "possible", attribution: "historical-unknown" }] };
+    const packet = compileMissionContext(source, session, originals);
+    expect(packet).toContain('"id":"http-receipt"');
+    expect(packet).toContain('"id":"legacy-receipt"');
+    expect(packet).toContain('"attribution":"historical-unknown"');
+    source.toolEffects[0].state = "running";
+    expect(compileMissionContext(source, session, originals)).not.toBe(packet);
   });
   it("represents unknown legacy source without fabricating a message identity", () => {
     const legacy = structuredClone(session);

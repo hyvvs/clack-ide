@@ -86,6 +86,10 @@ struct Ledger {
 
 pub(crate) fn has_run_effects(app: &tauri::AppHandle, session: &str, run: u64) -> Result<bool> {
     let state = app.state::<MemoryState>();
+    // Reading can durably recover interrupted records. Use the same gate as
+    // preparation and dispatch, rather than racing a ledger replacement.
+    let lock = state.owner("custom-tools")?;
+    let _guard = lock.lock().map_err(|_| "tool-execution-unavailable")?;
     Ok(read_ledger(&state.custom_tools, &path(app)?)?
         .records
         .iter()
@@ -160,12 +164,10 @@ pub(super) fn runtime_supported(entry: &Entry, access: &Access) -> bool {
             .is_none_or(|reference| io::credential_account(&entry.id, reference).is_ok())
 }
 fn prunable(record: &Record, owner: Result<Access>) -> bool {
-    // Unknown remote effects must not vanish just because the process epoch or
-    // conversation owner changed. MCP calls share this existing T2 ledger and
-    // are not replayable to reconstruct business-effect certainty.
-    if (record.tool.id == "tf.browser_operation.v1" || record.mcp.is_some())
-        && matches!(record.effect.as_str(), "possible" | "unknown")
-    {
+    // The effect state, not the transport kind, determines uncertainty. HTTP
+    // and future tool kinds must not erase the only receipt of a possible
+    // external mutation, including after process/mission changes.
+    if matches!(record.effect.as_str(), "possible" | "unknown") {
         return false;
     }
     terminal(&record.state)
@@ -504,6 +506,171 @@ fn read_ledger(store: &session_file::SessionFile, path: &Path) -> Result<Ledger>
     }
     Ok(ledger)
 }
+
+/// Caller holds the existing custom-tools gate as well as the mission source
+/// locks. This is a read projection of the native ledger, including any
+/// acknowledged interrupted-effect recovery, not a second execution store.
+pub(in crate::modules::conversation_memory) fn mission_effects_locked(
+    app: &tauri::AppHandle,
+    meta: &Value,
+    tasks: &[Value],
+) -> Result<(Vec<Value>, Vec<Value>)> {
+    let state = app.state::<MemoryState>();
+    project_mission_effects(&read_ledger(&state.custom_tools, &path(app)?)?, meta, tasks)
+}
+
+fn project_mission_effects(
+    ledger: &Ledger,
+    meta: &Value,
+    tasks: &[Value],
+) -> Result<(Vec<Value>, Vec<Value>)> {
+    let session = meta["id"]
+        .as_str()
+        .ok_or("mission_context_session_missing")?;
+    let mission_id = meta["mission"]["id"]
+        .as_str()
+        .ok_or("mission_context_identity_missing")?;
+    let starts = meta["mission"]["runStarts"]
+        .as_array()
+        .ok_or("mission_context_identity_missing")?;
+    let mut records: Vec<_> = ledger.records.iter().collect();
+    records.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut selected = Vec::new();
+    let mut unattributed = Vec::new();
+    for record in records {
+        let own_session = record.session_id == session;
+        if own_session && record.mission_id.as_deref() == Some(mission_id) {
+            let revision = starts
+                .iter()
+                .position(|start| start.as_u64() == record.run_id)
+                .ok_or("mission_context_tool_execution_invalid")? as u64
+                + 1;
+            let execution = json!({
+                "missionId": record.mission_id, "missionRevision": revision,
+                "executionGeneration": record.execution_generation, "startedAt": record.run_id
+            });
+            if !mission::accepts_execution(meta, &execution)? {
+                return Err("mission_context_tool_execution_invalid".into());
+            }
+            selected.push(effect_reference(record, "mission", None)?);
+            continue;
+        }
+        // A task ID or shared workspace alone is never execution provenance.
+        // Follow only the target executions already selected by the native
+        // mission graph, including nested delegation.
+        let mut matches = tasks.iter().filter(|task| {
+            let execution = &task["targetExecution"];
+            record.mission_id.is_some()
+                && record.session_id == task["targetSessionId"].as_str().unwrap_or_default()
+                && execution["missionId"].as_str() == record.mission_id.as_deref()
+                && execution["startedAt"].as_u64() == record.run_id
+                && execution["executionGeneration"].as_u64() == record.execution_generation
+                && execution["missionRevision"]
+                    .as_u64()
+                    .is_some_and(|revision| revision > 0)
+        });
+        if let Some(task) = matches.next() {
+            let task_id = task["id"]
+                .as_str()
+                .ok_or("mission_context_task_id_missing")?;
+            if matches.next().is_some()
+                || record.task_id.as_deref().is_some_and(|id| id != task_id)
+                || task["targetAgentId"]
+                    .as_str()
+                    .is_some_and(|id| id != record.agent_id)
+            {
+                return Err("mission_context_tool_task_invalid".into());
+            }
+            selected.push(effect_reference(
+                record,
+                "delegated-execution",
+                Some(task_id),
+            )?);
+            continue;
+        }
+        // Preserve unresolved same-session history across mission replacement.
+        // For another conversation, only a claim of this exact selected task
+        // is relevant; unrelated work in a reused target stays private.
+        let claims_task = record.task_id.as_deref().is_some_and(|id| {
+            tasks.iter().any(|task| {
+                task["id"].as_str() == Some(id)
+                    && task["targetSessionId"].as_str() == Some(record.session_id.as_str())
+            })
+        });
+        if (own_session || claims_task)
+            && (!terminal(&record.state)
+                || matches!(record.effect.as_str(), "possible" | "unknown"))
+        {
+            let attribution = if record.test {
+                "test-unattributed"
+            } else if record.mission_id.is_none() {
+                "historical-unknown"
+            } else if claims_task {
+                "unmatched-delegated-execution"
+            } else {
+                "other-mission"
+            };
+            unattributed.push(effect_reference(record, attribution, None)?);
+        }
+    }
+    Ok((selected, unattributed))
+}
+
+fn effect_reference(record: &Record, attribution: &str, task: Option<&str>) -> Result<Value> {
+    // Retain exact receipt identity, authorization and reported outcome, but
+    // do not inject raw external tool output, credentials, or binding URLs
+    // into the mandatory context packet.
+    let mut original = serde_json::to_value(record).map_err(|_| "tool-execution-corrupt")?;
+    original.sort_all_objects();
+    let mut reference = json!({
+        "attribution": attribution,
+        "receiptDigest": hash(&original)?,
+        "resultDigest": record.result.as_ref().map(|result| {
+            let mut canonical = result.clone();
+            canonical.sort_all_objects();
+            hash(&canonical)
+        }).transpose()?
+    });
+    for field in [
+        "id",
+        "sessionId",
+        "workspaceId",
+        "agentId",
+        "runId",
+        "missionId",
+        "executionGeneration",
+        "taskId",
+        "tool",
+        "toolName",
+        "kind",
+        "argumentsHash",
+        "permissions",
+        "test",
+        "state",
+        "effect",
+        "approval",
+        "error",
+        "transitions",
+    ] {
+        if let Some(value) = original.get(field) {
+            reference[field] = value.clone();
+        }
+    }
+    if let Some(task) = task {
+        reference["attributedTaskId"] = json!(task);
+    }
+    if record.mcp.is_some() {
+        reference["mcp"] = json!({
+            "connectionId": original["mcp"]["connectionId"],
+            "revision": original["mcp"]["revision"],
+            "discovery": original["mcp"]["discovery"],
+            "tool": original["mcp"]["tool"],
+            "toolHash": original["mcp"]["toolHash"]
+        });
+    }
+    Ok(reference)
+}
+
 fn write_ledger(store: &session_file::SessionFile, path: &Path, ledger: &Ledger) -> Result<()> {
     let value = serde_json::to_value(ledger).map_err(|_| "tool-execution-corrupt")?;
     if let Err(error) = store.set(path, "executions", Some(value.clone())) {

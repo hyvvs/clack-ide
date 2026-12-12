@@ -1277,6 +1277,224 @@ fn confinement_platform_evidence_persists_but_never_grants_execution() {
 }
 
 #[test]
+fn reconstructed_effects_follow_exact_mission_and_nested_target_executions() {
+    const A: &str = "11111111-1111-4111-8111-111111111111";
+    const B: &str = "22222222-2222-4222-8222-222222222222";
+    const C: &str = "33333333-3333-4333-8333-333333333333";
+    const D: &str = "44444444-4444-4444-8444-444444444444";
+    let meta = json!({"id":"chat", "mission":{"id":A,"revision":2,"generation":3,"runStarts":[10,20],"instructionIds":["one","two"],"recoveryStarts":[10]},
+        "missionHistory":[], "run":{"state":"running","missionId":A,"missionRevision":2,"executionGeneration":3,"startedAt":20}});
+    let tasks = json!([
+        {"id":"child","targetSessionId":"worker","targetAgentId":"builtin:coder","targetExecution":{"missionId":B,"missionRevision":1,"executionGeneration":1,"startedAt":30}},
+        {"id":"nested","targetSessionId":"nested-worker","targetExecution":{"missionId":C,"missionRevision":1,"executionGeneration":1,"startedAt":40}}
+    ]);
+    let tasks = tasks.as_array().unwrap();
+    let bind = |mut row: Record, id: &str, session: &str, mission: &str, run, generation| {
+        row.id = id.into();
+        row.session_id = session.into();
+        row.mission_id = Some(mission.into());
+        row.run_id = Some(run);
+        row.execution_generation = Some(generation);
+        row
+    };
+    let mut previous = bind(record(), "a-previous", "chat", A, 10, 2);
+    previous.epoch = "previous-process".into();
+    let mut pending = bind(record(), "b-pending", "chat", A, 20, 3);
+    pending.effect = "none".into();
+    pending.approval = None;
+    transition(&mut pending, "awaiting-approval", None);
+    let mut reported = bind(mcp_record(), "c-reported", "chat", A, 20, 3);
+    let captured = reported.clone();
+    assert!(consume(&mut reported, &captured, "mcp-native-id".into()).unwrap());
+    approve(&mut reported, &captured, true).unwrap();
+    mark_mcp_dispatch(&mut reported, &captured).unwrap();
+    settle(
+        &mut reported,
+        Ok(json!({"text":"external-untrusted-output"})),
+    );
+    let mut child = bind(record(), "d-child", "worker", B, 30, 1);
+    child.task_id = Some("child".into());
+    settle(&mut child, Err("network-failed".into()));
+    let nested = native_browser_effect_record(
+        Access {
+            session: "nested-worker".into(),
+            mission: Some((C.into(), 1)),
+            run: Some(40),
+            ..owner()
+        },
+        "nested-consent",
+    );
+    let nested_id = nested.id.clone();
+    let mut stale = child.clone();
+    stale.id = "e-stale-child".into();
+    stale.execution_generation = Some(2);
+    let mut other = bind(record(), "f-other-mission", "chat", D, 1, 1);
+    settle(&mut other, Err("network-failed".into()));
+    let mut legacy = record();
+    legacy.id = "g-legacy".into();
+    settle(&mut legacy, Err("network-failed".into()));
+    let mut test = legacy.clone();
+    test.id = "h-test".into();
+    test.test = true;
+    test.run_id = None;
+    let mut foreign_target = bind(record(), "i-unrelated-target", "worker", D, 60, 2);
+    settle(&mut foreign_target, Err("network-failed".into()));
+    let mut foreign_session = child.clone();
+    foreign_session.id = "j-unrelated-session".into();
+    foreign_session.session_id = "unrelated".into();
+    let mut old_reported = bind(record(), "k-unrelated-definitive", "chat", D, 1, 1);
+    settle(&mut old_reported, Ok(json!("unrelated result")));
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tools.json");
+    write_ledger(
+        &session_file::SessionFile::default(),
+        &path,
+        &Ledger {
+            version: 1,
+            records: vec![
+                foreign_session,
+                stale,
+                pending,
+                old_reported,
+                child,
+                previous,
+                foreign_target,
+                reported,
+                other,
+                legacy,
+                test,
+                nested,
+            ],
+        },
+    )
+    .unwrap();
+    let mut restored = read_ledger(&session_file::SessionFile::default(), &path).unwrap();
+    let (selected, unknown) = project_mission_effects(&restored, &meta, tasks).unwrap();
+    let ids = |rows: &[Value]| {
+        rows.iter()
+            .map(|row| row["id"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        ids(&selected),
+        [
+            "a-previous",
+            "b-pending",
+            "c-reported",
+            "d-child",
+            nested_id.as_str()
+        ]
+    );
+    assert_eq!(
+        ids(&unknown),
+        ["e-stale-child", "f-other-mission", "g-legacy", "h-test"]
+    );
+    assert_eq!(selected[0]["state"], "interrupted");
+    assert_eq!(selected[0]["effect"], "unknown");
+    assert_eq!(selected[0]["executionGeneration"], 2);
+    assert_eq!(selected[1]["state"], "awaiting-approval");
+    assert_eq!(selected[1]["approval"], Value::Null);
+    assert_eq!(selected[2]["effect"], "reported");
+    assert_eq!(
+        selected[2]["resultDigest"],
+        hash(&json!({"text":"external-untrusted-output"})).unwrap()
+    );
+    assert_eq!(selected[3]["attributedTaskId"], "child");
+    assert_eq!(selected[4]["attributedTaskId"], "nested");
+    assert_eq!(selected[4]["taskId"], Value::Null); // Do not invent a recorded task ID.
+    assert_eq!(unknown[0]["attribution"], "unmatched-delegated-execution");
+    assert_eq!(unknown[1]["attribution"], "other-mission");
+    assert_eq!(unknown[2]["attribution"], "historical-unknown");
+    assert!(unknown[2].get("missionId").is_none());
+    assert_eq!(unknown[3]["attribution"], "test-unattributed");
+    let packet = serde_json::to_string(&selected).unwrap();
+    for secret in [
+        "external-untrusted-output",
+        "https://example.com/mcp",
+        "credentialRef",
+        "nativeId",
+        "nested-consent",
+    ] {
+        assert!(!packet.contains(secret), "{secret}");
+    }
+    assert_eq!(selected[2]["mcp"]["tool"], "echo");
+    assert!(selected.iter().all(|row| row["receiptDigest"]
+        .as_str()
+        .is_some_and(super::super::super::valid_hash)));
+    assert_eq!(
+        (selected.clone(), unknown.clone()),
+        project_mission_effects(
+            &read_ledger(&session_file::SessionFile::default(), &path).unwrap(),
+            &meta,
+            tasks
+        )
+        .unwrap()
+    );
+    restored.records.reverse();
+    assert_eq!(
+        (selected, unknown),
+        project_mission_effects(&restored, &meta, tasks).unwrap()
+    );
+    let previous = restored
+        .records
+        .iter_mut()
+        .find(|row| row.id == "a-previous")
+        .unwrap();
+    previous.execution_generation = Some(3);
+    assert!(project_mission_effects(&restored, &meta, tasks).is_err());
+    restored
+        .records
+        .iter_mut()
+        .find(|row| row.id == "a-previous")
+        .unwrap()
+        .execution_generation = Some(2);
+    let child = restored
+        .records
+        .iter_mut()
+        .find(|row| row.id == "d-child")
+        .unwrap();
+    child.task_id = Some("unrelated".into());
+    assert!(project_mission_effects(&restored, &meta, tasks).is_err());
+}
+
+#[test]
+fn http_uncertainty_survives_restart_and_capacity_pressure() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tools.json");
+    let mut ledger = Ledger {
+        version: 1,
+        records: vec![],
+    };
+    for index in 0..MAX_RECORDS {
+        let mut row = record();
+        row.id = format!("http-{index}");
+        row.epoch = "old-process".into();
+        if index % 2 == 0 {
+            settle(&mut row, Err("network-failed".into()));
+        }
+        ledger.records.push(row);
+    }
+    write_ledger(&session_file::SessionFile::default(), &path, &ledger).unwrap();
+    let mut reopened = read_ledger(&session_file::SessionFile::default(), &path).unwrap();
+    assert!(reopened
+        .records
+        .iter()
+        .all(|row| row.effect == "unknown" && terminal(&row.state)));
+    assert!(reopened
+        .records
+        .iter()
+        .all(|row| !prunable(row, Err("owner-unavailable".into()))));
+    assert!(append_native_browser_effect(
+        &mut reopened,
+        native_browser_effect_record(owner(), "new"),
+        |_| Ok(owner())
+    )
+    .is_err());
+    assert_eq!(reopened.records.len(), MAX_RECORDS);
+}
+
+#[test]
 fn history_retains_active_run_deduplication_and_fails_closed_for_unknown_owner() {
     let mut r = record();
     assert!(!prunable(

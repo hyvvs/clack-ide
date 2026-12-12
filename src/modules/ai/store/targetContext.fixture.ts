@@ -54,6 +54,7 @@ export async function targetContextFixture(
         return { revision: index + 1, original };
       }),
       requirements: { revision: 0, todos: [] }, peerRevision: 0, tasks: [], unattributedTaskIds: [],
+      toolEffects: [], unattributedToolEffects: [],
     };
   }
   if (command === "target_context_begin") {
