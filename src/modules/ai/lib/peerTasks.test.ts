@@ -27,6 +27,11 @@ describe("peer task retention", () => {
     expect(normalizePeerTask(root)?.sourceExecution).toBeUndefined();
     expect(normalizePeerTask({ ...child, sourceExecution: { ...child.sourceExecution, executionGeneration: 0 } })).toBeNull();
     expect(normalizePeerTask({ ...child, sourceExecution: null })).toBeNull();
+    expect(normalizePeerTask(child)?.sourceParentTaskId).toBeUndefined();
+    expect(normalizePeerTask({ ...child, sourceParentTaskId: null })?.sourceParentTaskId).toBeNull();
+    expect(normalizePeerTask({ ...child, sourceParentTaskId: root.id })?.sourceParentTaskId).toBe(root.id);
+    expect(normalizePeerTask({ ...child, sourceParentTaskId: child.id })).toBeNull();
+    expect(normalizePeerTask({ ...root, sourceParentTaskId: child.id })).toBeNull();
   });
 
   it("retains target-bound results and rejects malformed provenance", () => {

@@ -88,6 +88,9 @@ fn guard_source_provenance(sessions: &[Value], old: &[Value], next: &[Value]) ->
             if previous.get("sourceExecution") != binding {
                 return Err("peer_source_execution_changed".into());
             }
+            if previous.get("sourceParentTaskId") != task.get("sourceParentTaskId") {
+                return Err("peer_source_parent_changed".into());
+            }
             continue;
         }
         let source_id = task["sourceSessionId"]
@@ -102,6 +105,34 @@ fn guard_source_provenance(sessions: &[Value], old: &[Value], next: &[Value]) ->
         if running && canonical {
             mission::guard_transcript_execution(source, execution.as_ref())?;
             let run = &source["run"];
+            // Workflow parents (retry/review) are not execution provenance.
+            // Bind the requesting task from the admitted source execution.
+            match run.get("peerTaskId") {
+                None | Some(Value::Null) => {
+                    if task.get("sourceParentTaskId") != Some(&Value::Null) {
+                        return Err("peer_source_parent_required".into());
+                    }
+                }
+                Some(Value::String(parent_id)) => {
+                    let parent = prior
+                        .get(parent_id.as_str())
+                        .ok_or("peer_source_parent_missing")?;
+                    let successor = next
+                        .iter()
+                        .find(|item| item["id"] == *parent_id)
+                        .ok_or("peer_source_parent_missing")?;
+                    if task["sourceParentTaskId"].as_str() != Some(parent_id.as_str())
+                        || parent["status"] != "running"
+                        || successor["status"] != "running"
+                        || parent["targetSessionId"] != task["sourceSessionId"]
+                        || parent.get("targetExecution") != binding
+                        || successor.get("targetExecution") != binding
+                    {
+                        return Err("peer_source_parent_stale".into());
+                    }
+                }
+                _ => return Err("peer_source_parent_invalid".into()),
+            }
             let profile = &source["profile"];
             if task["sourceAgentId"].as_str()
                 != run["agentId"]
@@ -116,7 +147,7 @@ fn guard_source_provenance(sessions: &[Value], old: &[Value], next: &[Value]) ->
             {
                 return Err("peer_source_scope_changed".into());
             }
-        } else if execution.is_some() {
+        } else if execution.is_some() || task.get("sourceParentTaskId").is_some() {
             return Err("peer_source_execution_stale".into());
         }
     }
@@ -867,15 +898,58 @@ mod tests {
     fn new_delegation_requires_exact_current_source_execution() {
         let sessions = [source()];
         let mut task = bound();
+        assert!(guard_source_provenance(&sessions, &[], std::slice::from_ref(&task)).is_err());
+        task["sourceParentTaskId"] = Value::Null;
         assert!(guard_source_provenance(&sessions, &[], std::slice::from_ref(&task)).is_ok());
         task["sourceExecution"]["executionGeneration"] = json!(2);
         assert!(guard_source_provenance(&sessions, &[], std::slice::from_ref(&task)).is_err());
         task.as_object_mut().unwrap().remove("sourceExecution");
+        task.as_object_mut().unwrap().remove("sourceParentTaskId");
         assert!(guard_source_provenance(&sessions, &[], std::slice::from_ref(&task)).is_err());
         let mut settled = source();
         settled["run"]["state"] = json!("completed");
         assert!(guard_source_provenance(&[settled.clone()], &[], &[task]).is_ok());
         assert!(guard_source_provenance(&[settled], &[], &[bound()]).is_err());
+    }
+
+    #[test]
+    fn nested_source_cannot_borrow_a_replaced_or_unrelated_parent_execution() {
+        let parent = target_bound();
+        let worker = target();
+        let mut nested = json!({"id":"nested","rootTaskId":"root","parentTaskId":"child",
+            "sourceSessionId":"target","targetSessionId":"another","sourceAgentId":"b","sourceModelId":"n",
+            "workspaceId":"local:/w","workspaceRoot":"/w","status":"queued",
+            "sourceExecution":parent["targetExecution"],"sourceParentTaskId":"child"});
+        let old = [parent.clone()];
+        let sessions = [worker];
+        assert!(
+            guard_source_provenance(&sessions, &old, &[parent.clone(), nested.clone()]).is_ok()
+        );
+        let mut review = nested.clone();
+        review["parentTaskId"] = json!("review-predecessor");
+        review["rootTaskId"] = json!("review-root");
+        assert!(guard_source_provenance(&sessions, &old, &[parent.clone(), review]).is_ok());
+        let retained = [parent.clone(), nested.clone()];
+        let mut changed = nested.clone();
+        changed["sourceParentTaskId"] = Value::Null;
+        assert!(guard_source_provenance(&[], &retained, &[parent.clone(), changed]).is_err());
+        let mut cancelled = parent.clone();
+        cancelled["status"] = json!("cancelled");
+        assert!(guard_source_provenance(&sessions, &old, &[cancelled, nested.clone()]).is_err());
+        nested["sourceParentTaskId"] = json!("unrelated");
+        assert!(
+            guard_source_provenance(&sessions, &old, &[parent.clone(), nested.clone()]).is_err()
+        );
+        nested["sourceParentTaskId"] = json!("child");
+        let mut replaced = parent.clone();
+        replaced["targetExecution"]["executionGeneration"] = json!(2);
+        assert!(guard_source_provenance(
+            &sessions,
+            std::slice::from_ref(&replaced),
+            &[replaced.clone(), nested.clone()]
+        )
+        .is_err());
+        assert!(guard_source_provenance(&sessions, &[], &[nested]).is_err());
     }
 
     #[test]

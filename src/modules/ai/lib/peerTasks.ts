@@ -189,6 +189,8 @@ export type PeerTask = {
   sourceSessionId: string;
   /** Exact requesting execution; absent for legacy or idle-source tasks. */
   sourceExecution?: TranscriptExecution;
+  /** Requesting PeerTask execution, not a workflow retry/review predecessor. Null means a direct canonical source; absent means unknown. */
+  sourceParentTaskId?: string | null;
   /** Canonical execution admitted for this handoff, before inference dispatch. */
   targetExecution?: TranscriptExecution;
   targetSessionId: string;
@@ -428,6 +430,8 @@ export function normalizePeerTask(value: unknown): PeerTask | null {
     !isStatus(task.status) ||
     (task.sourceExecution !== undefined &&
       (task.schemaVersion !== PEER_TASK_SCHEMA_VERSION || !validSourceExecution(task.sourceExecution))) ||
+    (task.sourceParentTaskId !== undefined && (!task.sourceExecution ||
+      (task.sourceParentTaskId !== null && (!nonEmpty(task.sourceParentTaskId) || task.sourceParentTaskId === task.id)))) ||
     (task.targetExecution !== undefined &&
       (task.schemaVersion !== PEER_TASK_SCHEMA_VERSION || !validSourceExecution(task.targetExecution) ||
         !["running", "completed", "failed", "cancelled"].includes(task.status) ||

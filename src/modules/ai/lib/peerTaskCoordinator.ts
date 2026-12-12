@@ -114,6 +114,7 @@ export async function requestPeerTask(
     return { ok: false, code: "peer_request_stale", message: "The source run belongs to another renderer." };
   }
   const sourceExecution = transcriptExecution(sourceRun);
+  const sourceParentTaskId = sourceExecution ? sourceRun?.peerTaskId ?? null : undefined;
   const capturedSourceRun = sourceRunIdentity(source);
   const capturedProfiles = JSON.stringify([source.profile, target.profile]);
   const capturedRun = target.run;
@@ -209,6 +210,7 @@ export async function requestPeerTask(
     id,
     sourceSessionId: source.id,
     ...(sourceExecution ? { sourceExecution } : {}),
+    ...(sourceParentTaskId !== undefined ? { sourceParentTaskId } : {}),
     targetSessionId: target.id,
     sourceAgentId: sourceRun?.agentId ?? source.profile?.agentId ?? "",
     sourceModelId: sourceRun?.modelId ?? source.profile?.modelId ?? "",
@@ -880,6 +882,16 @@ function validateRequest(
     };
   }
   const tasks = usePeerTaskStore.getState().tasks;
+  const sourceRun = source.run?.state === "running" ? source.run : undefined;
+  const sourceExecution = transcriptExecution(sourceRun);
+  if (sourceExecution && sourceRun?.peerTaskId) {
+    const requestingTask = tasks.find(task => task.id === sourceRun.peerTaskId);
+    if (requestingTask?.status !== "running" ||
+      requestingTask.targetSessionId !== source.id ||
+      !sameExecution(sourceExecution, requestingTask.targetExecution)) {
+      return { ok: false, code: "peer_request_stale", message: "The requesting peer execution is no longer admitted." };
+    }
+  }
   const retry = request.retryOfTaskId ? tasks.find((task) => task.id === request.retryOfTaskId) : undefined;
   if (request.retryOfTaskId && (
     !retry || request.followUpTo ||
