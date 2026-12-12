@@ -163,6 +163,9 @@ export async function requestPeerTask(
   });
   const currentValidation = validateRequest(request, id);
   if (!currentValidation.ok) return currentValidation;
+  if (!usePeerTaskStore.getState().recoveryReady) {
+    return { ok: false, code: "peer_recovery_pending", message: "Peer task recovery is required before accepting new work." };
+  }
   if (
     capturedProfiles !==
       JSON.stringify([
@@ -217,8 +220,25 @@ export async function requestPeerTask(
     createdAt: now,
     updatedAt: now,
   };
+  const persistenceFailure = (): PeerTaskRequestResult => ({
+    ok: false,
+    code: "peer_task_persistence_failed",
+    message: `Task ${task.id} could not be durably acknowledged. Reconcile the existing attempt before retrying; execution may have occurred.`,
+  });
+  try {
+    usePeerTaskStore.getState().add(task);
+  } catch (error) {
+    if (error instanceof Error && error.message === "peer_ledger_protected_capacity") {
+      return { ok: false, code: error.message, message: "Protected task history fills the durable ledger. Reconcile outstanding work before accepting another task." };
+    }
+    throw error;
+  }
   retainPeerTaskArtifactContent(artifacts);
-  usePeerTaskStore.getState().add(task);
+  try {
+    await flushPeerTasks();
+  } catch {
+    return persistenceFailure();
+  }
   useChatStore.getState().recordPeerTaskStart(source.id);
 
   const current = usePeerTaskStore
@@ -238,10 +258,15 @@ export async function requestPeerTask(
     if (request.awaitCompletion !== false) await dispatch;
     else void dispatch;
   }
+  try {
+    await flushPeerTasks();
+  } catch {
+    return persistenceFailure();
+  }
   const resultTask = usePeerTaskStore
     .getState()
     .tasks.find((item) => item.id === task.id);
-  return { ok: true, task: resultTask ?? task };
+  return resultTask ? { ok: true, task: resultTask } : persistenceFailure();
 }
 
 export async function dispatchPeerTask(taskId: string): Promise<void> {

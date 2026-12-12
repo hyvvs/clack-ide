@@ -10,6 +10,7 @@ import {
   communicationDigest,
   communicationPayload,
   parsePeerCommunication,
+  pendingPeerQuestion,
   reconcilePeerCommunication,
   type PeerCommunicationEvent,
 } from "@/modules/ai/lib/peerCommunication";
@@ -283,6 +284,8 @@ export function compactPeerTasks(tasks: readonly PeerTask[]): PeerTask[] {
           task.status === "waiting" ||
           task.status === "queued" ||
           task.status === "running" ||
+          Boolean(task.recovery) ||
+          Boolean(pendingPeerQuestion(task)) ||
           Boolean(task.worktree) ||
           Boolean(task.changeSet?.patch && !task.changeSet.appliedAt),
       )
@@ -296,6 +299,9 @@ export function compactPeerTasks(tasks: readonly PeerTask[]): PeerTask[] {
   const retained = tasks
     .filter((task) => protectedIds.has(task.id))
     .sort((left, right) => right.updatedAt - left.updatedAt);
+  if (retained.length > PEER_TASK_MAX_STORED) {
+    throw new Error("peer_ledger_protected_capacity");
+  }
   const remaining = tasks
     .filter((task) => !protectedIds.has(task.id))
     .sort((left, right) => right.updatedAt - left.updatedAt);

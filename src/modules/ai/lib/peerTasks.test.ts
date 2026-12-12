@@ -11,6 +11,18 @@ import {
 } from "./peerTasks";
 
 describe("peer task retention", () => {
+  it("refuses overflow rather than evicting protected worktree lineages", () => {
+    const protectedTasks = Array.from({ length: PEER_TASK_MAX_STORED }, (_, index) => task(`worktree-${index}`, index, {
+      worktree: { checkoutRoot: `C:/cache/worktree-${index}`, baseSha: "c".repeat(40) },
+    }));
+    expect(() => compactPeerTasks([...protectedTasks, task("new", 300, { status: "queued" })])).toThrow("peer_ledger_protected_capacity");
+  });
+
+  it("retains interrupted task evidence when ordinary history exceeds capacity", () => {
+    const interrupted = task("interrupted", 0, { status: "failed", recovery: { interruption: { cause: "app-restart", detectedAt: 1 } } });
+    const ordinary = Array.from({ length: PEER_TASK_MAX_STORED }, (_, index) => task(`ordinary-${index}`, index + 10));
+    expect(compactPeerTasks([interrupted, ...ordinary])).toContain(interrupted);
+  });
   it("keeps the ledger bounded to the newest durable tasks", () => {
     const tasks = Array.from(
       { length: PEER_TASK_MAX_STORED + 20 },

@@ -58,8 +58,10 @@ import {
   PEER_TASK_MAX_ACTIVE,
   PEER_TASK_MAX_HOPS,
   PEER_TASK_MAX_PER_ROOT,
+  PEER_TASK_MAX_STORED,
   PEER_TASK_SCHEMA_VERSION,
   recoverInterruptedPeerTasks,
+  savePeerTasks,
   type PeerTask,
   type PeerTaskArtifact,
 } from "./peerTasks";
@@ -81,6 +83,7 @@ const SOURCE = "chat-source";
 const TARGET = "chat-target";
 
 beforeEach(() => {
+  vi.mocked(savePeerTasks).mockReset().mockResolvedValue(undefined);
   vi.mocked(executionHistory).mockResolvedValue([]);
   vi.spyOn(native, "gitStatus").mockResolvedValue({ repoRoot: "C:/workspace", branch: "main", upstream: null, ahead: 0, behind: 0, isDetached: false, truncated: false, changedFiles: [] });
   vi.mocked(sendMessageToSession).mockClear();
@@ -284,6 +287,46 @@ describe("peer task coordination", () => {
       useChatStore.getState().sessions.find((item) => item.id === TARGET)?.run
         ?.startedAt,
     ).toBe(10);
+  });
+
+  it("acknowledges queued work only after its durable save", async () => {
+    useChatStore.setState(state => ({ sessions: state.sessions.map(item => item.id === TARGET ? { ...item, run: { state: "running", startedAt: 10 } } : item) }));
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    vi.mocked(savePeerTasks).mockImplementationOnce(() => gate);
+    const pending = requestPeerTask({ sourceSessionId: SOURCE, targetSessionId: TARGET, kind: "question", prompt: "Wait for durable acceptance." });
+    try {
+      await vi.waitFor(() => expect(savePeerTasks).toHaveBeenCalled());
+      expect(await Promise.race([pending.then(() => true), new Promise(resolve => setTimeout(() => resolve(false), 0))])).toBe(false);
+      expect(sendMessageToSession).not.toHaveBeenCalled();
+    } finally { release(); await pending; }
+    expect(await pending).toMatchObject({ ok: true, task: { status: "queued" } });
+  });
+
+  it("does not acknowledge queued work when the durable save fails", async () => {
+    useChatStore.setState(state => ({ sessions: state.sessions.map(item => item.id === TARGET ? { ...item, run: { state: "running", startedAt: 10 } } : item) }));
+    vi.mocked(savePeerTasks).mockRejectedValueOnce(new Error("disk unavailable"));
+    expect(await requestPeerTask({ sourceSessionId: SOURCE, targetSessionId: TARGET, kind: "question", prompt: "Persist this task." })).toMatchObject({ ok: false, code: "peer_task_persistence_failed" });
+    expect(usePeerTaskStore.getState().recoveryReady).toBe(false);
+    expect(sendMessageToSession).not.toHaveBeenCalled();
+  });
+
+  it("does not acknowledge a completed result after its durable save fails", async () => {
+    vi.mocked(savePeerTasks).mockImplementation(async tasks => {
+      if (tasks.some(item => item.status === "completed")) throw new Error("terminal save unavailable");
+    });
+    expect(await requestPeerTask({ sourceSessionId: SOURCE, targetSessionId: TARGET, kind: "question", prompt: "Return independently verified work." })).toMatchObject({ ok: false, code: "peer_task_persistence_failed" });
+    expect(sendMessageToSession).toHaveBeenCalledTimes(1);
+    expect(usePeerTaskStore.getState().recoveryReady).toBe(false);
+  });
+
+  it("rejects admission without evicting protected work when the ledger is full", async () => {
+    const protectedTasks = Array.from({ length: PEER_TASK_MAX_STORED }, (_, index) => task({ id: `protected-${index}`, rootTaskId: `protected-${index}`, status: "completed", worktree: { checkoutRoot: `C:/cache/worktree-${index}`, baseSha: "c".repeat(40) } }));
+    usePeerTaskStore.setState({ tasks: protectedTasks });
+    expect(await requestPeerTask({ sourceSessionId: SOURCE, targetSessionId: TARGET, kind: "question", prompt: "Do not evict durable work." })).toMatchObject({ ok: false, code: "peer_ledger_protected_capacity" });
+    expect(usePeerTaskStore.getState().tasks).toEqual(protectedTasks);
+    expect(savePeerTasks).not.toHaveBeenCalled();
+    expect(sendMessageToSession).not.toHaveBeenCalled();
   });
 
   it("waits for prerequisites, then dispatches through the existing target path", async () => {

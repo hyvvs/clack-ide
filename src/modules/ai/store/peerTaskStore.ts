@@ -58,7 +58,11 @@ type PeerTaskStore = {
 
 let pendingPersistence: Promise<void> = Promise.resolve();
 export async function flushPeerTasks(): Promise<void> {
-  await pendingPersistence;
+  let observed: Promise<void>;
+  do {
+    observed = pendingPersistence;
+    await observed;
+  } while (observed !== pendingPersistence);
   if (!usePeerTaskStore.getState().recoveryReady)
     throw new Error("Peer task persistence requires recovery.");
 }
@@ -207,8 +211,8 @@ export const usePeerTaskStore = create<PeerTaskStore>((set, get) => ({
   },
   add: (task) => {
     const tasks = reconciled([task, ...get().tasks]);
-    set({ tasks });
     persist(tasks);
+    set({ tasks });
   },
   claim: (id) => {
     const task = get().tasks.find((item) => item.id === id);
@@ -221,8 +225,8 @@ export const usePeerTaskStore = create<PeerTaskStore>((set, get) => ({
       updatedAt: now,
     };
     const tasks = get().tasks.map((item) => (item.id === id ? claimed : item));
-    set({ tasks });
     persist(tasks);
+    set({ tasks });
     return claimed;
   },
   setWorktree: (id, worktree) => {
