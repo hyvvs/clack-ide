@@ -20,7 +20,8 @@ type TodosState = {
     sessionId: string,
     todoId: string,
     receipt: NativeTodoCheck,
-  ) => boolean;
+    ownerCurrent: () => boolean,
+  ) => Promise<boolean>;
   prepareRun: (sessionId: string) => void;
   finalizeRun: (sessionId: string, state: TodoTerminalState) => void;
   clearSession: (sessionId: string) => Promise<void>;
@@ -134,22 +135,40 @@ export const useTodosStore = create<TodosState>((set, get) => ({
       return "todo-durable-commit-failed: requirement was not acknowledged";
     }
   },
-  recordNativeCheck(sessionId, todoId, receipt) {
-    const current = get().bySession[sessionId];
-    if (
-      !current ||
-      receipt.sessionId !== sessionId ||
-      !current.some((t) => t.id === todoId && !t.superseded)
-    )
+  async recordNativeCheck(sessionId, todoId, receipt, ownerCurrent) {
+    try {
+      const error = await enqueuePersistence(sessionId, async () => {
+        const current = get().bySession[sessionId];
+        if (
+          !ownerCurrent() ||
+          !current ||
+          receipt.sessionId !== sessionId ||
+          !current.some((t) => t.id === todoId && !t.superseded)
+        )
+          return "todo-check-owner-or-requirement-stale";
+        const next = current.map((t) =>
+          t.id === todoId
+            ? { ...t, nativeChecks: [...(t.nativeChecks ?? []).slice(-3), receipt] }
+            : t,
+        );
+        if (JSON.stringify(next).length > 8192)
+          return "todo-check-retention-bound";
+        // A receipt ID is evidence of a committed observation, not an intent
+        // to save one. Keep it invisible until the shared writer has saved it.
+        await persistSave(sessionId, next);
+        if (!ownerCurrent() || get().bySession[sessionId] !== current)
+          return "todo-check-owner-or-requirement-stale";
+        set((state) => ({
+          bySession: { ...state.bySession, [sessionId]: next },
+        }));
+        return null;
+      });
+      return error === null;
+    } catch {
+      // The writer retains persistence failures for recovery preflight.
+      // Do not turn a receipt failure into a claim about command execution.
       return false;
-    const next = current.map((t) =>
-      t.id === todoId
-        ? { ...t, nativeChecks: [...(t.nativeChecks ?? []).slice(-3), receipt] }
-        : t,
-    );
-    if (JSON.stringify(next).length > 8192) return false;
-    get().setTodos(sessionId, next);
-    return true;
+    }
   },
 
   prepareRun(sessionId) {

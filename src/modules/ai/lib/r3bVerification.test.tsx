@@ -23,7 +23,7 @@ import type { ToolContext } from "../tools/context";
 import { buildShellTools } from "../tools/shell";
 import { native } from "./native";
 import { inspectRunObligations } from "./runObligations";
-import { type NativeTodoCheck, reconcileTodos, type Todo } from "./todos";
+import { type NativeTodoCheck, reconcileTodos, saveTodos, type Todo } from "./todos";
 
 const basePlan: Todo[] = [
   { id: "50", title: "Task page size 50", status: "completed" },
@@ -94,6 +94,161 @@ beforeEach(() => {
 afterEach(() => vi.restoreAllMocks());
 
 describe("R3b — explicit revision-scoped native check associations", () => {
+  it("does not acknowledge or publish native evidence until the receipt save completes", async () => {
+    useTodosStore.getState().setTodos("chat", basePlan);
+    await flushTodoPersistence();
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const save = vi.mocked(saveTodos).mockImplementationOnce(async (id, todos) => {
+      await gate;
+      disk.set(id, structuredClone(todos));
+    });
+    vi.spyOn(native, "agentWorkspaceFingerprint").mockResolvedValue({
+      revision: "A", qualification: "bounded-local-source-tree-excluding-git-metadata", reason: null,
+    });
+    vi.spyOn(native, "shellSessionOpen").mockResolvedValue(1);
+    const run = vi.spyOn(native, "shellSessionRun").mockResolvedValue({
+      stdout: "ok", stderr: "", exit_code: 0, timed_out: false, truncated: false, cwd_after: "/test",
+    });
+    const call = buildShellTools(ctx()).bash_run.execute as (input: unknown, options: unknown) => Promise<unknown>;
+    const priorCalls = save.mock.calls.length;
+    let settled = false;
+    const result = call({ command: "npm test", verify_todo_id: "50" }, { toolCallId: "pending", messages: [] })
+      .then((value) => { settled = true; return value; });
+    try {
+      await vi.waitFor(() => expect(save.mock.calls.length).toBe(priorCalls + 1));
+      expect(settled).toBe(false);
+      expect(useTodosStore.getState().bySession.chat[0].nativeChecks).toBeUndefined();
+      expect(disk.get("chat")).toEqual(basePlan);
+    } finally {
+      release();
+      await result;
+      await flushTodoPersistence();
+    }
+    expect(await result).toHaveProperty("nativeCheckEvidenceId");
+    expect(run).toHaveBeenCalledOnce();
+    useTodosStore.setState({ bySession: {}, hydrated: new Set() });
+    await useTodosStore.getState().hydrate("chat");
+    const restored = useTodosStore.getState().bySession.chat[0].nativeChecks?.[0];
+    expect(await result).toHaveProperty("nativeCheckEvidenceId", restored?.id);
+  });
+
+  it.each(["success", "failed", "cancelled", "blocked"] as const)(
+    "keeps the %s shell outcome truthful when receipt persistence fails",
+    async (outcome) => {
+      useTodosStore.getState().setTodos("chat", basePlan);
+      await flushTodoPersistence();
+      vi.mocked(saveTodos).mockRejectedValueOnce(new Error("disk unavailable"));
+      vi.spyOn(native, "agentWorkspaceFingerprint").mockResolvedValue({
+        revision: "A", qualification: "bounded-local-source-tree-excluding-git-metadata", reason: null,
+      });
+      const open = vi.spyOn(native, "shellSessionOpen").mockResolvedValue(1);
+      const run = vi.spyOn(native, "shellSessionRun").mockResolvedValue({
+        stdout: "command output", stderr: "", exit_code: outcome === "failed" ? 7 : 0,
+        timed_out: false, truncated: false, cwd_after: "/test",
+      });
+      if (outcome === "cancelled")
+        run.mockRejectedValueOnce(new Error("Foreground shell command cancelled"));
+      const call = buildShellTools(ctx()).bash_run.execute as (input: unknown, options: unknown) => Promise<unknown>;
+      try {
+        const output = await call(
+          { command: outcome === "blocked" ? "npm test\nexit" : "npm test", verify_todo_id: "50" },
+          { toolCallId: outcome, messages: [] },
+        );
+        expect(output).not.toHaveProperty("nativeCheckEvidenceId");
+        expect(output).toHaveProperty("nativeCheckEvidenceError");
+        if (outcome === "blocked") {
+          expect(output).toHaveProperty("error");
+          expect(open).not.toHaveBeenCalled();
+          expect(run).not.toHaveBeenCalled();
+        } else {
+          expect(run).toHaveBeenCalledOnce();
+          if (outcome === "cancelled") expect(output).toMatchObject({ cancelled: true });
+          else expect(output).toMatchObject({ exit_code: outcome === "failed" ? 7 : 0, stdout: "command output" });
+        }
+        expect(useTodosStore.getState().bySession.chat).toEqual(basePlan);
+        await expect(flushTodoPersistence()).rejects.toThrow("todo-persistence-failed");
+        useTodosStore.setState({ bySession: {}, hydrated: new Set() });
+        await useTodosStore.getState().hydrate("chat");
+        expect(useTodosStore.getState().bySession.chat).toEqual(basePlan);
+      } finally {
+        useTodosStore.getState().setTodos("chat", basePlan);
+        await flushTodoPersistence();
+      }
+    },
+  );
+
+  it.each(["session", "run", "agent", "workspace", "turn"] as const)(
+    "withholds evidence if the captured %s changes during receipt persistence",
+    async (field) => {
+      useTodosStore.getState().setTodos("chat", basePlan);
+      await flushTodoPersistence();
+      const owner = { session: "chat", run: 42, agent: "builtin:coder", workspace: "local:/test", turn: 1 };
+      const context = {
+        ...ctx(), getSessionId: () => owner.session, getRunId: () => owner.run,
+        getAgentId: () => owner.agent, getWorkspaceId: () => owner.workspace, getUserTurnCount: () => owner.turn,
+      };
+      let release = () => {};
+      let entered = false;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      vi.mocked(saveTodos).mockImplementationOnce(async (id, todos) => {
+        entered = true;
+        await gate;
+        disk.set(id, structuredClone(todos));
+      });
+      vi.spyOn(native, "agentWorkspaceFingerprint").mockResolvedValue({
+        revision: "A", qualification: "bounded-local-source-tree-excluding-git-metadata", reason: null,
+      });
+      vi.spyOn(native, "shellSessionOpen").mockResolvedValue(1);
+      const run = vi.spyOn(native, "shellSessionRun").mockResolvedValue({
+        stdout: "ok", stderr: "", exit_code: 0, timed_out: false, truncated: false, cwd_after: "/test",
+      });
+      const call = buildShellTools(context).bash_run.execute as (input: unknown, options: unknown) => Promise<unknown>;
+      const result = call({ command: "npm test", verify_todo_id: "50" }, { toolCallId: field, messages: [] });
+      try {
+        await vi.waitFor(() => expect(entered).toBe(true));
+        if (field === "run" || field === "turn") owner[field]++;
+        else owner[field] += "-changed";
+      } finally {
+        release();
+        await result;
+        await flushTodoPersistence();
+      }
+      expect(await result).toMatchObject({ exit_code: 0 });
+      expect(await result).not.toHaveProperty("nativeCheckEvidenceId");
+      expect(useTodosStore.getState().bySession.chat).toEqual(basePlan);
+      expect(run).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("serializes a pending receipt with a concurrent accepted plan change", async () => {
+    useTodosStore.getState().setTodos("chat", basePlan);
+    await flushTodoPersistence();
+    let release = () => {};
+    let entered = false;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    vi.mocked(saveTodos).mockImplementationOnce(async (id, todos) => {
+      entered = true;
+      await gate;
+      disk.set(id, structuredClone(todos));
+    });
+    const store = useTodosStore.getState();
+    const saving = store.recordNativeCheck("chat", "50", receipt(), () => true);
+    const addition: Todo = { id: "new", title: "New obligation", status: "pending" };
+    try {
+      await vi.waitFor(() => expect(entered).toBe(true));
+      const plan = store.reconcilePlan("chat", [addition]);
+      release();
+      expect(await saving).toBe(true);
+      expect(await plan).toBeNull();
+      expect(disk.get("chat")).toEqual([addition, { ...basePlan[0], nativeChecks: [receipt()] }, basePlan[1]]);
+    } finally {
+      release();
+      await saving;
+      await flushTodoPersistence();
+    }
+  });
+
   it("native shell result is recorded, saved with existing Todos, rehydrated and displayed with current revision", async () => {
     useTodosStore
       .getState()
