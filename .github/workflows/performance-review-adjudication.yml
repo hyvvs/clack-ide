@@ -48,7 +48,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout exact source on separate runner
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6, immutable commit
         with:
           ref: ${{ matrix.sha }}
           path: source
@@ -62,7 +62,7 @@ jobs:
           [[ "$EXPECTED_SHA" =~ ^[a-f0-9]{40}$ ]]
           test "$(git -C source rev-parse HEAD)" = "$EXPECTED_SHA"
       - name: Set up fixed Node for both builds
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 22.20.0
       # npm install/build scripts are untrusted PR code. They run exclusively
@@ -95,9 +95,9 @@ jobs:
           set -euo pipefail
           npm run size
       - name: Upload opaque assets for this source and attempt
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: performance-${{ matrix.side }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: performance-${{ matrix.side }}-${{ matrix.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: source/dist/
           if-no-files-found: error
           retention-days: 7
@@ -117,7 +117,7 @@ jobs:
       # Never checkout governance from PR HEAD. Its implementation and
       # comparison script come only from the event-time trusted main SHA.
       - name: Checkout event-time trusted governance source
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -130,31 +130,38 @@ jobs:
           set -euo pipefail
           test "$(git -C governance rev-parse HEAD)" = "$EVENT_SHA"
           test -f governance/scripts/performance-review-verifier.mjs
+          test -f governance/scripts/performance-review-artifacts.py
           test -f governance/scripts/emitted-js-budget.mjs
       - name: Checkout base source WITHOUT executing it
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ inputs.base_sha }}
           persist-credentials: false
           path: base-src
       - name: Checkout head source WITHOUT executing it
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ inputs.head_sha }}
           persist-credentials: false
           path: head-src
-      - name: Download opaque baseline assets from the unprivileged job
-        uses: actions/download-artifact@v4
-        with:
-          name: performance-base-${{ github.run_id }}-${{ github.run_attempt }}
-          path: base-src/dist
-      - name: Download opaque head assets from the unprivileged job
-        uses: actions/download-artifact@v4
-        with:
-          name: performance-head-${{ github.run_id }}-${{ github.run_attempt }}
-          path: head-src/dist
+      - name: Authenticate immutable archive digest, exact source and run attempt, then safely extract
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GOVERNANCE_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          EXACT_HEAD: ${{ inputs.head_sha }}
+          EXACT_BASE: ${{ inputs.base_sha }}
+        run: |
+          set -euo pipefail
+          python3 governance/scripts/performance-review-artifacts.py \
+            --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" \
+            --governance-sha "$GOVERNANCE_SHA" \
+            --base-sha "$EXACT_BASE" --head-sha "$EXACT_HEAD" \
+            --base-worktree base-src --head-worktree head-src
       - name: Trusted Node (no candidate npm install or build)
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 22.20.0
       - name: Independently recompute, require original CI audit and owner review
