@@ -9,11 +9,13 @@ import {
   LEGACY_APPROVAL,
   SOURCE_CI_WORKFLOW_BLOB,
   fetchExistingCi,
+  fetchCiJobLog,
   fetchReviewFacts,
   githubReadOnlyApi,
   measureTrustedBuilds,
   parseDecision,
   verifyExistingCi,
+  verifyCiReviewLog,
   verifyOwnerReview,
   verifyTrustedSourceCiWorkflow,
   verifyTrustedWorkflowBlob,
@@ -24,9 +26,10 @@ const legacyBody = Buffer.from(readFileSync(
   "utf8",
 ).trim(), "base64").toString("utf8");
 const authenticatedCi = JSON.parse(readFileSync(
-  new URL("./fixtures/performance-review-ci-run-48958943260.json", import.meta.url),
+  new URL("./fixtures/performance-review-ci-run-48958943260-attempt-1.json", import.meta.url),
   "utf8",
 ));
+const ciLog = readFileSync(new URL("./fixtures/performance-review-ci-48958943260-review-step.txt", import.meta.url), "utf8");
 const expected = {
   repository: LEGACY_APPROVAL.repository,
   repositoryId: LEGACY_APPROVAL.repositoryId,
@@ -53,7 +56,7 @@ const facts = () => ({
   pull: {
     number: expected.prNumber,
     state: "open",
-    head: { sha: expected.headSha },
+    head: { sha: expected.headSha, repo: { id: expected.repositoryId, full_name: expected.repository } },
     base: {
       sha: expected.baseSha,
       repo: { id: expected.repositoryId, full_name: expected.repository },
@@ -68,10 +71,12 @@ const measurement = () => ({
   headTotalGzip9Bytes: 1901202,
   growthBytes: 10197,
   maxGrowthWithoutReviewBytes: 10000,
+  growthReviewRequired: true,
+  eagerReviewRequired: false,
   reviewRequired: true,
   entries: {
-    "index.html": { preloadGrowthBytes: 8880, staticClosureGrowthBytes: 8880 },
-    "settings.html": { preloadGrowthBytes: 2522, staticClosureGrowthBytes: 2522 },
+    "index.html": { baselinePreloadGzip9Bytes: 837820, headPreloadGzip9Bytes: 846700, preloadGrowthBytes: 8880, baselineStaticClosureGzip9Bytes: 837820, headStaticClosureGzip9Bytes: 846700, staticClosureGrowthBytes: 8880 },
+    "settings.html": { baselinePreloadGzip9Bytes: 476309, headPreloadGzip9Bytes: 478831, preloadGrowthBytes: 2522, baselineStaticClosureGzip9Bytes: 476309, headStaticClosureGzip9Bytes: 478831, staticClosureGrowthBytes: 2522 },
   },
 });
 const input = () => ({
@@ -79,6 +84,7 @@ const input = () => ({
   expected: { ...expected },
   measurement: measurement(),
   commentId: 7650033228,
+  validatedCi: verifyExistingCi(authenticatedCi, expected, 48958943260),
 });
 
 test("the pinned authentic owner approval is performance-only and not a CI waiver", () => {
@@ -94,6 +100,39 @@ test("the actual pinned source CI has only the performance-review check failed",
   const result = verifyExistingCi(authenticatedCi, expected, 48958943260);
   assert.equal(result.onlyGrowthReviewStepFailed, true);
   assert.equal(result.runAttempt, 1);
+  assert.equal(result.frontendJobId, 150583399809);
+  assert.equal(verifyCiReviewLog(ciLog, result.reviewStep, measurement()), true);
+});
+
+test("review log requires the exact measured report, step interval and exit reason", () => {
+  const { reviewStep } = verifyExistingCi(authenticatedCi, expected, 48958943260);
+  for (const log of [
+    ciLog.replace("exit code 2", "exit code 1"),
+    ciLog.replace("PERFORMANCE_GROWTH_REVIEW_REQUIRED", "unrelated failure"),
+    ciLog + ciLog,
+    ciLog.replace('"growthBytes": 10197', '"growthBytes": 10198'),
+    ciLog.replaceAll("2026-12-12", "2026-12-11"),
+  ]) assert.throws(() => verifyCiReviewLog(log, reviewStep, measurement()), /PERFORMANCE_REVIEW_DENIED/);
+  assert.throws(() => verifyCiReviewLog(ciLog, reviewStep, { ...measurement(), growthBytes: 10198 }), /PERFORMANCE_REVIEW_DENIED/);
+});
+
+test("job log redirect is constrained and never receives the GitHub credential", async () => {
+  const calls = [];
+  const fetcher = async (url, opts) => {
+    calls.push({ url, opts });
+    return calls.length === 1
+      ? { status: 302, headers: { get: () => "https://productionresultssa5.blob.core.windows.net/test?fixture=1" } }
+      : { ok: true, body: [Buffer.from(ciLog)] };
+  };
+  assert.equal(await fetchCiJobLog("fixture-token", expected.repository, 150583399809, fetcher), ciLog);
+  assert.equal(calls[0].opts.headers.Authorization, "Bearer fixture-token");
+  assert.equal(calls[1].opts.headers, undefined);
+  assert.equal(calls[1].opts.redirect, "error");
+  for (const url of ["https://evil.example/log", "https://productionresultssa5.blob.core.windows.net.evil.example/log", "http://productionresultssa5.blob.core.windows.net/log"]) {
+    await assert.rejects(fetchCiJobLog("fixture-token", expected.repository, 150583399809, async () => ({
+      status: 302, headers: { get: () => url },
+    })), /PERFORMANCE_REVIEW_DENIED/);
+  }
 });
 
 test("trusted source CI's exact workflow blob is immutable and not a candidate-provided bypass", () => {
@@ -117,6 +156,13 @@ test("CI provenance, exact attempt, mandatory audit/tests and other jobs fail cl
     (x) => { x.run.run_attempt = 0; },
     (x) => { x.run.pull_requests = []; },
     (x) => { x.run.pull_requests[0].number = 123; },
+    (x) => { x.run.pull_requests[0].base.sha = "a".repeat(40); },
+    (x) => { x.run.repository.id++; },
+    (x) => { x.run.head_repository.id++; },
+    (x) => { x.jobs[0].run_attempt++; },
+    (x) => { x.jobs[0].run_id++; },
+    (x) => { x.jobs[0].head_sha = "b".repeat(40); },
+    (x) => { x.jobs[0].id = x.jobs[1].id; },
     (x) => { x.jobs.pop(); },
     (x) => { x.jobs.push(structuredClone(x.jobs[0])); },
     (x) => { x.jobs.find((j) => j.name === "rust").conclusion = "failure"; },
@@ -170,6 +216,8 @@ test("denies absent, duplicate, non-owner, edited or revoked authenticated owner
     (x) => { x.facts.comments[0].body += "\nLater unauthorized edit"; },
     (x) => { x.facts.comments[0].body = "REVOKE"; },
     (x) => { x.commentId = 7650033229; },
+    (x) => { x.validatedCi = { ...x.validatedCi, runAttempt: 2 }; },
+    (x) => { x.validatedCi = { ...x.validatedCi, runId: 123 }; },
     (x) => { x.facts.comments[0].id = 7650033229; },
     (x) => { x.facts.comments[0].id = NaN; },
     (x) => { x.facts.comments = Array.from({ length: 501 }, (_, i) => ownerComment({ id: 1 + i })); },
@@ -223,6 +271,8 @@ function canonical(decision = "APPROVE", overrides = {}) {
     prNumber: expected.prNumber,
     headSha: expected.headSha,
     baseSha: expected.baseSha,
+    ciRunId: 48958943260,
+    ciRunAttempt: 1,
     baseTotalGzip9Bytes: 1891005,
     headTotalGzip9Bytes: 1901202,
     growthBytes: 10197,
@@ -344,6 +394,9 @@ test("independent gzip9 remeasurement uses exact clean Git commits, actual asset
     assert.equal(result.reviewRequired, true);
     assert.throws(() => measureTrustedBuilds({ ...options, headSha: shas[0] }),
       /PERFORMANCE_REVIEW_DENIED/);
+    writeFileSync(join(headWorktree, "dist", "outside.js"), "export const outside = 1;");
+    assert.throws(() => measureTrustedBuilds(options), /build-js-outside-audited-scope/);
+    rmSync(join(headWorktree, "dist", "outside.js"));
     writeFileSync(join(headWorktree, "source.txt"), "tampered tracked source");
     assert.throws(() => measureTrustedBuilds(options), /PERFORMANCE_REVIEW_DENIED/);
   } finally {

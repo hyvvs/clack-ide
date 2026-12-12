@@ -6,9 +6,10 @@
  */
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { lstatSync, realpathSync } from "node:fs";
+import { lstatSync, realpathSync, readdirSync } from "node:fs";
 import { resolve, join, relative, sep } from "node:path";
 import { pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { compare, snapshot, REVIEW_GROWTH_BYTES } from "./emitted-js-budget.mjs";
 
 const SHA = /^[a-f0-9]{40}$/;
@@ -23,6 +24,7 @@ export const SOURCE_CI_WORKFLOW_ID = 297568453;
 // Changing CI tests or gates cannot be legitimized by a performance comment;
 // each new workflow blob needs an independent governance code review.
 export const SOURCE_CI_WORKFLOW_BLOB = "6c7e2f8f21f13efe35f0b99be8f7e1deac63c656";
+export const SOURCE_COMPARE_BLOB = "54c7e26a171c130f30f67f2a182ad9399ed35b3f";
 export const REQUIRED_CI_JOBS = Object.freeze([
   "frontend", "rust", "rust-test (macos-latest)", "rust-test (windows-latest)",
   "TF4 HTTPS observer security (ubuntu-24.04)",
@@ -43,6 +45,8 @@ export const LEGACY_APPROVAL = Object.freeze({
   repositoryId: 1272186478,
   prNumber: 46,
   commentId: 7650033228,
+  ciRunId: 48958943260,
+  ciRunAttempt: 1,
   bodySha256: "9c845d9c752354064f6589c163ca8fe5a7ef1bc22b4fcd2206cb1baa0c6b127e",
   headSha: "b7c7d0a5f9ba93af17642dce03df050fa436b5fa",
   baseSha: "dddab1b9c4f035362c754c5111a39e3c209178a4",
@@ -72,6 +76,7 @@ function ownerComment(comment, repository) {
 
 const FIELDS = [
   "repository", "repositoryId", "prNumber", "headSha", "baseSha",
+  "ciRunId", "ciRunAttempt",
   "baseTotalGzip9Bytes", "headTotalGzip9Bytes", "growthBytes",
   "indexPreloadGrowthBytes", "indexClosureGrowthBytes",
   "settingsPreloadGrowthBytes", "settingsClosureGrowthBytes",
@@ -94,10 +99,12 @@ export function parseDecision(body) {
   insist(Object.keys(record).every((key) => key === "decision" || FIELDS.includes(key)), "approval-extra-field");
   for (const field of FIELDS) insist(Object.hasOwn(record, field), `approval-missing-${field}`);
   for (const field of FIELDS.filter((name) => name !== "repository" && !name.endsWith("Sha"))) {
-    insist(/^(0|[1-9][0-9]*)$/.test(record[field]), `approval-number-${field}`);
+    const signed = /[gG]rowthBytes$/.test(field);
+    insist((signed ? /^(0|-?[1-9][0-9]*)$/ : /^(0|[1-9][0-9]*)$/).test(record[field]), `approval-number-${field}`);
     record[field] = Number(record[field]);
-    insist(natural(record[field]), `approval-number-out-of-range-${field}`);
+    insist(Number.isSafeInteger(record[field]) && (signed || record[field] >= 0), `approval-number-out-of-range-${field}`);
   }
+  insist(record.ciRunId > 0 && record.ciRunAttempt > 0, "approval-ci-identity-invalid");
   insist(REPO.test(record.repository) && SHA.test(record.headSha) && SHA.test(record.baseSha),
     "approval-source-format");
   return record;
@@ -123,7 +130,7 @@ function sameScope(decision, expected) {
  * remain independently required and cannot be made green by this return.
  * `facts` must be fetched by a trusted read-only GitHub API client.
  */
-export function verifyOwnerReview({ facts, commentId, expected, measurement }) {
+export function verifyOwnerReview({ facts, commentId, expected, measurement, validatedCi }) {
   const { repository, pull, comments } = facts;
   insist(REPO.test(expected.repository) && natural(expected.repositoryId) &&
     natural(expected.prNumber) && expected.prNumber > 0 &&
@@ -135,6 +142,7 @@ export function verifyOwnerReview({ facts, commentId, expected, measurement }) {
   "repository-identity-mismatch");
   insist(pull?.number === expected.prNumber && pull.state === "open" &&
     pull.head?.sha === expected.headSha && pull.base?.sha === expected.baseSha &&
+    pull.head?.repo?.id === expected.repositoryId && pull.head.repo.full_name === expected.repository &&
     pull.base?.repo?.full_name === expected.repository &&
     pull.base.repo.id === expected.repositoryId, "live-pr-source-mismatch");
   insist(Array.isArray(comments) && comments.length <= MAX_COMMENTS &&
@@ -164,6 +172,9 @@ export function verifyOwnerReview({ facts, commentId, expected, measurement }) {
   insist(relevant.length === 1 && relevant[0].comment.id === commentId &&
     relevant[0].decision.decision === "APPROVE", "owner-decision-conflicting-or-revoked");
   const decision = relevant[0].decision;
+  insist(validatedCi?.onlyGrowthReviewStepFailed === true &&
+    decision.ciRunId === validatedCi.runId && decision.ciRunAttempt === validatedCi.runAttempt,
+  "owner-decision-ci-attempt-mismatch");
   insist(decision.baseTotalGzip9Bytes === measurement.baseTotalGzip9Bytes &&
     decision.headTotalGzip9Bytes === measurement.headTotalGzip9Bytes &&
     decision.growthBytes === measurement.growthBytes &&
@@ -187,6 +198,8 @@ export function verifyOwnerReview({ facts, commentId, expected, measurement }) {
     approvalCommentId: commentId,
     authenticatedOwnerId: repository.owner.id,
     growthBytes: measurement.growthBytes,
+    ciRunId: validatedCi.runId,
+    ciRunAttempt: validatedCi.runAttempt,
     thresholdBytes: REVIEW_GROWTH_BYTES,
     otherCiChecksWaived: false,
     historicalCiReclassified: false,
@@ -206,17 +219,25 @@ export function verifyExistingCi({ run, jobs }, expected, runId) {
     run.path === ".github/workflows/ci.yml" &&
     run.event === "pull_request" &&
     run.head_sha === expected.headSha &&
+    run.repository?.id === expected.repositoryId && run.repository.full_name === expected.repository &&
+    run.head_repository?.id === expected.repositoryId && run.head_repository.full_name === expected.repository &&
     run.status === "completed" && run.conclusion === "failure" &&
     natural(run.run_attempt) && run.run_attempt > 0 &&
     Array.isArray(run.pull_requests) &&
-    run.pull_requests.some((pr) => pr.number === expected.prNumber),
+    run.pull_requests.filter((pr) => pr.number === expected.prNumber).length === 1 &&
+    run.pull_requests.some((pr) => pr.number === expected.prNumber &&
+      pr.head?.sha === expected.headSha && pr.base?.sha === expected.baseSha &&
+      pr.head.repo?.id === expected.repositoryId && pr.base.repo?.id === expected.repositoryId),
   "ci-run-identity-or-status-invalid");
   insist(Array.isArray(jobs) && jobs.length === REQUIRED_CI_JOBS.length &&
     new Set(jobs.map((job) => job.name)).size === jobs.length &&
+    new Set(jobs.map((job) => job.id)).size === jobs.length &&
     REQUIRED_CI_JOBS.every((name) => jobs.some((job) => job.name === name)),
   "ci-jobs-absent-or-duplicated");
+  let frontendJobId, reviewStep;
   for (const job of jobs) {
-    insist(job.status === "completed" &&
+    insist(natural(job.id) && job.id > 0 && job.run_id === runId &&
+      job.run_attempt === run.run_attempt && job.head_sha === expected.headSha && job.status === "completed" &&
       (job.name === "frontend" ? job.conclusion === "failure" : job.conclusion === "success"),
     "ci-job-failure-or-incomplete");
     if (job.name !== "frontend") continue;
@@ -233,8 +254,43 @@ export function verifyExistingCi({ run, jobs }, expected, runId) {
     insist(job.steps.every((step) => step.name === REVIEW_STEP ||
       !["failure", "cancelled", "timed_out", "action_required", "startup_failure"].includes(step.conclusion)),
     "ci-other-step-failed");
+    frontendJobId = job.id;
+    reviewStep = review[0];
   }
-  return Object.freeze({ runId, runAttempt: run.run_attempt, onlyGrowthReviewStepFailed: true });
+  return Object.freeze({ runId, runAttempt: run.run_attempt, frontendJobId, reviewStep, onlyGrowthReviewStepFailed: true });
+}
+
+/** Require the exact failed compare report, not merely a failed step name.
+ * Read the authenticated job log within its server-reported step interval.
+ * An independent rebuild must reproduce every reported comparison field.
+ */
+export function verifyCiReviewLog(log, step, measurement) {
+  const start = Date.parse(step?.started_at), end = Date.parse(step?.completed_at);
+  insist(Number.isFinite(start) && Number.isFinite(end) && end >= start,
+    "ci-review-step-time-invalid");
+  insist(typeof log === "string" && Buffer.byteLength(log) <= 16 * 1024 * 1024,
+    "ci-review-log-invalid");
+  const lines = log.split(/\r?\n/).map((line) => {
+    const match = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z) (.*)$/.exec(line);
+    return match ? { at: Date.parse(match[1]), text: match[2] } : null;
+  });
+  const inStep = (line) => line && line.at >= start && line.at < end + 1000;
+  const markers = lines.flatMap((line, i) => line?.text === "PERFORMANCE_GROWTH_REVIEW_REQUIRED" ? [i] : []);
+  insist(markers.length === 1, "ci-growth-review-marker-missing-or-duplicate");
+  const marker = markers[0];
+  insist(inStep(lines[marker]) && inStep(lines[marker + 1]) &&
+    lines[marker + 1].text === "##[error]Process completed with exit code 2.", "ci-growth-review-exit-mismatch");
+  let first = marker - 1;
+  while (first >= 0 && marker - first <= 64 && lines[first]?.text !== "{") first--;
+  const reportLines = lines.slice(first, marker);
+  insist(first >= 0 && marker - first <= 64 && reportLines.every(inStep) &&
+    reportLines.at(-1)?.text === "}", "ci-review-report-absent");
+  let report;
+  try { report = JSON.parse(reportLines.map((line) => line.text).join("\n")); }
+  catch { throw new Error("PERFORMANCE_REVIEW_DENIED:ci-review-report-malformed"); }
+  insist(isDeepStrictEqual(report, measurement) && report.reviewRequired === true,
+    "ci-review-report-independent-measurement-mismatch");
+  return true;
 }
 
 /** Recalculate from actual gzip9 assets; never trust a candidate JSON report. */
@@ -257,6 +313,22 @@ export function measureTrustedBuilds({ baseWorktree, headWorktree, baseSha, head
       relative(real, dist) === "dist" &&
       !lstatSync(join(real, "dist")).isSymbolicLink(),
     "build-dist-redirected");
+    // The historical comparison is intentionally unchanged. Reject files
+    // that would escape its flat emitted-JS scope, symlink reads or special
+    // files before the privileged process ever reads artifact contents.
+    let files = 0, bytes = 0;
+    const walk = (dir) => {
+      for (const name of readdirSync(dir)) {
+        const path = join(dir, name), stat = lstatSync(path);
+        insist(!stat.isSymbolicLink() && (stat.isFile() || stat.isDirectory()), "build-dist-unsafe-entry");
+        insist(++files <= 4096, "build-dist-entry-limit");
+        if (stat.isDirectory()) { walk(path); continue; }
+        bytes += stat.size;
+        insist(bytes <= 512 * 1024 * 1024, "build-dist-byte-limit");
+        if (/\.js$/i.test(name)) insist(dir === join(dist, "assets") && name.endsWith(".js"), "build-js-outside-audited-scope");
+      }
+    };
+    walk(dist);
     return dist;
   };
   insist(realpathSync(resolve(baseWorktree)) !== realpathSync(resolve(headWorktree)),
@@ -277,6 +349,9 @@ export function verifyTrustedSourceCiWorkflow(headWorktree, headSha) {
     encoding: "utf8", timeout: 5000,
   }).trim();
   verifyTrustedWorkflowBlob(actual);
+  const comparison = execFileSync("git", ["-C", resolve(headWorktree),
+    "rev-parse", `${headSha}:scripts/emitted-js-budget.mjs`], { encoding: "utf8", timeout: 5000 }).trim();
+  insist(comparison === SOURCE_COMPARE_BLOB, "ci-comparison-contract-not-trusted");
   return actual;
 }
 
@@ -307,14 +382,20 @@ export async function fetchExistingCi(api, expected, runId) {
     "ci-api-input-invalid");
   const scope = `/repos/${expected.repository}/actions/runs/${runId}`;
   const run = await api(scope);
+  insist(run?.id === runId && natural(run.run_attempt) && run.run_attempt > 0, "ci-api-attempt-invalid");
   const jobs = [];
   for (let page = 1; page <= 3; page++) {
-    const response = await api(`${scope}/jobs?per_page=100&page=${page}`);
+    const response = await api(`${scope}/attempts/${run.run_attempt}/jobs?per_page=100&page=${page}`);
     insist(Array.isArray(response?.jobs) && response.jobs.length <= 100 &&
       natural(response.total_count) && response.total_count <= 200,
     "ci-jobs-api-invalid");
     jobs.push(...response.jobs);
-    if (jobs.length === response.total_count) return { run, jobs };
+    if (jobs.length === response.total_count) {
+      const current = await api(scope);
+      insist(current.id === run.id && current.run_attempt === run.run_attempt &&
+        current.status === run.status && current.conclusion === run.conclusion, "ci-run-changed-during-read");
+      return { run, jobs };
+    }
     insist(jobs.length < response.total_count, "ci-jobs-pagination-invalid");
   }
   throw new Error("PERFORMANCE_REVIEW_DENIED:ci-jobs-incomplete");
@@ -322,7 +403,7 @@ export async function fetchExistingCi(api, expected, runId) {
 
 export function githubReadOnlyApi(token, fetchImpl = fetch) {
   return async (path) => {
-    insist(/^\/repos\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\/(?:pulls\/[1-9]\d*|issues\/[1-9]\d*\/comments\?per_page=100&page=[1-6]|actions\/runs\/[1-9]\d*(?:\/jobs\?per_page=100&page=[1-3])?))?$/.test(path),
+    insist(/^\/repos\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\/(?:pulls\/[1-9]\d*|issues\/[1-9]\d*\/comments\?per_page=100&page=[1-6]|actions\/runs\/[1-9]\d*(?:\/attempts\/[1-9]\d*\/jobs\?per_page=100&page=[1-3])?))?$/.test(path),
       "api-path-not-allowlisted");
     const response = await fetchImpl(`https://api.github.com${path}`, {
       method: "GET",
@@ -338,6 +419,31 @@ export function githubReadOnlyApi(token, fetchImpl = fetch) {
     insist(response.ok, `github-read-failed-${response.status}`);
     return response.json();
   };
+}
+
+/** GitHub's authenticated log endpoint redirects to a short-lived signed
+ * Actions result blob. Never send the GitHub token to that blob or follow
+ * an arbitrary redirect. Unknown storage origins fail closed. */
+export async function fetchCiJobLog(token, repository, jobId, fetchImpl = fetch) {
+  insist(REPO.test(repository) && natural(jobId) && jobId > 0, "ci-log-identity-invalid");
+  const response = await fetchImpl(`https://api.github.com/repos/${repository}/actions/jobs/${jobId}/logs`, {
+    method: "GET", redirect: "manual", signal: AbortSignal.timeout(15000),
+    headers: { "X-GitHub-Api-Version": "2022-11-28", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+  });
+  insist(response.status === 302, "ci-log-redirect-required");
+  let target;
+  try { target = new URL(response.headers.get("location")); } catch { throw new Error("PERFORMANCE_REVIEW_DENIED:ci-log-location-invalid"); }
+  insist(target.protocol === "https:" && !target.username && !target.password && !target.port && !target.hash &&
+    /^productionresults[a-z0-9]+\.blob\.core\.windows\.net$/.test(target.hostname), "ci-log-location-untrusted");
+  const log = await fetchImpl(target.href, { method: "GET", redirect: "error", signal: AbortSignal.timeout(30000) });
+  insist(log.ok && log.body, "ci-log-download-failed");
+  const chunks = []; let bytes = 0;
+  for await (const chunk of log.body) {
+    bytes += chunk.length;
+    insist(bytes <= 16 * 1024 * 1024, "ci-log-size-limit");
+    chunks.push(Buffer.from(chunk));
+  }
+  return new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks));
 }
 
 function options(argv) {
@@ -375,8 +481,16 @@ async function main() {
     githubReadOnlyApi(process.env.GITHUB_TOKEN), expected, Number(flags["--ci-run-id"]),
   );
   const validatedCi = verifyExistingCi(ci, expected, Number(flags["--ci-run-id"]));
+  const log = await fetchCiJobLog(process.env.GITHUB_TOKEN, expected.repository, validatedCi.frontendJobId);
+  verifyCiReviewLog(log, validatedCi.reviewStep, measurement);
+  // Fail closed on a moving PR, owner feed or CI attempt. This is still only
+  // an observation, never an atomic merge authorization.
+  const currentFacts = await fetchReviewFacts(githubReadOnlyApi(process.env.GITHUB_TOKEN), expected);
+  insist(isDeepStrictEqual(facts, currentFacts), "owner-or-pr-facts-changed-during-review");
+  const currentCi = await fetchExistingCi(githubReadOnlyApi(process.env.GITHUB_TOKEN), expected, Number(flags["--ci-run-id"]));
+  insist(isDeepStrictEqual(ci, currentCi), "ci-facts-changed-during-review");
   const result = verifyOwnerReview({
-    facts, expected, commentId: Number(flags["--comment-id"]), measurement,
+    facts: currentFacts, expected, commentId: Number(flags["--comment-id"]), measurement, validatedCi,
   });
   console.log(JSON.stringify({ ...result, validatedHistoricalCi: validatedCi }, null, 2));
 }

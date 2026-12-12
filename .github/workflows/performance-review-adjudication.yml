@@ -32,36 +32,35 @@ permissions:
 
 jobs:
   unprivileged-source-build:
-    name: Unprivileged reproducible source builds (no approval token)
+    name: Unprivileged source build (${{ matrix.side }}, no approval token)
     if: github.repository == 'hyvvs/clack-ide' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - side: base
+            sha: ${{ inputs.base_sha }}
+          - side: head
+            sha: ${{ inputs.head_sha }}
     permissions:
       contents: read
     steps:
-      - name: Checkout exact base, no persisted GitHub credentials
+      - name: Checkout exact source on separate runner
         uses: actions/checkout@v6
         with:
-          ref: ${{ inputs.base_sha }}
-          path: base-src
-          persist-credentials: false
-      - name: Checkout exact head, no persisted GitHub credentials
-        uses: actions/checkout@v6
-        with:
-          ref: ${{ inputs.head_sha }}
-          path: head-src
+          ref: ${{ matrix.sha }}
+          path: source
           persist-credentials: false
       - name: Fixed source identity, not a branch name
         shell: bash
         env:
-          EXPECTED_BASE: ${{ inputs.base_sha }}
-          EXPECTED_HEAD: ${{ inputs.head_sha }}
+          EXPECTED_SHA: ${{ matrix.sha }}
         run: |
           set -euo pipefail
-          [[ "$EXPECTED_BASE" =~ ^[a-f0-9]{40}$ ]]
-          [[ "$EXPECTED_HEAD" =~ ^[a-f0-9]{40}$ ]]
-          test "$(git -C base-src rev-parse HEAD)" = "$EXPECTED_BASE"
-          test "$(git -C head-src rev-parse HEAD)" = "$EXPECTED_HEAD"
+          [[ "$EXPECTED_SHA" =~ ^[a-f0-9]{40}$ ]]
+          test "$(git -C source rev-parse HEAD)" = "$EXPECTED_SHA"
       - name: Set up fixed Node for both builds
         uses: actions/setup-node@v6
         with:
@@ -69,34 +68,37 @@ jobs:
       # npm install/build scripts are untrusted PR code. They run exclusively
       # in this read-only job without secrets, approval token, or publishing
       # authority; none of their source executes in the adjudication job.
-      - name: Baseline frozen lock install and production build
+      - name: Frozen lock install
         shell: bash
-        working-directory: base-src
+        working-directory: source
         run: |
           set -euo pipefail
           npm ci
-          npm run build
-      - name: Head frozen lock install, blocking audit, build and hard size limits
+      - name: Head blocking production dependency audit
+        if: matrix.side == 'head'
         shell: bash
-        working-directory: head-src
+        working-directory: source
         run: |
           set -euo pipefail
-          npm ci
           npm audit --omit=dev --audit-level moderate
+      - name: Production build
+        shell: bash
+        working-directory: source
+        run: |
+          set -euo pipefail
           npm run build
+      - name: Head hard size limits
+        if: matrix.side == 'head'
+        shell: bash
+        working-directory: source
+        run: |
+          set -euo pipefail
           npm run size
-      - name: Upload opaque baseline assets
+      - name: Upload opaque assets for this source and attempt
         uses: actions/upload-artifact@v4
         with:
-          name: performance-base-${{ github.run_id }}
-          path: base-src/dist/
-          if-no-files-found: error
-          retention-days: 7
-      - name: Upload opaque head assets
-        uses: actions/upload-artifact@v4
-        with:
-          name: performance-head-${{ github.run_id }}
-          path: head-src/dist/
+          name: performance-${{ matrix.side }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: source/dist/
           if-no-files-found: error
           retention-days: 7
 
@@ -144,12 +146,12 @@ jobs:
       - name: Download opaque baseline assets from the unprivileged job
         uses: actions/download-artifact@v4
         with:
-          name: performance-base-${{ github.run_id }}
+          name: performance-base-${{ github.run_id }}-${{ github.run_attempt }}
           path: base-src/dist
       - name: Download opaque head assets from the unprivileged job
         uses: actions/download-artifact@v4
         with:
-          name: performance-head-${{ github.run_id }}
+          name: performance-head-${{ github.run_id }}-${{ github.run_attempt }}
           path: head-src/dist
       - name: Trusted Node (no candidate npm install or build)
         uses: actions/setup-node@v6
