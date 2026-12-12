@@ -19,6 +19,10 @@ pub(super) fn read(app: &tauri::AppHandle) -> Result<Value> {
     app.state::<MemoryState>().peers.revisioned(&path(app)?)
 }
 
+pub(super) fn verify_durable(app: &tauri::AppHandle) -> Result<()> {
+    app.state::<MemoryState>().peers.verify_durable(&path(app)?)
+}
+
 // Existing tasks retain their origin even after the source run finishes or is
 // replaced. Only admission can acquire a source execution, and the complete
 // bound collaboration chain must survive bounded ledger compaction.
@@ -220,6 +224,9 @@ fn collect_result_sources(
             .as_str()
             .ok_or("peer_result_source_invalid")?
             .to_owned();
+        if response_id.is_none() && summary != "The peer run completed without a text response." {
+            return Err("peer_result_source_invalid".into());
+        }
         let witness = witnesses.and_then(|witnesses| witnesses.get(task_id));
         if let Some(witness) = witness {
             if witness["targetSessionId"] != task["targetSessionId"]
@@ -330,9 +337,12 @@ pub(super) fn guard_result_sources(
             })
             .ok_or("peer_result_instruction_missing")?;
         if let Some(witness) = &source.witness {
-            if witness["transcriptRevision"]
-                .as_u64()
-                .is_none_or(|revision| revision > current_revision)
+            if mission::retained_execution_instruction(meta, &witness["targetExecution"])?
+                .as_deref()
+                != Some(source.handoff_id.as_str())
+                || witness["transcriptRevision"]
+                    .as_u64()
+                    .is_none_or(|revision| revision > current_revision)
                 || witness["handoffDigest"].as_str()
                     != Some(message_digest(previous[start])?.as_str())
             {
@@ -358,6 +368,54 @@ pub(super) fn guard_result_sources(
         }
     }
     Ok(())
+}
+
+// Rehydrate only the response previously acknowledged in this exact peer
+// result. Never return the target transcript, other assistant turns, tool
+// output, reasoning or handoff body to the requesting inference.
+pub(super) fn revalidate_result_source(
+    task: &Value,
+    witness: &Value,
+    meta: &Value,
+    transcript: &Value,
+) -> Result<Option<String>> {
+    let task_id = task["id"].as_str().ok_or("peer_invalid_identity")?;
+    let target_id = task["targetSessionId"]
+        .as_str()
+        .ok_or("peer_target_missing")?;
+    if meta["id"].as_str() != Some(target_id)
+        || task["result"]["targetSessionId"] != task["targetSessionId"]
+        || task["result"]["targetAgentId"] != task["targetAgentId"]
+        || task["result"]["targetModelId"] != task["targetModelId"]
+    {
+        return Err("peer_result_target_mismatch".into());
+    }
+    let witnesses = Map::from_iter([(task_id.to_owned(), witness.clone())]);
+    let sources = collect_result_sources(std::slice::from_ref(task), Some(&witnesses), target_id)?;
+    let source = sources.first().ok_or("peer_result_source_invalid")?;
+    let revision = transcript["revision"]
+        .as_u64()
+        .ok_or("peer_target_transcript_revision_invalid")?;
+    let messages = &transcript["messages"];
+    mission::guard_transcript(meta, messages, messages)?;
+    guard_result_sources(meta, messages, messages, &sources, revision)?;
+    // Derive the returned text from the verified original, not from the
+    // ledger's cached summary (which is only an integrity cross-check).
+    source
+        .response_id
+        .as_ref()
+        .map(|id| {
+            messages
+                .as_array()
+                .and_then(|messages| {
+                    messages
+                        .iter()
+                        .find(|message| message["id"].as_str() == Some(id))
+                })
+                .and_then(assistant_summary)
+                .ok_or_else(|| "peer_result_source_missing_or_duplicate".into())
+        })
+        .transpose()
 }
 
 fn guard_target_provenance(
@@ -708,6 +766,27 @@ mod tests {
         )
         .is_ok());
         assert!(guard_target_provenance(&sessions, &[cancelled], old, originals).is_err());
+    }
+
+    #[test]
+    fn result_witness_requires_the_exact_retained_admission_not_just_any_bound_instruction() {
+        let task = target_result();
+        let tasks = std::slice::from_ref(&task);
+        let witnesses =
+            guard_target_provenance(&[target()], &[target_bound()], tasks, originals).unwrap();
+        let sources = collect_result_sources(tasks, Some(&witnesses), "target").unwrap();
+        let mut meta = target();
+        meta["mission"]["revision"] = json!(2);
+        meta["mission"]["generation"] = json!(2);
+        meta["mission"]["runStarts"] = json!([20, 30]);
+        meta["mission"]["instructionIds"] = json!(["different-instruction", "peer-handoff:child"]);
+        meta["run"]["missionRevision"] = json!(2);
+        meta["run"]["executionGeneration"] = json!(2);
+        meta["run"]["startedAt"] = json!(30);
+        let mut messages = originals("target").unwrap()["messages"].clone();
+        messages.as_array_mut().unwrap().insert(1, json!({"id":"different-instruction","role":"user","parts":[{"type":"text","text":"Earlier objective"}]}));
+        assert!(mission::guard_transcript(&meta, &messages, &messages).is_ok());
+        assert!(guard_result_sources(&meta, &messages, &messages, &sources, 5).is_err());
     }
 
     #[test]

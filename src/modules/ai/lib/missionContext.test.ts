@@ -74,4 +74,16 @@ describe("deterministic mission context", () => {
     source.instructions[0].original = null;
     expect(compileMissionContext(source, legacy, [originals[1]])).toContain('"messageId":null,"revision":1,"source":"historical-unknown"');
   });
+  it("only hydrates revalidated shared response text while current permission permits it", () => {
+    const source = { ...snapshot(), tasks: [{ id: "child", status: "completed", resultSource: "revalidated-original", resultTextStatus: "available", resultText: "Previously shared evidence", resultWitness: { responseDigest: "a".repeat(64) } }] };
+    const allowed = compileMissionContext(source, session, originals, true);
+    expect(allowed).toContain("Previously shared evidence");
+    const denied = compileMissionContext(source, session, originals);
+    expect(denied).not.toContain("Previously shared evidence");
+    expect(denied).toContain("permission-denied");
+    expect(denied).toContain("a".repeat(64));
+    expect(denied).not.toBe(allowed);
+    source.tasks[0].resultSource = "historical-unattested";
+    expect(() => compileMissionContext(source, session, originals, true)).toThrow(/invalid/);
+  });
 });

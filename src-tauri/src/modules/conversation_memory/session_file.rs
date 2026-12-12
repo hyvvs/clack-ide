@@ -294,6 +294,47 @@ impl SessionFile {
         })
     }
 
+    /// Verify the selected acknowledged source against disk without adopting
+    /// an observed replacement as a new write predecessor. One read per
+    /// hydration batch, not one whole-file read per delegated result.
+    pub(super) fn verified_transcripts(
+        &self,
+        path: &Path,
+        ids: &std::collections::BTreeSet<&str>,
+    ) -> Result<std::collections::BTreeMap<String, Value>> {
+        self.with_cache(path, |cache| {
+            let disk = Self::read_file(path)?;
+            if cache.get("sessions") != disk.get("sessions") {
+                return Err("mission_context_source_not_durable".into());
+            }
+            ids.iter()
+                .map(|&id| {
+                    super::valid_id(id)?;
+                    let key = format!("messages:{id}");
+                    let revision = transcript_revision(cache, id)?;
+                    if revision != transcript_revision(&disk, id)?
+                        || cache.get(&key) != disk.get(&key)
+                    {
+                        return Err("mission_context_source_not_durable".into());
+                    }
+                    Ok((
+                        id.to_owned(),
+                        serde_json::json!({"revision":revision,"messages":disk.get(&key)}),
+                    ))
+                })
+                .collect()
+        })
+    }
+
+    pub(super) fn verify_durable(&self, path: &Path) -> Result<()> {
+        self.with_cache(path, |cache| {
+            if *cache != Self::read_file(path)? {
+                return Err("mission_context_source_not_durable".into());
+            }
+            Ok(())
+        })
+    }
+
     #[cfg(test)]
     pub(super) fn compare_transcript(
         &self,
@@ -581,6 +622,27 @@ mod tests {
             "missionRevision":1,"executionGeneration":generation,"startedAt":10
         }}))
         .unwrap()
+    }
+
+    #[test]
+    fn hydration_rejects_substituted_disk_source_without_adopting_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sessions.json");
+        let store = SessionFile::default();
+        let original = json!({"sessions":[{"id":"a"}], "messages:a":[{"id":"answer","role":"assistant"}], "transcript-revision:a":1});
+        fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
+        let ids = std::collections::BTreeSet::from(["a"]);
+        let verified = store.verified_transcripts(&path, &ids).unwrap();
+        store.verify_durable(&path).unwrap();
+        let mut substituted = original.clone();
+        substituted["messages:a"][0]["role"] = json!("user");
+        fs::write(&path, serde_json::to_vec(&substituted).unwrap()).unwrap();
+        assert!(store.verified_transcripts(&path, &ids).is_err());
+        assert!(store.verify_durable(&path).is_err());
+        fs::write(&path, b"unreadable").unwrap();
+        assert!(store.verified_transcripts(&path, &ids).is_err());
+        fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
+        assert_eq!(store.verified_transcripts(&path, &ids).unwrap(), verified);
     }
 
     #[test]

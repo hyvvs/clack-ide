@@ -14,15 +14,6 @@ pub(super) fn read(app: &tauri::AppHandle, id: &str) -> Result<Value> {
     reconcile_session_startup(app, &state)?;
     let lock = state.owner(id)?;
     let _owner = lock.lock().map_err(|e| e.to_string())?;
-    // The T2 reader can persist interruption recovery. Hold its existing
-    // gate for the same source cut, including selection of delegated tasks.
-    // Internal owner names currently share the session lock namespace.
-    let tools_lock = state.owner("custom-tools")?;
-    let _tools = if std::sync::Arc::ptr_eq(&lock, &tools_lock) {
-        None
-    } else {
-        Some(tools_lock.lock().map_err(|e| e.to_string())?)
-    };
     let path = session_path(app)?;
     let sessions = state
         .sessions
@@ -50,12 +41,97 @@ pub(super) fn read(app: &tauri::AppHandle, id: &str) -> Result<Value> {
     let todos = serde_json::to_value(todos).map_err(|e| e.to_string())?;
     // Both Todo and PeerTask CAS take metadata before their owner locks.
     // These sources cannot change while this read projection is assembled.
-    let mut projection = project(
-        meta,
-        &transcript,
-        &todos,
-        &peer_ledger::read(app)?,
+    let peers = peer_ledger::read(app)?;
+    let mut projection = project(meta, &transcript, &todos, &peers, sessions)?;
+    // Metadata serializes multi-owner operations. Hold only selected
+    // target transcript owners and the existing T2 gate, deduplicating
+    // internal names and the source owner already held above.
+    let mut targets = BTreeSet::from(["custom-tools"]);
+    for task in projection["tasks"]
+        .as_array()
+        .ok_or("mission_context_peer_ledger_invalid")?
+    {
+        if task["resultSource"] == "retained-reference-not-revalidated" {
+            targets.insert(
+                task["targetSessionId"]
+                    .as_str()
+                    .ok_or("peer_target_missing")?,
+            );
+        }
+    }
+    targets.remove(id);
+    let locks = targets
+        .iter()
+        .map(|id| state.owner(id))
+        .collect::<Result<Vec<_>>>()?;
+    let _guards = locks
+        .iter()
+        .map(|lock| lock.lock().map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>>>()?;
+    let (root, _) = super::paths(app)?;
+    if super::read_manifest(&root, id)?.is_some_and(|manifest| manifest.deleted) {
+        return Err("memory_session_deleted".into());
+    }
+    // A legacy tombstone may precede the session-list update. Do not revive
+    // deleted evidence merely because its metadata and bytes still exist.
+    let mut deleted = BTreeSet::new();
+    for task in projection["tasks"]
+        .as_array()
+        .ok_or("mission_context_peer_ledger_invalid")?
+    {
+        if task["resultSource"] == "retained-reference-not-revalidated" {
+            for field in ["sourceSessionId", "targetSessionId"] {
+                let session_id = task[field].as_str().ok_or("peer_result_source_invalid")?;
+                if super::read_manifest(&root, session_id)?.is_some_and(|manifest| manifest.deleted)
+                {
+                    deleted.insert(session_id.to_owned());
+                }
+            }
+        }
+    }
+    let workspace_id = meta["profile"]["workspaceId"].as_str().map(str::to_owned);
+    let authorized = projection["tasks"].as_array().is_some_and(|tasks| {
+        tasks
+            .iter()
+            .any(|task| task["resultSource"] == "retained-reference-not-revalidated")
+    }) && workspace_id.is_some()
+        && super::authorize(
+            app,
+            &super::original_owner(app, id)?,
+            &super::Owner {
+                session_id: id.into(),
+                workspace_id,
+            },
+        )
+        .is_ok();
+    let evidence_targets = projection["tasks"]
+        .as_array()
+        .ok_or("mission_context_peer_ledger_invalid")?
+        .iter()
+        .filter(|task| task["resultSource"] == "retained-reference-not-revalidated")
+        .filter_map(|task| task["targetSessionId"].as_str())
+        .filter(|id| !deleted.contains(*id))
+        .collect::<BTreeSet<_>>();
+    let mut verified = if evidence_targets.is_empty() {
+        BTreeMap::new()
+    } else {
+        peer_ledger::verify_durable(app)?;
+        state
+            .sessions
+            .verified_transcripts(&path, &evidence_targets)?
+    };
+    hydrate_results(
+        &mut projection,
+        &peers,
         sessions,
+        meta,
+        authorized,
+        &deleted,
+        |id| {
+            verified
+                .remove(id)
+                .ok_or_else(|| "mission_context_source_not_durable".into())
+        },
     )?;
     let tasks = projection["tasks"]
         .as_array()
@@ -65,6 +141,105 @@ pub(super) fn read(app: &tauri::AppHandle, id: &str) -> Result<Value> {
     projection["toolEffects"] = json!(effects);
     projection["unattributedToolEffects"] = json!(unattributed);
     Ok(projection)
+}
+
+fn hydrate_results(
+    projection: &mut Value,
+    peers: &Value,
+    sessions: &[Value],
+    meta: &Value,
+    authorized: bool,
+    deleted: &BTreeSet<String>,
+    mut read_transcript: impl FnMut(&str) -> Result<Value>,
+) -> Result<()> {
+    let tasks = peers["tasks"]
+        .as_array()
+        .ok_or("mission_context_peer_ledger_invalid")?;
+    let selected = projection["tasks"]
+        .as_array_mut()
+        .ok_or("mission_context_peer_ledger_invalid")?;
+    let workspace = meta["profile"]["workspaceId"].as_str();
+    // A selected target can host several prior delegated admissions. Reuse
+    // the same acknowledged transcript read for those witnesses.
+    let mut transcripts = BTreeMap::new();
+    for entry in selected {
+        if entry["resultSource"] != "retained-reference-not-revalidated" {
+            continue;
+        }
+        let task = tasks
+            .iter()
+            .find(|task| task["id"] == entry["id"])
+            .ok_or("peer_result_source_invalid")?;
+        let target_id = task["targetSessionId"]
+            .as_str()
+            .ok_or("peer_target_missing")?;
+        if deleted.contains(target_id)
+            || task["sourceSessionId"]
+                .as_str()
+                .is_some_and(|id| deleted.contains(id))
+        {
+            entry["resultSource"] = json!("source-session-unavailable");
+            continue;
+        }
+        let target = sessions
+            .iter()
+            .find(|session| session["id"].as_str() == Some(target_id))
+            .ok_or("peer_target_missing")?;
+        let transcript = match transcripts.entry(target_id) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(read_transcript(target_id)?)
+            }
+        };
+        let witness = entry["resultWitness"].clone();
+        let text = peer_ledger::revalidate_result_source(task, &witness, target, transcript)?;
+        entry["resultSource"] = json!(if text.is_some() {
+            "revalidated-original"
+        } else {
+            "revalidated-no-text-response"
+        });
+        if let Some(text) = text {
+            // Hydrate only the already shared bounded result summary, never
+            // a new cross-session transcript export. Scope changes or
+            // sensitive source markers retain the witness, not the text.
+            let same_scope = authorized
+                && workspace.is_some()
+                && task["workspaceId"].as_str() == workspace
+                && meta["run"]["workspaceId"].as_str() == workspace
+                && task["workspaceRoot"] == meta["profile"]["workspaceRoot"]
+                // A nested task shares with its immediate requester, not
+                // every ancestor. A separate checkout is not root evidence.
+                && task["sourceSessionId"] == meta["id"]
+                && task["worktree"].is_null()
+                && task["result"]["worktreeProvenance"].is_null()
+                && meta["run"]["checkoutRoot"].as_str().is_none_or(|root|
+                    meta["profile"]["workspaceRoot"].as_str() == Some(root))
+                && task["sourceSessionId"]
+                    .as_str()
+                    .is_some_and(|id| !deleted.contains(id))
+                && sessions
+                    .iter()
+                    .any(|session| session["id"] == task["sourceSessionId"]);
+            if !same_scope {
+                entry["resultTextStatus"] = json!("source-scope-unavailable");
+            } else if super::project::possible_secret(&text)
+                || transcript["messages"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|message| {
+                        message["id"] == witness["responseMessageId"]
+                            && super::retrieval::sensitive(message)
+                    })
+            {
+                entry["resultTextStatus"] = json!("sensitive-source-withheld");
+            } else {
+                entry["resultTextStatus"] = json!("available");
+                entry["resultText"] = json!(text);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn project(
@@ -330,6 +505,223 @@ mod tests {
             check(&peers).unwrap_err(),
             "mission_context_task_parent_missing"
         );
+    }
+
+    #[test]
+    fn hydrates_only_selected_witnesses_from_reopened_originals_and_withholds_unreadable_text() {
+        use super::super::session_file::SessionFile;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sessions.json");
+        let mut meta = meta();
+        meta["profile"] = json!({"workspaceId":"local:/w","workspaceRoot":"/w"});
+        meta["run"]["workspaceId"] = json!("local:/w");
+        let target_execution =
+            json!({"missionId":B,"missionRevision":1,"executionGeneration":1,"startedAt":30});
+        let target = json!({"id":"worker","missionHistory":[{"id":B,"revision":1,"generation":1,"runStarts":[30],"instructionIds":["peer-handoff:child"]}],
+            "mission":{"id":"33333333-3333-4333-8333-333333333333","revision":1,"generation":2,"runStarts":[40],"instructionIds":["new-objective"]},
+            "run":{"state":"running","missionId":"33333333-3333-4333-8333-333333333333","missionRevision":1,"executionGeneration":2,"startedAt":40}});
+        let handoff = json!({"id":"peer-handoff:child","role":"user","parts":[{"type":"text","text":"Private handoff body"}]});
+        let response = json!({"id":"answer","role":"assistant","parts":[{"type":"text","text":"Previously shared finding"},{"type":"reasoning","text":"Private reasoning"}]});
+        let digest = |message: &Value| {
+            let mut value = message.clone();
+            value.sort_all_objects();
+            super::super::hash(&value).unwrap()
+        };
+        let task = json!({"id":"child","status":"completed","sourceSessionId":"chat","sourceExecution":{"missionId":A,"missionRevision":2,"executionGeneration":3,"startedAt":20},"sourceParentTaskId":null,
+            "targetSessionId":"worker","targetExecution":target_execution,"targetAgentId":"a","targetModelId":"m","workspaceId":"local:/w","workspaceRoot":"/w",
+            "result":{"targetSessionId":"worker","targetAgentId":"a","targetModelId":"m","responseMessageId":"answer","summary":"Previously shared finding"}});
+        let witness = json!({"targetSessionId":"worker","targetExecution":target_execution,"transcriptRevision":4,"handoffMessageId":"peer-handoff:child","handoffDigest":digest(&handoff),"responseMessageId":"answer","responseDigest":digest(&response)});
+        let peers = json!({"revision":7,"tasks":[task, {"id":"unrelated","sourceSessionId":"other","targetSessionId":"unrelated-worker","status":"completed"}],"resultWitnesses":{"child":witness}});
+        let sessions = [meta.clone(), target.clone()];
+        let messages = json!([handoff,response,{"id":"new-objective","role":"user","parts":[{"type":"text","text":"Different objective"}]},{"id":"new-answer","role":"assistant","parts":[{"type":"text","text":"Unrelated private result"}]}]);
+        std::fs::write(&path, serde_json::to_vec(&json!({"sessions":sessions,"messages:worker":messages,"transcript-revision:worker":5})).unwrap()).unwrap();
+        let reopen = |authorized| {
+            let mut projection = project(
+                &meta,
+                &transcript(),
+                &json!({"revision":0,"todos":[]}),
+                &peers,
+                &sessions,
+            )
+            .unwrap();
+            let store = SessionFile::default();
+            hydrate_results(
+                &mut projection,
+                &peers,
+                &sessions,
+                &meta,
+                authorized,
+                &BTreeSet::new(),
+                |id| {
+                    assert_eq!(id, "worker");
+                    store.transcript(&path, id)
+                },
+            )
+            .unwrap();
+            projection
+        };
+        let restored = reopen(true);
+        assert_eq!(restored, reopen(true));
+        assert_eq!(restored["tasks"][0]["resultSource"], "revalidated-original");
+        assert_eq!(
+            restored["tasks"][0]["resultText"],
+            "Previously shared finding"
+        );
+        let rendered = restored.to_string();
+        for secret in [
+            "Private handoff body",
+            "Private reasoning",
+            "Unrelated private result",
+            "Different objective",
+        ] {
+            assert!(!rendered.contains(secret));
+        }
+        let denied = reopen(false);
+        assert_eq!(
+            denied["tasks"][0]["resultTextStatus"],
+            "source-scope-unavailable"
+        );
+        assert!(denied["tasks"][0].get("resultText").is_none());
+        // The root may track nested effects without inheriting the direct
+        // requester's evidence disclosure authority. Worktree results are
+        // likewise not current root-checkout facts.
+        for (field, value) in [
+            ("sourceSessionId", json!("worker")),
+            ("worktree", json!({"checkoutRoot":"/isolated"})),
+            ("workspaceRoot", json!("/other")),
+        ] {
+            let mut changed = peers.clone();
+            changed["tasks"][0][field] = value;
+            let mut projection = project(
+                &meta,
+                &transcript(),
+                &json!({"revision":0,"todos":[]}),
+                &peers,
+                &sessions,
+            )
+            .unwrap();
+            hydrate_results(
+                &mut projection,
+                &changed,
+                &sessions,
+                &meta,
+                true,
+                &BTreeSet::new(),
+                |_| Ok(json!({"revision":5,"messages":messages})),
+            )
+            .unwrap();
+            assert_eq!(
+                projection["tasks"][0]["resultTextStatus"], "source-scope-unavailable",
+                "{field}"
+            );
+            assert!(projection["tasks"][0].get("resultText").is_none());
+        }
+        let mut damaged = messages.clone();
+        damaged[1]["parts"][1]["text"] = json!("Changed original but same visible summary");
+        let mut projection = project(
+            &meta,
+            &transcript(),
+            &json!({"revision":0,"todos":[]}),
+            &peers,
+            &sessions,
+        )
+        .unwrap();
+        assert!(hydrate_results(
+            &mut projection,
+            &peers,
+            &sessions,
+            &meta,
+            true,
+            &BTreeSet::new(),
+            |_| Ok(json!({"revision":5,"messages":damaged}))
+        )
+        .is_err());
+        let mut projection = project(
+            &meta,
+            &transcript(),
+            &json!({"revision":0,"todos":[]}),
+            &peers,
+            &sessions[..1],
+        )
+        .unwrap();
+        hydrate_results(
+            &mut projection,
+            &peers,
+            &sessions[..1],
+            &meta,
+            true,
+            &BTreeSet::new(),
+            |_| Err("must not read deleted target".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            projection["tasks"][0]["resultSource"],
+            "source-session-unavailable"
+        );
+        assert!(projection["tasks"][0].get("resultText").is_none());
+        for original in [json!([]), json!([handoff, messages[2], messages[3]])] {
+            let mut projection = project(
+                &meta,
+                &transcript(),
+                &json!({"revision":0,"todos":[]}),
+                &peers,
+                &sessions,
+            )
+            .unwrap();
+            assert!(hydrate_results(
+                &mut projection,
+                &peers,
+                &sessions,
+                &meta,
+                true,
+                &BTreeSet::new(),
+                |_| Ok(json!({"revision":5,"messages":original}))
+            )
+            .is_err());
+            assert!(projection["tasks"][0].get("resultText").is_none());
+        }
+        let mut projection = project(
+            &meta,
+            &transcript(),
+            &json!({"revision":0,"todos":[]}),
+            &peers,
+            &sessions,
+        )
+        .unwrap();
+        assert!(hydrate_results(
+            &mut projection,
+            &peers,
+            &sessions,
+            &meta,
+            true,
+            &BTreeSet::new(),
+            |_| Err("interrupted transcript read".into())
+        )
+        .is_err());
+        assert!(projection["tasks"][0].get("resultText").is_none());
+        let mut projection = project(
+            &meta,
+            &transcript(),
+            &json!({"revision":0,"todos":[]}),
+            &peers,
+            &sessions,
+        )
+        .unwrap();
+        hydrate_results(
+            &mut projection,
+            &peers,
+            &sessions,
+            &meta,
+            true,
+            &BTreeSet::from(["worker".to_owned()]),
+            |_| Err("must not read tombstoned target".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            projection["tasks"][0]["resultSource"],
+            "source-session-unavailable"
+        );
+        assert!(projection["tasks"][0].get("resultText").is_none());
     }
 
     #[test]

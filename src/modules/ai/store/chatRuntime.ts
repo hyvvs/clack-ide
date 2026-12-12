@@ -15,7 +15,7 @@ import {
   sameAgentRequestOwner,
 } from "@/modules/ai/lib/agentRequestRecovery";
 import { contextDigest } from "@/modules/ai/lib/targetContext";
-import { agentPermissionAuthoritySnapshot } from "@/modules/ai/lib/permissions";
+import { agentPermissionAuthoritySnapshot, resolveCurrentAgentPermission } from "@/modules/ai/lib/permissions";
 import { saveSessionsList } from "@/modules/ai/lib/sessions";
 import { recoverMission, sameExecution } from "@/modules/ai/lib/missionIdentity";
 import { loadMissionContext } from "@/modules/ai/lib/missionContext";
@@ -337,7 +337,9 @@ function makeChat(sessionId: string): Chat<UIMessage> {
           await awaitSessionWrites(sessionId);
           if (owner()?.run?.state !== "running" || !sameExecution(owner()?.run, run))
             throw new Error("Conversation execution changed before mission reconstruction.");
-          const result = await loadMissionContext(session, originals);
+          const result = await loadMissionContext(session, originals, () =>
+            ["read_file", "request_conversation_evidence"].every(name =>
+              resolveCurrentAgentPermission(name, {}, toolContext).outcome === "allow"));
           if (owner()?.run?.state !== "running" || !sameExecution(owner()?.run, run))
             throw new Error("Conversation execution changed during mission reconstruction.");
           return result;

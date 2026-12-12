@@ -244,6 +244,35 @@ describe("model switching in an existing chat", () => {
     expect(wire).toContain("native-older-mission");
     expect(wire).toContain("Never replay a possible or unknown effect");
   });
+  it.each(["allow", "deny", "revoke"] as const)("enforces %s of hydrated peer evidence on the provider wire", async (policy) => {
+    const setPermission = (allowed: boolean) => usePreferencesStore.setState({
+      agentPermissionProfiles: { "builtin:coder": { mode: allowed ? "full-access" : "chat-only", categories: {} } },
+    });
+    setPermission(policy !== "deny");
+    let reads = 0;
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      const source = await targetContextFixture(command, args);
+      if (command === "conversation_session_get" && (args as { key?: string }).key?.startsWith("mission-context:") && source && typeof source === "object") {
+        if (++reads === 2 && policy === "revoke") setPermission(false);
+        return { ...source, tasks: [{ id: "retained-peer", status: "completed", resultSource: "revalidated-original", resultTextStatus: "available", resultText: "PRIVATE_PEER_EVIDENCE_WIRE_MARKER", resultWitness: { responseDigest: "a".repeat(64) } }] };
+      }
+      return source;
+    });
+    const chat = getOrCreateChat("chat-a");
+    await sendMessageToSession("chat-a", { text: "Reconcile the retained evidence" });
+    if (policy === "revoke") {
+      expect(reads).toBeGreaterThanOrEqual(2);
+      expect(chat.error?.message).toContain("accepted mission state changed");
+      expect(requests).toHaveLength(0);
+    } else {
+      expect(chat.error).toBeUndefined();
+      expect(requests).toHaveLength(1);
+      const wire = JSON.stringify(requests[0]);
+      expect(wire).toContain("retained-peer");
+      expect(wire.includes("PRIVATE_PEER_EVIDENCE_WIRE_MARKER")).toBe(policy === "allow");
+      if (policy === "deny") expect(wire).toContain("permission-denied");
+    }
+  });
   it("switches real provider requests while retaining text, tool history and instructions", async () => {
     const openrouterFetch = vi.mocked(fetch).getMockImplementation();
     if (!openrouterFetch) throw new Error("Missing OpenRouter test transport");

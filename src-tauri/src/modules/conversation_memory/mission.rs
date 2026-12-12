@@ -373,18 +373,58 @@ pub(super) fn accepts_execution(meta: &Value, execution: &Value) -> Result<bool>
     if execution.mission_id != mission.id || execution.mission_revision == 0 {
         return Ok(false);
     }
-    let mut generation = history.last().map_or(0, |previous| previous.generation);
-    for (index, started) in mission.run_starts.iter().enumerate() {
+    Ok(execution_matches(
+        &mission,
+        history.last().map_or(0, |previous| previous.generation),
+        &execution,
+    ))
+}
+
+fn execution_matches(
+    record: &Mission,
+    mut generation: u64,
+    execution: &TranscriptExecution,
+) -> bool {
+    if execution.mission_id != record.id || execution.mission_revision == 0 {
+        return false;
+    }
+    for (index, started) in record.run_starts.iter().enumerate() {
         generation += 1;
-        let recovered = mission.recovery_starts.contains(started);
+        let recovered = record.recovery_starts.contains(started);
         if execution.mission_revision == index as u64 + 1 {
-            return Ok(execution.started_at == *started
+            return execution.started_at == *started
                 && (execution.execution_generation == generation
-                    || (recovered && execution.execution_generation == generation + 1)));
+                    || (recovered && execution.execution_generation == generation + 1));
         }
         generation += u64::from(recovered);
     }
-    Ok(false)
+    false
+}
+
+// Retained delegated evidence can belong to a prior mission of its target.
+// Only its exact admitted instruction is authoritative, not membership of
+// the same message ID somewhere in the target's entire history.
+pub(super) fn retained_execution_instruction(
+    meta: &Value,
+    execution: &Value,
+) -> Result<Option<String>> {
+    let Some((mission, history)) = lineage(meta)? else {
+        return Ok(None);
+    };
+    let execution: TranscriptExecution = serde_json::from_value(execution.clone())
+        .map_err(|_| "mission_context_execution_invalid")?;
+    let mut generation = 0;
+    for record in history.iter().chain(std::iter::once(&mission)) {
+        if execution_matches(record, generation, &execution) {
+            return Ok(record
+                .instruction_ids
+                .get((execution.mission_revision - 1) as usize)
+                .and_then(Option::as_ref)
+                .cloned());
+        }
+        generation = record.generation;
+    }
+    Ok(None)
 }
 
 pub(super) fn reconstruction_instructions(meta: &Value, messages: &Value) -> Result<Vec<Value>> {
