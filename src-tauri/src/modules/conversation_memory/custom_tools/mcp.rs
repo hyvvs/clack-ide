@@ -355,7 +355,11 @@ fn apply_connection(
         | ConnectionChange::Enable { id }
         | ConnectionChange::Disable { id }
         | ConnectionChange::Revoke { id } => {
-            owned(registry, access, id)?;
+            // Mutation authority is the connection's *current* assignment,
+            // not merely knowing its ID inside the same workspace. Restrictive
+            // disable/revoke intentionally skip proposed-scope expansion, but
+            // they must never let a foreign conversation/agent act as owner.
+            assigned_to(owned(registry, access, id)?, access)?;
             let index = next
                 .connections
                 .iter()
@@ -949,6 +953,12 @@ pub async fn mcp_connection_disconnect(
         let state = app.state::<MemoryState>();
         let lock = state.owner("custom-tools")?;
         let _guard = lock.lock().map_err(|_| "mcp-unavailable")?;
+        // A conversation can be rebound while it waits on the shared native
+        // registry lock. Do not let a stale session owner stop that prior
+        // workspace's runtime after its authority has changed.
+        if access(&app, &session_id)? != captured {
+            return Err("mcp-authorization-changed".into());
+        }
         let registry = load(&app)?;
         let connection = owned(&registry, &captured, &id)?;
         assigned_to(connection, &captured)?;

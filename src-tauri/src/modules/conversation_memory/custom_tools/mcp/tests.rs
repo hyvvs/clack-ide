@@ -217,6 +217,70 @@ fn lifecycle_and_credential_assignment_is_native_scoped_even_when_not_enabled() 
     .is_err());
 }
 #[test]
+fn connection_revision_mutation_requires_current_agent_and_conversation_assignment() {
+    let registry = ready();
+    let id = registry.connections[0].id.clone();
+    let revision = registry.revision;
+    let unauthorized = [
+        Access {
+            agent: "builtin:reviewer".into(),
+            ..owner()
+        },
+        Access {
+            session: "foreign-conversation".into(),
+            ..owner()
+        },
+        Access {
+            session: "peer-task-conversation".into(),
+            run: Some(11),
+            ..owner()
+        },
+        Access {
+            workspace: "local:/other".into(),
+            ..owner()
+        },
+    ];
+    for foreign in unauthorized {
+        for change in [
+            ConnectionChange::Edit {
+                id: id.clone(),
+                config: config(),
+            },
+            ConnectionChange::Authorize { id: id.clone() },
+            ConnectionChange::Enable { id: id.clone() },
+            ConnectionChange::Disable { id: id.clone() },
+            ConnectionChange::Revoke { id: id.clone() },
+        ] {
+            // These are preview and final-commit's shared T1 CAS authority;
+            // not even a restrictive action can be made by a different owner.
+            assert!(apply_connection(&registry, &foreign, revision, change).is_err());
+        }
+    }
+    assert_eq!(registry.revision, revision);
+    assert!(current(&registry.connections[0]).authorized);
+    assert!(current(&registry.connections[0]).enabled);
+
+    // Legitimate management after revoke must still be possible for the same
+    // assigned owner; it never restores authority without new native consent.
+    let revoked = apply_connection(
+        &registry,
+        &owner(),
+        revision,
+        ConnectionChange::Revoke { id: id.clone() },
+    )
+    .unwrap();
+    assert!(!current(&revoked.connections[0]).authorized);
+    let reauthorized = apply_connection(
+        &revoked,
+        &owner(),
+        revoked.revision,
+        ConnectionChange::Authorize { id },
+    )
+    .unwrap();
+    assert!(current(&reauthorized.connections[0]).authorized);
+    assert!(!current(&reauthorized.connections[0]).enabled);
+}
+#[test]
 fn explicit_authorize_enable_disable_revoke_and_stale_cas() {
     let registry = create();
     let id = registry.connections[0].id.clone();
@@ -498,6 +562,58 @@ fn registered_contract_rejects_schema_substitution_scope_expansion_and_stale_dis
     changed = discovered;
     changed.tools.clear();
     assert!(contract(connection, definition, &changed).is_err());
+}
+#[test]
+fn discovered_capability_fingerprint_cannot_cross_connection_revision_or_regrant() {
+    let registry = ready();
+    let discovered = discovery();
+    let registered = register(&registry, &owner(), &registry.connections[0], &discovered).unwrap();
+    let original = &registered.connections[0];
+    let definition = latest(&registered.entries[0]).definition.clone();
+    let id = original.id.clone();
+    assert!(allowed(original, &owner()).is_ok());
+    contract(original, &definition, &discovered).unwrap();
+
+    // Restricting this connection invalidates its discovery and increments
+    // configuration revision even when endpoint, schema and credential remain
+    // unchanged. A stale model/tool reference cannot dispatch after a fresh
+    // authorize/enable; it must be genuinely reconnected and rediscovered.
+    let revoked = apply_connection(
+        &registered,
+        &owner(),
+        registered.revision,
+        ConnectionChange::Revoke { id: id.clone() },
+    )
+    .unwrap();
+    assert!(allowed(&revoked.connections[0], &owner()).is_err());
+    assert!(contract(&revoked.connections[0], &definition, &discovered).is_err());
+    assert!(revoked.connections[0].discovery.is_none());
+    let authorized = apply_connection(
+        &revoked,
+        &owner(),
+        revoked.revision,
+        ConnectionChange::Authorize { id: id.clone() },
+    )
+    .unwrap();
+    let enabled = apply_connection(
+        &authorized,
+        &owner(),
+        authorized.revision,
+        ConnectionChange::Enable { id },
+    )
+    .unwrap();
+    assert!(allowed(&enabled.connections[0], &owner()).is_ok());
+    assert!(contract(&enabled.connections[0], &definition, &discovered).is_err());
+
+    // Server capability changes cannot keep the old schema's authority by
+    // borrowing the same registered name or tool ID.
+    let mut changed = discovered.clone();
+    changed.tools[0].hash = "c".repeat(64);
+    changed.hash = "d".repeat(64);
+    assert!(contract(original, &definition, &changed).is_err());
+    changed = discovered;
+    changed.tools[0].input = json!({"type":"object","properties":{"new":{"type":"string"}},"additionalProperties":false});
+    assert!(contract(original, &definition, &changed).is_err());
 }
 #[test]
 fn additive_restart_atomic_registry_persistence_and_corruption_checks() {
