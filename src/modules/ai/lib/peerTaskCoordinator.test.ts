@@ -403,6 +403,74 @@ describe("peer task coordination", () => {
     expect(await requestPeerTask({ sourceSessionId: SOURCE, targetSessionId: TARGET, kind: "question", prompt: "Return independently verified work." })).toMatchObject({ ok: false, code: "peer_task_persistence_failed" });
     expect(sendMessageToSession).toHaveBeenCalledTimes(1);
     expect(usePeerTaskStore.getState().recoveryReady).toBe(false);
+    expect(usePeerTaskStore.getState().tasks[0]).toMatchObject({ status: "running" });
+    expect(usePeerTaskStore.getState().tasks[0]?.result).toBeUndefined();
+  });
+
+  it("does not expose completion or release its dependent tasks before the durable result acknowledgement", async () => {
+    const root = task({ id: "parent", rootTaskId: "parent", status: "running" });
+    const dependent = task({ id: "dependent", rootTaskId: root.id, parentTaskId: root.id, status: "waiting", dependsOn: [root.id] });
+    usePeerTaskStore.setState({ tasks: [root, dependent] });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    vi.mocked(savePeerTasks).mockImplementationOnce(() => gate);
+    const completed = usePeerTaskStore.getState().complete(root.id, { summary: "Verified source", targetSessionId: root.targetSessionId, targetAgentId: root.targetAgentId, targetModelId: root.targetModelId, completedAt: 10, artifacts: [] });
+    try {
+      expect(usePeerTaskStore.getState().tasks.find(t => t.id === root.id)).toMatchObject({ status: "running" });
+      expect(usePeerTaskStore.getState().tasks.find(t => t.id === root.id)?.result).toBeUndefined();
+      expect(usePeerTaskStore.getState().tasks.find(t => t.id === dependent.id)?.status).toBe("waiting");
+      expect(savePeerTasks).toHaveBeenLastCalledWith(expect.arrayContaining([expect.objectContaining({ id: root.id, status: "completed" }), expect.objectContaining({ id: dependent.id, status: "queued" })]));
+    } finally { release(); await completed; }
+    expect(usePeerTaskStore.getState().tasks.find(t => t.id === root.id)).toMatchObject({ status: "completed", result: { summary: "Verified source" } });
+    expect(usePeerTaskStore.getState().tasks.find(t => t.id === dependent.id)?.status).toBe("queued");
+  });
+  it("preserves a staged completion in concurrent cancellation snapshots without exposing it early", async () => {
+    const root = task({ id: "parent", rootTaskId: "parent", status: "running" });
+    const dependent = task({ id: "dependent", rootTaskId: root.id, parentTaskId: root.id, status: "waiting", dependsOn: [root.id] });
+    usePeerTaskStore.setState({ tasks: [root, dependent] });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    vi.mocked(savePeerTasks).mockImplementation(() => gate);
+    const completed = usePeerTaskStore.getState().complete(root.id, { summary: "Verified source", targetSessionId: root.targetSessionId, targetAgentId: root.targetAgentId, targetModelId: root.targetModelId, completedAt: 10, artifacts: [] });
+    const cancelled = cancelPeerTask(root.id, { cascade: true });
+    try {
+      expect(usePeerTaskStore.getState().tasks.find(t => t.id === root.id)).toMatchObject({ status: "running" });
+      expect(usePeerTaskStore.getState().tasks.find(t => t.id === dependent.id)?.status).toBe("cancelled");
+      expect(savePeerTasks).toHaveBeenLastCalledWith(expect.arrayContaining([expect.objectContaining({ id: root.id, status: "completed", result: { summary: "Verified source", targetSessionId: root.targetSessionId, targetAgentId: root.targetAgentId, targetModelId: root.targetModelId, completedAt: 10, artifacts: [] } }), expect.objectContaining({ id: dependent.id, status: "cancelled" })]));
+    } finally { release(); await Promise.all([completed, cancelled]); }
+    expect(await cancelled).toMatchObject({ ok: true, cancelledTaskIds: [dependent.id], cancelledDescendantCount: 1 });
+    expect(usePeerTaskStore.getState().tasks.find(t => t.id === root.id)?.status).toBe("completed");
+    expect(usePeerTaskStore.getState().tasks.find(t => t.id === dependent.id)?.status).toBe("cancelled");
+  });
+  it("keeps independent pending completions invisible until their individual acknowledgements", async () => {
+    const first = task({ id: "first", rootTaskId: "first", status: "running" });
+    const second = task({ id: "second", rootTaskId: "second", status: "running" });
+    usePeerTaskStore.setState({ tasks: [first, second] });
+    let releaseFirst!: () => void;
+    let releaseSecond!: () => void;
+    vi.mocked(savePeerTasks).mockImplementationOnce(() => new Promise<void>(resolve => { releaseFirst = resolve; }))
+      .mockImplementationOnce(() => new Promise<void>(resolve => { releaseSecond = resolve; }));
+    const result = (t: PeerTask) => ({ summary: t.id, targetSessionId: t.targetSessionId, targetAgentId: t.targetAgentId, targetModelId: t.targetModelId, completedAt: 10, artifacts: [] });
+    const a = usePeerTaskStore.getState().complete(first.id, result(first));
+    const b = usePeerTaskStore.getState().complete(second.id, result(second));
+    try {
+      expect(usePeerTaskStore.getState().tasks.map(t => t.status)).toEqual(["running", "running"]);
+      expect(savePeerTasks).toHaveBeenLastCalledWith(expect.arrayContaining([expect.objectContaining({ id: first.id, status: "completed" }), expect.objectContaining({ id: second.id, status: "completed" })]));
+      releaseFirst(); await a;
+      expect(usePeerTaskStore.getState().tasks.map(t => t.status)).toEqual(["completed", "running"]);
+    } finally { releaseFirst(); releaseSecond(); await Promise.all([a, b]); }
+    expect(usePeerTaskStore.getState().tasks.map(t => t.status)).toEqual(["completed", "completed"]);
+  });
+  it("keeps dependent work waiting when completion acknowledgement fails", async () => {
+    const root = task({ id: "parent", rootTaskId: "parent", status: "running" });
+    const dependent = task({ id: "dependent", rootTaskId: root.id, parentTaskId: root.id, status: "waiting", dependsOn: [root.id] });
+    usePeerTaskStore.setState({ tasks: [root, dependent] });
+    vi.mocked(savePeerTasks).mockRejectedValueOnce(new Error("completion commit uncertain"));
+    await expect(usePeerTaskStore.getState().complete(root.id, { summary: "Unacknowledged result", targetSessionId: root.targetSessionId, targetAgentId: root.targetAgentId, targetModelId: root.targetModelId, completedAt: 10, artifacts: [] })).rejects.toThrow("completion commit uncertain");
+    expect(usePeerTaskStore.getState().tasks).toEqual([root, dependent]);
+    expect(usePeerTaskStore.getState().recoveryReady).toBe(false);
+    await dispatchPeerTask(dependent.id);
+    expect(sendMessageToSession).not.toHaveBeenCalled();
   });
 
   it("rejects admission without evicting protected work when the ledger is full", async () => {
@@ -459,7 +527,7 @@ describe("peer task coordination", () => {
     expect(requested.task.artifactRefs).toHaveLength(1);
     expect(sendMessageToSession).not.toHaveBeenCalled();
 
-    usePeerTaskStore.getState().complete(prerequisite.id, {
+    await usePeerTaskStore.getState().complete(prerequisite.id, {
       summary: "Investigation complete.",
       targetSessionId: prerequisite.targetSessionId,
       targetAgentId: prerequisite.targetAgentId,

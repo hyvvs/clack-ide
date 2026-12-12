@@ -49,7 +49,7 @@ type PeerTaskStore = {
   setChangeSet: (id: string, changeSet: PeerTaskChangeSet) => void;
   markChangeSetApplied: (id: string) => void;
   setChangeSetApplyError: (id: string, message: string) => void;
-  complete: (id: string, result: PeerTaskResult) => void;
+  complete: (id: string, result: PeerTaskResult) => Promise<void>;
   fail: (id: string, error: PeerTaskError, preRunFailure?: true) => void;
   cancel: (
     targets: readonly PeerTaskCancellationTarget[],
@@ -57,6 +57,26 @@ type PeerTaskStore = {
 };
 
 let pendingPersistence: Promise<void> = Promise.resolve();
+// Completed results are not observable until their own native CAS is
+// acknowledged. Concurrent unrelated writes still need that same staged
+// result in their successor snapshots, rather than a stale running record.
+const pendingCompletions = new Map<string, { before: PeerTask; completed: PeerTask }>();
+
+export function isPeerTaskCompletionPending(id: string): boolean {
+  return pendingCompletions.has(id);
+}
+
+function guardPendingCompletions(tasks: readonly PeerTask[]): void {
+  for (const [id, pending] of pendingCompletions) {
+    if (tasks.find(task => task.id === id) !== pending.before)
+      throw new Error("peer_completion_pending");
+  }
+}
+
+function guardPendingCompletion(id: string): void {
+  if (isPeerTaskCompletionPending(id)) throw new Error("peer_completion_pending");
+}
+
 export async function flushPeerTasks(): Promise<void> {
   let observed: Promise<void>;
   do {
@@ -67,23 +87,30 @@ export async function flushPeerTasks(): Promise<void> {
     throw new Error("Peer task persistence requires recovery.");
 }
 
-function persist(tasks: PeerTask[]): void {
-  pendingPersistence = savePeerTasks(tasks);
+function persist(tasks: PeerTask[]): Promise<void> {
+  guardPendingCompletions(tasks);
+  const snapshot = pendingCompletions.size === 0 ? tasks : reconciled(
+    tasks.map(task => pendingCompletions.get(task.id)?.completed ?? task),
+    true,
+  );
+  pendingPersistence = savePeerTasks(snapshot);
   void pendingPersistence.catch((error) =>
     usePeerTaskStore.setState({
       recoveryReady: false,
       recoveryError: String(error),
     }),
   );
+  return pendingPersistence;
 }
 
 function bounded(tasks: PeerTask[]): PeerTask[] {
   return compactPeerTasks(tasks);
 }
 
-function reconciled(tasks: PeerTask[]): PeerTask[] {
+function reconciled(tasks: PeerTask[], includePending = false): PeerTask[] {
   return bounded(
-    reconcilePeerCommunication(reconcilePeerTaskDependencies(tasks)),
+    reconcilePeerCommunication(reconcilePeerTaskDependencies(tasks)).map(task =>
+      includePending ? task : pendingCompletions.get(task.id)?.before ?? task),
   );
 }
 
@@ -97,14 +124,15 @@ export const usePeerTaskStore = create<PeerTaskStore>((set, get) => ({
   setArchived: async (ids, archived) => {
     const state = get();
     if (!state.recoveryReady) throw new Error("Task recovery must finish before changing visibility.");
+    ids.forEach(guardPendingCompletion);
     const selected = state.tasks.filter(t => ids.includes(t.id));
     if (selected.length !== new Set(ids).size || (archived && selected.some(t =>
       !taskArchiveEligible(t, state.tasks, [...state.managingTaskIds, ...state.retryingTaskIds]),
     ))) throw new Error("Active tasks, clarification, dependencies and in-progress actions must remain visible.");
     const now = Date.now();
     const tasks = state.tasks.map(t => ids.includes(t.id) ? { ...t, archivedAt: archived ? t.archivedAt ?? now : undefined } : t);
-    set({ tasks });
     persist(tasks);
+    set({ tasks });
     try {
       await flushPeerTasks();
     } catch (error) {
@@ -119,9 +147,11 @@ export const usePeerTaskStore = create<PeerTaskStore>((set, get) => ({
   updateCommunication: async (update) => {
     if (!get().recoveryReady)
       throw new Error("Peer task recovery is not ready.");
-    const tasks = reconciled(update(get().tasks));
-    set({ tasks });
+    const updated = update(get().tasks);
+    guardPendingCompletions(updated);
+    const tasks = reconciled(updated);
     persist(tasks);
+    set({ tasks });
     await flushPeerTasks();
   },
   hydrate: async (context) => {
@@ -230,31 +260,35 @@ export const usePeerTaskStore = create<PeerTaskStore>((set, get) => ({
     return claimed;
   },
   setWorktree: (id, worktree) => {
+    guardPendingCompletion(id);
     const tasks = get().tasks.map((task) =>
       task.id === id ? { ...task, worktree, updatedAt: Date.now() } : task,
     );
-    set({ tasks });
     persist(tasks);
+    set({ tasks });
   },
   clearWorktree: (id) => {
+    guardPendingCompletion(id);
     const tasks = get().tasks.map((task) =>
       task.id === id
         ? { ...task, worktree: undefined, updatedAt: Date.now() }
         : task,
     );
-    set({ tasks });
     persist(tasks);
+    set({ tasks });
   },
   setChangeSet: (id, changeSet) => {
+    guardPendingCompletion(id);
     const tasks = get().tasks.map((task) =>
       task.id === id
         ? { ...task, changeSet, worktree: undefined, updatedAt: Date.now() }
         : task,
     );
-    set({ tasks });
     persist(tasks);
+    set({ tasks });
   },
   markChangeSetApplied: (id) => {
+    guardPendingCompletion(id);
     const tasks = get().tasks.map((task) =>
       task.id === id && task.changeSet
         ? {
@@ -268,10 +302,11 @@ export const usePeerTaskStore = create<PeerTaskStore>((set, get) => ({
           }
         : task,
     );
-    set({ tasks });
     persist(tasks);
+    set({ tasks });
   },
   setChangeSetApplyError: (id, message) => {
+    guardPendingCompletion(id);
     const tasks = get().tasks.map((task) =>
       task.id === id && task.changeSet
         ? {
@@ -281,29 +316,34 @@ export const usePeerTaskStore = create<PeerTaskStore>((set, get) => ({
           }
         : task,
     );
-    set({ tasks });
     persist(tasks);
+    set({ tasks });
   },
-  complete: (id, result) => {
+  complete: async (id, result) => {
+    if (!get().recoveryReady) throw new Error("Peer task recovery is not ready.");
+    guardPendingCompletion(id);
+    const before = get().tasks.find(item => item.id === id);
+    if (before?.status !== "running") throw new Error("peer_completion_stale");
     const now = Date.now();
-    const tasks = reconciled(
-      get().tasks.map((item) =>
-        item.id === id && item.status === "running"
-          ? {
-              ...item,
-              status: "completed" as const,
-              result,
-              error: undefined,
-              endedAt: now,
-              updatedAt: now,
-            }
-          : item,
-      ),
-    );
-    set({ tasks });
-    persist(tasks);
+    const completed: PeerTask = { ...before, status: "completed", result: structuredClone(result),
+      error: undefined, endedAt: now, updatedAt: now };
+    pendingCompletions.set(id, { before, completed });
+    try {
+      await persist(get().tasks);
+      if (get().tasks.find(task => task.id === id) !== before)
+        throw new Error("peer_completion_stale_after_acknowledgement");
+      pendingCompletions.delete(id);
+      // Merge the acknowledged result, not a stale whole-ledger candidate.
+      set(state => ({ tasks: reconciled(state.tasks.map(task => task.id === id ? completed : task)) }));
+    } catch (error) {
+      set({ recoveryReady: false, recoveryError: String(error) });
+      throw error;
+    } finally {
+      pendingCompletions.delete(id);
+    }
   },
   fail: (id, error, preRunFailure) => {
+    if (isPeerTaskCompletionPending(id)) return;
     const now = Date.now();
     const tasks = reconciled(
       get().tasks.map((item) =>
@@ -322,17 +362,25 @@ export const usePeerTaskStore = create<PeerTaskStore>((set, get) => ({
           : item,
       ),
     );
-    set({ tasks });
     persist(tasks);
+    set({ tasks });
   },
   cancel: (targetsToCancel) => {
+    // Completion is already ordered for native commit. Do not
+    // overwrite it or stop a settled execution; unrelated targets can still
+    // be cancelled immediately, with acknowledgement ordered after it.
+    const remaining = targetsToCancel.filter(target => !isPeerTaskCompletionPending(target.taskId));
+    const eligible = remaining.map(target => target.cancellation.cancelledDescendantCount === undefined ? target : {
+      ...target, cancellation: { ...target.cancellation, cancelledDescendantCount: remaining.filter(item => item.taskId !== target.taskId).length },
+    });
+    if (eligible.length === 0) return [];
     const cancelled = applyPeerTaskCancellationTargets(
       get().tasks,
-      targetsToCancel,
+      eligible,
     );
     const tasks = reconciled(cancelled.tasks);
-    set({ tasks });
     persist(tasks);
+    set({ tasks });
     return cancelled.transitions;
   },
 }));

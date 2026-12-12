@@ -52,7 +52,7 @@ import {
   sendMessageToSession,
   sendPeerCommunicationToSession,
 } from "../store/chatRuntime";
-import { flushPeerTasks, usePeerTaskStore } from "../store/peerTaskStore";
+import { flushPeerTasks, isPeerTaskCompletionPending, usePeerTaskStore } from "../store/peerTaskStore";
 import {
   awaitPeerClarification,
   receiveQueuedPeerNotes,
@@ -601,7 +601,7 @@ export async function dispatchPeerTask(taskId: string): Promise<void> {
     await awaitSessionWrites(claimed.targetSessionId);
     if (!claimCurrent()) return;
     targetCurrent();
-    usePeerTaskStore.getState().complete(claimed.id, {
+    await usePeerTaskStore.getState().complete(claimed.id, {
       summary: response?.text || "The peer run completed without a text response.",
       responseMessageId: response?.id ?? null,
       targetSessionId: claimed.targetSessionId,
@@ -735,7 +735,7 @@ export async function cancelPeerTask(
   return {
     ok: true,
     cancelledTaskIds: transitions.map((item) => item.taskId),
-    cancelledDescendantCount: Math.max(0, transitions.length - 1),
+    cancelledDescendantCount: transitions.filter(item => item.taskId !== taskId).length,
     alreadyTerminal: transitions.length === 0,
   };
 }
@@ -886,7 +886,7 @@ function validateRequest(
   const sourceExecution = transcriptExecution(sourceRun);
   if (sourceExecution && sourceRun?.peerTaskId) {
     const requestingTask = tasks.find(task => task.id === sourceRun.peerTaskId);
-    if (requestingTask?.status !== "running" ||
+    if (requestingTask?.status !== "running" || isPeerTaskCompletionPending(requestingTask.id) ||
       requestingTask.targetSessionId !== source.id ||
       !sameExecution(sourceExecution, requestingTask.targetExecution)) {
       return { ok: false, code: "peer_request_stale", message: "The requesting peer execution is no longer admitted." };
