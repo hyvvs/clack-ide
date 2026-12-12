@@ -1,0 +1,26 @@
+name: Performance-review verifier source tests (not an adjudication)
+on:
+  pull_request:
+    paths:
+      - 'scripts/performance-review-verifier*.mjs'
+      - 'scripts/performance-review-artifacts*.py'
+      - 'scripts/emitted-js-budget*.mjs'
+      - 'scripts/fixtures/performance-review-*'
+      - '.github/workflows/performance-review-*.yml'
+permissions:
+  contents: read
+jobs:
+  source-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        # Candidate source-only tests run without any privileged review token.
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 22.20.0
+      - run: node --check scripts/performance-review-verifier.mjs
+      - run: node --test scripts/emitted-js-budget.test.mjs scripts/performance-review-verifier.test.mjs
+      - run: python3 scripts/performance-review-artifacts.test.py

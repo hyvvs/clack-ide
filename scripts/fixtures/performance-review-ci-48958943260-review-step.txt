@@ -1,0 +1,31 @@
+2026-12-12T09:45:23.1380324Z {
+2026-12-12T09:45:23.1380782Z   "baseSha": "dddab1b9c4f035362c754c5111a39e3c209178a4",
+2026-12-12T09:45:23.1381251Z   "headSha": "b7c7d0a5f9ba93af17642dce03df050fa436b5fa",
+2026-12-12T09:45:23.1381694Z   "baseTotalGzip9Bytes": 1891005,
+2026-12-12T09:45:23.1382021Z   "headTotalGzip9Bytes": 1901202,
+2026-12-12T09:45:23.1382296Z   "growthBytes": 10197,
+2026-12-12T09:45:23.1382611Z   "maxGrowthWithoutReviewBytes": 10000,
+2026-12-12T09:45:23.1382937Z   "growthReviewRequired": true,
+2026-12-12T09:45:23.1383231Z   "eagerReviewRequired": false,
+2026-12-12T09:45:23.1383485Z   "reviewRequired": true,
+2026-12-12T09:45:23.1383704Z   "entries": {
+2026-12-12T09:45:23.1383990Z     "index.html": {
+2026-12-12T09:45:23.1384370Z       "baselinePreloadGzip9Bytes": 837820,
+2026-12-12T09:45:23.1384659Z       "headPreloadGzip9Bytes": 846700,
+2026-12-12T09:45:23.1384928Z       "preloadGrowthBytes": 8880,
+2026-12-12T09:45:23.1385269Z       "baselineStaticClosureGzip9Bytes": 837820,
+2026-12-12T09:45:23.1385593Z       "headStaticClosureGzip9Bytes": 846700,
+2026-12-12T09:45:23.1386085Z       "staticClosureGrowthBytes": 8880
+2026-12-12T09:45:23.1386609Z     },
+2026-12-12T09:45:23.1387156Z     "settings.html": {
+2026-12-12T09:45:23.1387671Z       "baselinePreloadGzip9Bytes": 476309,
+2026-12-12T09:45:23.1388129Z       "headPreloadGzip9Bytes": 478831,
+2026-12-12T09:45:23.1388566Z       "preloadGrowthBytes": 2522,
+2026-12-12T09:45:23.1389023Z       "baselineStaticClosureGzip9Bytes": 476309,
+2026-12-12T09:45:23.1389519Z       "headStaticClosureGzip9Bytes": 478831,
+2026-12-12T09:45:23.1389999Z       "staticClosureGrowthBytes": 2522
+2026-12-12T09:45:23.1390425Z     }
+2026-12-12T09:45:23.1390745Z   }
+2026-12-12T09:45:23.1390925Z }
+2026-12-12T09:45:23.1391198Z PERFORMANCE_GROWTH_REVIEW_REQUIRED
+2026-12-12T09:45:23.1429096Z ##[error]Process completed with exit code 2.
