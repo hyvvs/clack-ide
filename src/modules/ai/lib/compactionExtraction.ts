@@ -447,6 +447,9 @@ export function createBoundedExtractor(options: {
    * model request is active. Await settlement even if cancellation wins:
    * a detached native qualification could mutate trust after this batch ends. */
   beforeModelAttempt?: (signal: AbortSignal) => Promise<void>;
+  /** Revalidate the captured source after asynchronous preparation and
+   * durable call charging, immediately before starting the model request. */
+  beforeModelDispatch?: (signal: AbortSignal) => Promise<void>;
   /** Authorization and identity recheck before an invalid-output retry. */
   onValidationRetry?: () => Promise<boolean>;
   preparationId?: string;
@@ -687,6 +690,8 @@ export function createBoundedExtractor(options: {
           emitPreparationPhase(options.scope, "extraction-charge-start");
           await options.onCall?.();
           emitPreparationPhase(options.scope, "extraction-charge-settled");
+          check();
+          await options.beforeModelDispatch?.(controller.signal);
           check();
           currentNativeRequestId = undefined;
           setPreparationNativeRequest(controller.signal);

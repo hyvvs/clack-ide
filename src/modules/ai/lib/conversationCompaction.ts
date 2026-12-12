@@ -445,6 +445,7 @@ export async function createConversationCompactor(options: {
         await validateMissionContext(signal);
         await options.beforeModelAttempt?.(signal);
       },
+      beforeModelDispatch: context.loadMissionContext ? validateMissionContext : undefined,
       onValidationRetry: async () => {
         if (!attempts.canRetry()) return false;
         const captured = view;
