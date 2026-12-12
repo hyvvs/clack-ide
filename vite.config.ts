@@ -103,19 +103,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => ({
           if (id.includes("vite/preload-helper") || id.includes("/vite/dist/"))
             return "react";
 
-          if (!id.includes("node_modules")) {
-            // Both chip renderers are reached only through the deferred
-            // ChipsRow boundary. Do not group shared presentation modules:
-            // settings and other eager UI paths import those independently.
-            const sourceId = id.replaceAll("\\", "/");
-            if (
-              /\/src\/modules\/ai\/components\/(?:ChipsRow|ArchiveAttachmentChip)\.tsx$/.test(
-                sourceId,
-              )
-            )
-              return "attachment-chips";
-            return null;
-          }
+          if (!id.includes("node_modules")) return null;
 
           // Ubiquitous styling utils used by `cn()` on nearly every eager
           // component. Left unassigned, Rollup absorbs them into whichever
