@@ -32,6 +32,7 @@ pub mod reasoning_effort;
 pub mod retrieval;
 mod session_file;
 pub mod target_context;
+mod todo_ledger;
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -41,6 +42,7 @@ pub struct MemoryState {
     metadata: Arc<Mutex<()>>,
     session_process_owner: Arc<session_file::SessionProcessOwner>,
     sessions: Arc<session_file::SessionFile>,
+    todos: Arc<todo_ledger::TodoFile>,
     peers: Arc<session_file::SessionFile>,
     custom_tools: Arc<session_file::SessionFile>,
     tool_calls: Arc<Mutex<HashMap<String, Arc<custom_tools::execution::Prepared>>>>,
@@ -1340,6 +1342,13 @@ pub async fn conversation_session_entries(app: tauri::AppHandle) -> Result<Vec<(
 #[tauri::command]
 pub async fn conversation_session_get(app: tauri::AppHandle, key: String) -> Result<Option<Value>> {
     blocking(move || {
+        if let Some(scope) = todo_ledger::Scope::parse(&key)? {
+            let path = session_path(&app)?.with_file_name("terax-ai-todos.json");
+            let snapshot = app.state::<MemoryState>().todos.get(&path, &scope)?;
+            return serde_json::to_value(snapshot)
+                .map(Some)
+                .map_err(|e| e.to_string());
+        }
         app.state::<MemoryState>()
             .sessions
             .get(&session_path(&app)?, &key)
@@ -1603,6 +1612,37 @@ pub async fn conversation_source_set(
 ) -> Result<()> {
     let state = state.inner().clone();
     blocking(move || {
+        if let Some(scope) = todo_ledger::Scope::parse(&key)? {
+            // Same lock order as metadata admissions and native session deletion.
+            let _metadata = state.metadata.lock().map_err(|e| e.to_string())?;
+            reconcile_session_startup(&app, &state)?;
+            let lock = state.owner(scope.session)?;
+            let _owner = lock.lock().map_err(|e| e.to_string())?;
+            let path = session_path(&app)?;
+            let sessions = state.sessions.get(&path, "sessions")?.unwrap_or(json!([]));
+            let entries = sessions.as_array().ok_or("memory_invalid_sessions")?;
+            validate_session_entries(entries)?;
+            let current = entries
+                .iter()
+                .find(|entry| entry["id"].as_str() == Some(scope.session));
+            let todo_path = path.with_file_name("terax-ai-todos.json");
+            if value.is_null() {
+                let (root, _) = paths(&app)?;
+                if expected.is_some()
+                    || current.is_some()
+                    || !read_manifest(&root, scope.session)?
+                        .is_some_and(|manifest| manifest.deleted)
+                {
+                    return Err("todo_delete_requires_committed_session_removal".into());
+                }
+                return state.todos.delete(&todo_path, &scope);
+            }
+            let expected: todo_ledger::Expected =
+                serde_json::from_value(expected.ok_or("todo_expected_owner_missing")?)
+                    .map_err(|_| "todo_expected_owner_invalid")?;
+            todo_ledger::guard_owner(current.ok_or("todo_session_missing")?, &scope, &expected)?;
+            return state.todos.compare(&todo_path, &scope, &expected, value);
+        }
         let _metadata = if key == "sessions" {
             Some(state.metadata.lock().map_err(|e| e.to_string())?)
         } else {

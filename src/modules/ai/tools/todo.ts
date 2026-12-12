@@ -76,7 +76,13 @@ export function buildTodoTools(ctx: ToolContext) {
 
         const planError = await useTodosStore
           .getState()
-          .reconcilePlan(sessionId, normalized, ownerCurrent, captured.mission);
+          .reconcilePlan(sessionId, normalized, ownerCurrent, captured.mission,
+            captured.run === undefined ? undefined : {
+              runStartedAt: captured.run,
+              executionGeneration: captured.generation,
+              agentId: captured.agent,
+              workspaceId: captured.workspace ?? null,
+            });
         if (planError) return { error: planError };
 
         return {

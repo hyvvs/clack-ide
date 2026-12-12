@@ -17,7 +17,7 @@ struct Mission {
     run_starts: Vec<u64>,
 }
 
-fn uuid_identity(id: &str) -> bool {
+pub(super) fn uuid_identity(id: &str) -> bool {
     id.len() == 36
         && id.bytes().enumerate().all(|(index, byte)| {
             if matches!(index, 8 | 13 | 18 | 23) {

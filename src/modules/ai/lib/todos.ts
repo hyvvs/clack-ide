@@ -1,4 +1,4 @@
-import { LazyStore } from "@tauri-apps/plugin-store";
+import { invoke } from "@tauri-apps/api/core";
 
 export type TodoStatus =
   | "pending"
@@ -99,73 +99,58 @@ export type TodoTerminalState =
   | "interrupted"
   | "failed";
 
-const STORE_PATH = "terax-ai-todos.json";
 const todosKey = (sessionId: string, missionId?: string) =>
   missionId ? `mission-todos:${sessionId}:${missionId}` : `todos:${sessionId}`;
 
-// All accepted mission publications already await explicit save(). A delayed
-// plugin autosave could instead commit a tentative or rejected cache mutation.
-const store = new LazyStore(STORE_PATH, { defaults: {}, autoSave: false });
-let storeOperations: Promise<void> = Promise.resolve();
-let cacheUncertain = false;
+export type TodoWriteOwner = {
+  runStartedAt: number;
+  executionGeneration?: number;
+  agentId: string;
+  workspaceId: string | null;
+};
 
-function withTodoStore<T>(operation: () => Promise<T>): Promise<T> {
-  // The higher-level writer serializes mission reconciliation; this boundary
-  // also protects direct native-store reads from observing tentative cache data.
-  const result = storeOperations.then(() => {
-    if (cacheUncertain)
-      throw new Error("todo-store-cache-uncertain: native cache restoration failed");
-    return operation();
-  });
-  storeOperations = result.then(() => undefined, () => undefined);
-  return result;
-}
-
-async function commitTodoValue(key: string, value: Todo[] | undefined): Promise<void> {
-  const previous = await store.get<unknown>(key);
-  try {
-    if (value === undefined) await store.delete(key);
-    else await store.set(key, value);
-    await store.save();
-  } catch (error) {
-    // The native plugin's cache is shared across every session. A rejected
-    // mutation must not leak into a later successful whole-file save.
-    try {
-      if (previous === undefined) await store.delete(key);
-      else await store.set(key, previous);
-    } catch {
-      // No subsequent read or write may trust a cache we could not restore.
-      cacheUncertain = true;
-      throw new Error("todo-store-cache-uncertain: native cache restoration failed");
-    }
-    throw error;
-  }
-}
+// Authority belongs to the exact snapshot the caller reconciled, not the
+// most recent observational load of a session or mission.
+const predecessors = new WeakMap<Todo[], { key: string; revision: number; bytes: string }>();
 
 export async function loadTodos(sessionId: string, missionId?: string): Promise<Todo[]> {
-  return withTodoStore(async () => {
-    const value = await store.get<unknown>(todosKey(sessionId, missionId));
-    if (value === null || value === undefined) return [];
-    if (!validStoredTodos(value, sessionId, missionId))
-      throw new Error("todo-ledger-corrupt: persisted mission obligations require review");
-    return value;
-  });
+  const key = todosKey(sessionId, missionId);
+  const source = await invoke<{ revision: number; todos: unknown }>("conversation_session_get", { key });
+  if (!source || !Number.isSafeInteger(source.revision) || source.revision < 0 ||
+      !validStoredTodos(source.todos, sessionId, missionId))
+    throw new Error("todo-ledger-corrupt: persisted mission obligations require review");
+  predecessors.set(source.todos, { key, revision: source.revision, bytes: JSON.stringify(source.todos) });
+  return source.todos;
 }
 
 export async function saveTodos(
   sessionId: string,
   todos: Todo[],
   missionId?: string,
+  previous?: Todo[],
+  owner?: TodoWriteOwner,
 ): Promise<void> {
   if (!validStoredTodos(todos, sessionId, missionId))
     throw new Error("todo-ledger-invalid: refusing a corrupt mission snapshot");
-  await withTodoStore(() => commitTodoValue(todosKey(sessionId, missionId), todos));
+  const key = todosKey(sessionId, missionId);
+  const base = previous && predecessors.get(previous);
+  if (!base || base.key !== key || base.bytes !== JSON.stringify(previous))
+    throw new Error("todo-ledger-predecessor-missing: reload the actual accepted snapshot");
+  if (!owner || !Number.isSafeInteger(owner.runStartedAt) || owner.runStartedAt < 1 ||
+      (missionId !== undefined && (!Number.isSafeInteger(owner.executionGeneration) ||
+        (owner.executionGeneration ?? 0) < 1)))
+    throw new Error("todo-execution-owner-missing");
+  const value = structuredClone(todos);
+  const bytes = JSON.stringify(value);
+  await invoke("conversation_source_set", {
+    key, value, expected: { revision: base.revision, ...owner },
+  });
+  predecessors.set(todos, { key, revision: base.revision + 1, bytes });
 }
 
 export async function deleteTodos(sessionId: string, missionId?: string): Promise<void> {
-  // Deletion is a durable mission-state transition too. Without save(), an
-  // app restart can restore a plan that the UI already told the user was gone.
-  await withTodoStore(() => commitTodoValue(todosKey(sessionId, missionId), undefined));
+  // The native source owner requires committed session removal and tombstone.
+  await invoke("conversation_source_set", { key: todosKey(sessionId, missionId), value: null });
 }
 
 export function newTodoId(): string {

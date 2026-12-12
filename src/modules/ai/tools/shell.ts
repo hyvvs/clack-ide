@@ -141,7 +141,7 @@ export function buildShellTools(ctx: ToolContext) {
           try {
             return (await useTodosStore
               .getState()
-              .recordNativeCheck(sid, verify_todo_id, receipt, ownerCurrent))
+              .recordNativeCheck(sid, verify_todo_id, receipt, ownerCurrent, agentId))
               ? receipt.id
               : null;
           } catch {

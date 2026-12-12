@@ -1,124 +1,166 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const nativeStore = vi.hoisted(() => ({
-  durable: new Map<string, unknown>(),
-  cache: new Map<string, unknown>(),
-  saveCount: 0,
-  failSave: false,
-  failRestore: false,
-  failMutation: false,
-  pendingSave: null as Promise<void> | null,
-  options: {} as { autoSave?: boolean | number },
+  durable: new Map<string, { revision: number; todos: unknown }>(),
+  writes: 0,
+  failWrite: false,
+  failAfterReplace: false,
+  unavailable: false,
+  pendingWrite: null as Promise<void> | null,
+  tail: Promise.resolve() as Promise<unknown>,
 }));
 
-vi.mock("@tauri-apps/plugin-store", () => ({
-  LazyStore: class {
-    constructor(_path: string, options: { autoSave?: boolean | number }) {
-      nativeStore.options = options;
-    }
-    async get(key: string) { return structuredClone(nativeStore.cache.get(key)); }
-    async set(key: string, value: unknown) {
-      if (nativeStore.failMutation) throw new Error("injected native cache mutation failure");
-      nativeStore.cache.set(key, structuredClone(value));
-    }
-    async delete(key: string) {
-      if (nativeStore.failMutation) throw new Error("injected native cache mutation failure");
-      nativeStore.cache.delete(key);
-    }
-    async save() {
-      nativeStore.saveCount++;
-      await nativeStore.pendingSave;
-      if (nativeStore.failSave) {
-        nativeStore.failMutation = nativeStore.failRestore;
-        throw new Error("injected native store.save failure");
+// Simulate the native IPC boundary, not the old mutable plugin cache.
+// Real atomic-write, failure recovery and competing-owner tests live in Rust.
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: vi.fn((command: string, args: {
+    key: string; value?: unknown; expected?: { revision: number };
+  }) => {
+    const operation = nativeStore.tail.then(async () => {
+      if (nativeStore.unavailable) throw new Error("native reconciliation unavailable");
+      if (command === "conversation_session_get") {
+        return structuredClone(nativeStore.durable.get(args.key) ?? { revision: 0, todos: [] });
       }
-      nativeStore.durable = new Map([...nativeStore.cache].map(([key, value]) => [key, structuredClone(value)]));
-    }
-  },
+      if (command !== "conversation_source_set") throw new Error("unexpected IPC");
+      nativeStore.writes++;
+      await nativeStore.pendingWrite;
+      if (nativeStore.failWrite) throw new Error("native persistence failure");
+      if (args.value === null) {
+        nativeStore.durable.delete(args.key);
+      } else {
+        const revision = nativeStore.durable.get(args.key)?.revision ?? 0;
+        if (args.expected?.revision !== revision) throw new Error("todo_ledger_stale");
+        nativeStore.durable.set(args.key, {
+          revision: revision + 1, todos: structuredClone(args.value),
+        });
+      }
+      if (nativeStore.failAfterReplace) throw new Error("native post-replace failure");
+    });
+    nativeStore.tail = operation.catch(() => undefined);
+    return operation;
+  }),
 }));
 
+import { invoke } from "@tauri-apps/api/core";
 import { deleteTodos, loadTodos, saveTodos, type Todo } from "./todos";
 
 const sessionId = "durable-session";
 const record: Todo = { id: "objective", title: "Preserve the accepted objective", status: "pending" };
-const restart = () => {
-  nativeStore.cache = new Map([...nativeStore.durable].map(([key, value]) => [key, structuredClone(value)]));
-};
+const owner = { runStartedAt: 44, agentId: "agent", workspaceId: "local:/project" };
+const write = async (id: string, todos: Todo[]) =>
+  saveTodos(id, todos, undefined, await loadTodos(id), owner);
 
-beforeEach(() => {
+beforeEach(async () => {
+  await nativeStore.tail;
   nativeStore.durable.clear();
-  nativeStore.cache.clear();
-  nativeStore.saveCount = 0;
-  nativeStore.failSave = false;
-  nativeStore.failRestore = false;
-  nativeStore.failMutation = false;
-  nativeStore.pendingSave = null;
+  nativeStore.writes = 0;
+  nativeStore.failWrite = false;
+  nativeStore.failAfterReplace = false;
+  nativeStore.unavailable = false;
+  nativeStore.pendingWrite = null;
+  vi.clearAllMocks();
 });
 
 describe("AR0 native-backed durable requirement snapshots", () => {
-  it("explicitly persists both accepted plan saves and deletions across native-store restart", async () => {
-    expect(nativeStore.options.autoSave).toBe(false);
-    await saveTodos(sessionId, [record]);
-    expect(nativeStore.saveCount).toBe(1);
-    restart();
-    expect(await loadTodos(sessionId)).toEqual([record]);
+  it("rejects a stale requirement replacement even after an unrelated observational load", async () => {
+    await write(sessionId, [record]);
+    const stale = await loadTodos(sessionId);
+    const winner: Todo[] = [...stale, { id: "second", title: "Retain concurrent requirement", status: "pending" }];
+    await write(sessionId, winner);
+    expect(await loadTodos(sessionId)).toEqual(winner);
+    await expect(saveTodos(sessionId, [{ ...stale[0], status: "completed" }], undefined, stale, owner))
+      .rejects.toThrow("todo_ledger_stale");
+    expect(await loadTodos(sessionId)).toEqual(winner);
+    expect(invoke).toHaveBeenCalledWith("conversation_source_set", {
+      key: `todos:${sessionId}`,
+      value: [{ ...record, status: "completed" }],
+      expected: { revision: 1, ...owner },
+    });
+  });
 
+  it("requires the actual unmodified predecessor and owner, never a lookalike or another scope", async () => {
+    const previous = await loadTodos(sessionId);
+    await expect(saveTodos(sessionId, [record], undefined, [...previous], owner)).rejects.toThrow("predecessor");
+    await expect(saveTodos("other-session", [record], undefined, previous, owner)).rejects.toThrow("predecessor");
+    await expect(saveTodos(sessionId, [record], undefined, previous)).rejects.toThrow("owner");
+    previous.push(record);
+    await expect(saveTodos(sessionId, [record], undefined, previous, owner)).rejects.toThrow("predecessor");
+    expect(nativeStore.writes).toBe(0);
+  });
+
+  it("uses the acknowledged revision for the next publication and explicitly persists deletion", async () => {
+    const before = await loadTodos(sessionId);
+    const accepted = [record];
+    await saveTodos(sessionId, accepted, undefined, before, owner);
+    const candidate: Todo[] = [{ ...record, status: "completed" }];
+    await saveTodos(sessionId, candidate, undefined, accepted, owner);
+    expect(nativeStore.writes).toBe(2);
+    expect(await loadTodos(sessionId)).toEqual(candidate);
     await deleteTodos(sessionId);
-    expect(nativeStore.saveCount).toBe(2);
-    restart();
+    expect(nativeStore.writes).toBe(3);
     expect(await loadTodos(sessionId)).toEqual([]);
   });
 
+  it("binds a mission-scoped write to the captured execution generation", async () => {
+    const mission = "11111111-1111-4111-8111-111111111111";
+    const previous = await loadTodos(sessionId, mission);
+    await expect(saveTodos(sessionId, [record], mission, previous, owner)).rejects.toThrow("owner");
+    await saveTodos(sessionId, [record], mission, previous, { ...owner, executionGeneration: 3 });
+    expect(invoke).toHaveBeenLastCalledWith("conversation_source_set", {
+      key: `mission-todos:${sessionId}:${mission}`,
+      value: [record],
+      expected: { revision: 0, ...owner, executionGeneration: 3 },
+    });
+  });
+
   it("fails a deletion when the durable native flush failed and preserves the disk snapshot", async () => {
-    await saveTodos(sessionId, [record]);
-    nativeStore.failSave = true;
-    await expect(deleteTodos(sessionId)).rejects.toThrow("store.save failure");
-    restart();
+    await write(sessionId, [record]);
+    nativeStore.failWrite = true;
+    await expect(deleteTodos(sessionId)).rejects.toThrow("native persistence failure");
     expect(await loadTodos(sessionId)).toEqual([record]);
   });
 
   it.each(["save", "delete"] as const)(
     "does not leak a failed %s into a later unrelated session save",
     async (operation) => {
-      await saveTodos(sessionId, [record]);
-      nativeStore.failSave = true;
-      const candidate = [{ ...record, status: "completed" as const }];
-      await expect(operation === "save"
-        ? saveTodos(sessionId, candidate)
-        : deleteTodos(sessionId)).rejects.toThrow("store.save failure");
-      nativeStore.failSave = false;
-      // No restart here: native plugin cache is still live.
+      await write(sessionId, [record]);
+      nativeStore.failWrite = true;
+      const candidate: Todo[] = [{ ...record, status: "completed" }];
+      await expect(operation === "save" ? write(sessionId, candidate) : deleteTodos(sessionId))
+        .rejects.toThrow("native persistence failure");
+      nativeStore.failWrite = false;
       expect(await loadTodos(sessionId)).toEqual([record]);
-      await saveTodos("other-session", [record]);
-      restart();
+      await write("other-session", [record]);
       expect(await loadTodos(sessionId)).toEqual([record]);
       expect(await loadTodos("other-session")).toEqual([record]);
     },
   );
 
   it("does not commit a rejected first creation through a different session", async () => {
-    nativeStore.failSave = true;
-    await expect(saveTodos(sessionId, [record])).rejects.toThrow("store.save failure");
-    nativeStore.failSave = false;
-    await saveTodos("other-session", [record]);
-    restart();
+    nativeStore.failWrite = true;
+    await expect(write(sessionId, [record])).rejects.toThrow("native persistence failure");
+    nativeStore.failWrite = false;
+    await write("other-session", [record]);
     expect(await loadTodos(sessionId)).toEqual([]);
     expect(await loadTodos("other-session")).toEqual([record]);
   });
 
-  it("does not expose a tentative native cache mutation to a concurrent load", async () => {
-    await saveTodos(sessionId, [record]);
+  it("does not acknowledge or expose a tentative publication to a concurrent load", async () => {
+    await write(sessionId, [record]);
     let release = () => {};
-    nativeStore.pendingSave = new Promise<void>((resolve) => { release = resolve; });
-    const candidate = [{ ...record, status: "completed" as const }];
-    const saving = saveTodos(sessionId, candidate);
-    let read = false;
+    nativeStore.pendingWrite = new Promise<void>((resolve) => { release = resolve; });
+    const candidate: Todo[] = [{ ...record, status: "completed" }];
+    let acknowledged = false;
+    const saving = write(sessionId, candidate).then(() => { acknowledged = true; });
+    let observed = false;
     let loading: Promise<Todo[]> | undefined;
     try {
-      await vi.waitFor(() => expect(nativeStore.saveCount).toBe(2));
-      loading = loadTodos(sessionId).then((value) => { read = true; return value; });
+      await vi.waitFor(() => expect(nativeStore.writes).toBe(2));
+      loading = loadTodos(sessionId).then((value) => { observed = true; return value; });
       await new Promise((resolve) => setTimeout(resolve, 0));
-      expect(read).toBe(false);
+      expect(acknowledged).toBe(false);
+      expect(observed).toBe(false);
+      expect(nativeStore.durable.get(`todos:${sessionId}`)?.todos).toEqual([record]);
     } finally {
       release();
       await saving;
@@ -127,35 +169,36 @@ describe("AR0 native-backed durable requirement snapshots", () => {
     expect(await loading).toEqual(candidate);
   });
 
-  it("rejects corrupted persisted mission requirements without erasing their original bytes", async () => {
+  it("rejects corrupted persisted mission requirements without erasing original bytes", async () => {
     const key = `todos:${sessionId}`;
     for (const forged of [
       { ...record, status: "approved-by-model" },
       { ...record, id: "" },
       { ...record, nativeChecks: [{ id: "forgery", sessionId: "another-session", status: "passed" }] },
     ]) {
-      nativeStore.cache.set(key, [forged]);
+      nativeStore.durable.set(key, { revision: 1, todos: [forged] });
       await expect(loadTodos(sessionId)).rejects.toThrow("todo-ledger-corrupt");
-      expect(nativeStore.cache.get(key)).toEqual([forged]);
+      expect(nativeStore.durable.get(key)?.todos).toEqual([forged]);
     }
     await expect(saveTodos(sessionId, [
       { ...record, nativeChecks: [{ id: "forgery", sessionId: "another-session" } as never] },
     ])).rejects.toThrow("todo-ledger-invalid");
   });
 
-  it("fails closed across sessions if native cache restoration itself fails", async () => {
-    // Isolate the permanently poisoned store instance from other fixtures.
-    vi.resetModules();
-    const isolated = await import("./todos");
-    await isolated.saveTodos(sessionId, [record]);
-    nativeStore.failSave = true;
-    nativeStore.failRestore = true;
-    await expect(isolated.deleteTodos(sessionId)).rejects.toThrow("todo-store-cache-uncertain");
-    nativeStore.failSave = false;
-    nativeStore.failMutation = false;
-    await expect(isolated.loadTodos(sessionId)).rejects.toThrow("todo-store-cache-uncertain");
-    await expect(isolated.saveTodos("other-session", [record])).rejects.toThrow("todo-store-cache-uncertain");
-    expect(nativeStore.saveCount).toBe(2);
-    expect(nativeStore.durable.get(`todos:${sessionId}`)).toEqual([record]);
+  it("never advances caller authority on an unacknowledged replacement or failed reconciliation", async () => {
+    const base = await loadTodos(sessionId);
+    const candidate = [record];
+    nativeStore.failAfterReplace = true;
+    await expect(saveTodos(sessionId, candidate, undefined, base, owner)).rejects.toThrow("post-replace");
+    nativeStore.failAfterReplace = false;
+    nativeStore.unavailable = true;
+    await expect(loadTodos(sessionId)).rejects.toThrow("reconciliation unavailable");
+    await expect(loadTodos("other-session")).rejects.toThrow("reconciliation unavailable");
+    nativeStore.unavailable = false;
+    await expect(saveTodos(sessionId, candidate, undefined, candidate, owner)).rejects.toThrow("predecessor");
+    await expect(saveTodos(sessionId, candidate, undefined, base, owner)).rejects.toThrow("todo_ledger_stale");
+    const recovered = await loadTodos(sessionId);
+    expect(recovered).toEqual(candidate);
+    await saveTodos(sessionId, candidate, undefined, recovered, owner);
   });
 });

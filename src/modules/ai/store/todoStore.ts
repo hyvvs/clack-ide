@@ -5,6 +5,7 @@ import {
   saveTodos as persistSave,
   reconcileTodos,
   type Todo,
+  type TodoWriteOwner,
 } from "@/modules/ai/lib/todos";
 import { create } from "zustand";
 
@@ -15,20 +16,20 @@ type TodosState = {
   hydrate: (sessionId: string) => Promise<void>;
   restoreMissionScopes: (scopes: Record<string, string | undefined>) => void;
   setTodos: (sessionId: string, todos: Todo[]) => void;
-  reconcilePlan: (sessionId: string, todos: Todo[], ownerCurrent?: () => boolean, missionId?: string) => Promise<string | null>;
+  reconcilePlan: (sessionId: string, todos: Todo[], ownerCurrent?: () => boolean, missionId?: string, owner?: TodoWriteOwner) => Promise<string | null>;
   recordNativeCheck: (
     sessionId: string,
     todoId: string,
     receipt: NativeTodoCheck,
     ownerCurrent: () => boolean,
+    agentId?: string,
   ) => Promise<boolean>;
   prepareMission: (sessionId: string, missionId: string, ownerCurrent: () => boolean) => Promise<void>;
   clearSession: (sessionId: string, missionIds?: string[]) => Promise<void>;
 };
 
-// Every mission shares one underlying LazyStore file. Per-session queues alone
-// can interleave store.set/delete/save across sessions and publish a stale
-// whole-file snapshot. One writer chain serializes that existing native store.
+// Serialize local reconciliation and its acknowledgement. The native file
+// owner independently enforces durable CAS across renderers.
 let durableWriter: Promise<void> = Promise.resolve();
 const persistenceFailures = new Map<string, unknown>();
 
@@ -107,6 +108,7 @@ export const useTodosStore = create<TodosState>((set, get) => ({
 
   setTodos(sessionId, todos) {
     const missionId = get().missionBySession[sessionId];
+    const previous = get().bySession[sessionId];
     set((state) => {
       const nextHydrated = new Set(state.hydrated);
       nextHydrated.add(sessionId);
@@ -115,9 +117,11 @@ export const useTodosStore = create<TodosState>((set, get) => ({
         hydrated: nextHydrated,
       };
     });
-    void queuePersistence(sessionId, () => missionId ? persistSave(sessionId, todos, missionId) : persistSave(sessionId, todos));
+    // Historical synchronous fixture/view API has no native execution grant.
+    // It cannot authorize a production Todo replacement.
+    void queuePersistence(sessionId, () => persistSave(sessionId, todos, missionId, previous));
   },
-  async reconcilePlan(sessionId, todos, ownerCurrent = () => true, expectedMission) {
+  async reconcilePlan(sessionId, todos, ownerCurrent = () => true, expectedMission, owner) {
     if (!ownerCurrent()) return "todo-run-owner-stale";
     const missionId = get().missionBySession[sessionId];
     if (missionId !== expectedMission) return "todo-mission-owner-stale";
@@ -136,8 +140,7 @@ export const useTodosStore = create<TodosState>((set, get) => ({
         } catch (error) {
           return String(error);
         }
-        if (missionId) await persistSave(sessionId, next, missionId);
-        else await persistSave(sessionId, next);
+        await persistSave(sessionId, next, missionId, previous, owner);
         if (!currentScope() || get().bySession[sessionId] !== previous)
           return "todo-run-owner-stale";
         set((state) => {
@@ -155,7 +158,7 @@ export const useTodosStore = create<TodosState>((set, get) => ({
       return "todo-durable-commit-failed: requirement was not acknowledged";
     }
   },
-  async recordNativeCheck(sessionId, todoId, receipt, ownerCurrent) {
+  async recordNativeCheck(sessionId, todoId, receipt, ownerCurrent, agentId) {
     const missionId = get().missionBySession[sessionId];
     const currentScope = () => ownerCurrent() && get().missionBySession[sessionId] === missionId;
     try {
@@ -178,8 +181,12 @@ export const useTodosStore = create<TodosState>((set, get) => ({
           return "todo-check-retention-bound";
         // A receipt ID is evidence of a committed observation, not an intent
         // to save one. Keep it invisible until the shared writer has saved it.
-        if (missionId) await persistSave(sessionId, next, missionId);
-        else await persistSave(sessionId, next);
+        await persistSave(sessionId, next, missionId, current, agentId ? {
+          runStartedAt: receipt.runStartedAt,
+          executionGeneration: receipt.executionGeneration,
+          agentId,
+          workspaceId: receipt.workspaceId,
+        } : undefined);
         if (!currentScope() || get().bySession[sessionId] !== current)
           return "todo-check-owner-or-requirement-stale";
         set((state) => ({
