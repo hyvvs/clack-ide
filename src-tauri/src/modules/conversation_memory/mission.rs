@@ -351,24 +351,28 @@ pub(super) fn admission_source(
     }
 }
 
+pub(super) fn bound_instruction_ids(meta: &Value) -> Result<Vec<String>> {
+    let Some((mission, history)) = lineage(meta)? else {
+        return Ok(vec![]);
+    };
+    Ok(history
+        .iter()
+        .chain(std::iter::once(&mission))
+        .flat_map(|record| record.instruction_ids.iter().flatten().cloned())
+        .collect())
+}
+
 /// Accepted instructions cannot be removed, duplicated, reordered or edited
 /// by a later full transcript replacement, including a stale renderer write.
 pub(super) fn guard_transcript(meta: &Value, old: &Value, next: &Value) -> Result<()> {
-    let Some((mission, history)) = lineage(meta)? else {
-        return Ok(());
-    };
-    let ids: Vec<_> = history
-        .iter()
-        .chain(std::iter::once(&mission))
-        .flat_map(|record| record.instruction_ids.iter().flatten())
-        .collect();
+    let ids = bound_instruction_ids(meta)?;
     if ids.is_empty() {
         return Ok(());
     }
     let id_set: BTreeSet<_> = ids.iter().map(|id| id.as_str()).collect();
     fn select<'a>(
         messages: &'a Value,
-        ids: &[&String],
+        ids: &[String],
         id_set: &BTreeSet<&str>,
     ) -> Result<Vec<&'a Value>> {
         let messages = messages

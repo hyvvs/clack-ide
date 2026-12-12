@@ -1,4 +1,4 @@
-use super::{atomic_write, mission, validate_session_entries, Result};
+use super::{atomic_write, mission, peer_ledger, validate_session_entries, Result};
 use serde_json::{Map, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -47,6 +47,39 @@ fn next_transcript_revision(
         .checked_add(1)
         .filter(|rev| *rev <= MAX_TRANSCRIPT_REVISION)
         .ok_or_else(|| "transcript_revision_exhausted".into())
+}
+
+struct PeerParts<'a> {
+    revision: u64,
+    tasks: &'a [Value],
+    witnesses: Option<&'a Map<String, Value>>,
+}
+
+fn peer_parts(cache: &Map<String, Value>) -> Result<PeerParts<'_>> {
+    let revision = match cache.get("revision") {
+        None => 0,
+        Some(value) => value
+            .as_u64()
+            .filter(|value| *value < MAX_TRANSCRIPT_REVISION)
+            .ok_or("peer_revision_invalid")?,
+    };
+    let tasks = match cache.get("tasks") {
+        None => &[][..],
+        Some(tasks) => tasks.as_array().ok_or("peer_tasks_invalid")?.as_slice(),
+    };
+    let witnesses = cache
+        .get("resultWitnesses")
+        .map(|value| {
+            value
+                .as_object()
+                .ok_or("peer_result_witnesses_invalid".to_owned())
+        })
+        .transpose()?;
+    Ok(PeerParts {
+        revision,
+        tasks,
+        witnesses,
+    })
 }
 
 /// One native process owns the session profile for its lifetime. Lock a
@@ -135,28 +168,42 @@ impl SessionFile {
     }
 
     pub(super) fn revisioned(&self, path: &Path) -> Result<Value> {
-        self.with_cache(path, |cache| {
-            let revision = match cache.get("revision") {
-                None => 0,
-                Some(value) => value
-                    .as_u64()
-                    .filter(|value| *value < 9_007_199_254_740_991)
-                    .ok_or("peer_revision_invalid")?,
-            };
-            if cache.get("tasks").is_some_and(|tasks| !tasks.is_array()) {
-                return Err("peer_tasks_invalid".into());
+        self.inspect_peer_tasks(path, |revision, tasks, witnesses| {
+            let mut snapshot = serde_json::json!({"revision": revision, "tasks": tasks});
+            if let Some(witnesses) = witnesses {
+                snapshot["resultWitnesses"] = Value::Object(witnesses.clone());
             }
-            Ok(serde_json::json!({
-                "revision": revision,
-                "tasks": cache.get("tasks").cloned().unwrap_or(serde_json::json!([]))
-            }))
+            Ok(snapshot)
         })
     }
 
+    pub(super) fn inspect_peer_tasks<T>(
+        &self,
+        path: &Path,
+        inspect: impl FnOnce(u64, &[Value], Option<&Map<String, Value>>) -> Result<T>,
+    ) -> Result<T> {
+        self.with_cache(path, |cache| {
+            let parts = peer_parts(cache)?;
+            inspect(parts.revision, parts.tasks, parts.witnesses)
+        })
+    }
+
+    #[cfg(test)]
     pub(super) fn compare_tasks(&self, path: &Path, expected: u64, tasks: Value) -> Result<u64> {
         self.compare_tasks_with(path, expected, tasks, atomic_write)
     }
 
+    pub(super) fn compare_tasks_and_witnesses(
+        &self,
+        path: &Path,
+        expected: u64,
+        tasks: Value,
+        witnesses: Map<String, Value>,
+    ) -> Result<u64> {
+        self.compare_tasks_and_witnesses_with(path, expected, tasks, witnesses, atomic_write)
+    }
+
+    #[cfg(test)]
     fn compare_tasks_with(
         &self,
         path: &Path,
@@ -164,19 +211,25 @@ impl SessionFile {
         tasks: Value,
         persist: impl FnOnce(&Path, &[u8]) -> Result<()>,
     ) -> Result<u64> {
+        self.compare_tasks_and_witnesses_with(path, expected, tasks, Map::new(), persist)
+    }
+
+    fn compare_tasks_and_witnesses_with(
+        &self,
+        path: &Path,
+        expected: u64,
+        tasks: Value,
+        witnesses: Map<String, Value>,
+        persist: impl FnOnce(&Path, &[u8]) -> Result<()>,
+    ) -> Result<u64> {
         let mut cache = self.0.lock().map_err(|e| e.to_string())?;
         if cache.is_none() {
             *cache = Some(Self::read_file(path)?);
         }
         let current = cache.as_ref().ok_or("session_store_unavailable")?;
-        let revision = match current.get("revision") {
-            None => 0,
-            Some(value) => value
-                .as_u64()
-                .filter(|value| *value < 9_007_199_254_740_991)
-                .ok_or("peer_revision_invalid")?,
-        };
-        if current.get("tasks").is_some_and(|tasks| !tasks.is_array()) || !tasks.is_array() {
+        let parts = peer_parts(current)?;
+        let revision = parts.revision;
+        if !tasks.is_array() {
             return Err("peer_tasks_invalid".into());
         }
         if revision != expected {
@@ -184,6 +237,15 @@ impl SessionFile {
         }
         let next_revision = revision.checked_add(1).ok_or("peer_revision_exhausted")?;
         let mut next = current.clone();
+        let mut retained = parts.witnesses.cloned().unwrap_or_default();
+        for (id, witness) in witnesses {
+            if retained.insert(id, witness).is_some() {
+                return Err("peer_result_witness_already_committed".into());
+            }
+        }
+        if !retained.is_empty() {
+            next.insert("resultWitnesses".into(), Value::Object(retained));
+        }
         next.insert("tasks".into(), tasks);
         next.insert("revision".into(), next_revision.into());
         let bytes = serde_json::to_vec(&next).map_err(|e| e.to_string())?;
@@ -232,6 +294,7 @@ impl SessionFile {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn compare_transcript(
         &self,
         path: &Path,
@@ -242,12 +305,36 @@ impl SessionFile {
         self.compare_transcript_with(path, id, expected, next, atomic_write)
     }
 
+    pub(super) fn compare_transcript_with_evidence(
+        &self,
+        path: &Path,
+        id: &str,
+        expected: &TranscriptExpected,
+        next: Value,
+        sources: &[peer_ledger::ResultSource],
+    ) -> Result<()> {
+        self.compare_transcript_and_evidence_with(path, id, expected, next, sources, atomic_write)
+    }
+
+    #[cfg(test)]
     fn compare_transcript_with(
         &self,
         path: &Path,
         id: &str,
         expected: &TranscriptExpected,
         next: Value,
+        persist: impl FnOnce(&Path, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        self.compare_transcript_and_evidence_with(path, id, expected, next, &[], persist)
+    }
+
+    fn compare_transcript_and_evidence_with(
+        &self,
+        path: &Path,
+        id: &str,
+        expected: &TranscriptExpected,
+        next: Value,
+        sources: &[peer_ledger::ResultSource],
         persist: impl FnOnce(&Path, &[u8]) -> Result<()>,
     ) -> Result<()> {
         let mut cache = self.0.lock().map_err(|e| e.to_string())?;
@@ -276,6 +363,13 @@ impl SessionFile {
         }
         let key = format!("messages:{id}");
         mission::guard_transcript(meta, current.get(&key).unwrap_or(&Value::Null), &next)?;
+        peer_ledger::guard_result_sources(
+            meta,
+            current.get(&key).unwrap_or(&Value::Null),
+            &next,
+            sources,
+            revision - 1,
+        )?;
         let mut candidate = current.clone();
         candidate.insert(key, next);
         candidate.insert(format!("transcript-revision:{id}"), revision.into());
@@ -946,6 +1040,56 @@ mod tests {
         let reopened = SessionFile::default();
         assert_eq!(reopened.get(&path, "legacy").unwrap(), Some(json!("keep")));
         assert_eq!(reopened.revisioned(&path).unwrap()["revision"], 1);
+    }
+
+    #[test]
+    fn peer_result_witness_and_completion_share_the_atomic_replacement() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("peers.json");
+        let store = SessionFile::default();
+        let tasks = json!([{"id":"task","status":"completed"}]);
+        let witness = Map::from_iter([(
+            "task".into(),
+            json!({"transcriptRevision":7,"responseDigest":"digest"}),
+        )]);
+        store
+            .compare_tasks(&path, 0, json!([{"id":"task","status":"running"}]))
+            .unwrap();
+        let before = store.revisioned(&path).unwrap();
+        assert!(store
+            .compare_tasks_and_witnesses_with(&path, 1, tasks.clone(), witness.clone(), |_, _| Err(
+                "disk full".into()
+            ))
+            .is_err());
+        assert_eq!(store.revisioned(&path).unwrap(), before);
+        assert_eq!(SessionFile::default().revisioned(&path).unwrap(), before);
+        assert!(store
+            .compare_tasks_and_witnesses_with(
+                &path,
+                1,
+                tasks.clone(),
+                witness.clone(),
+                |path, bytes| {
+                    atomic_write(path, bytes)?;
+                    Err("post-replace barrier failed".into())
+                }
+            )
+            .is_err());
+        let after = SessionFile::default().revisioned(&path).unwrap();
+        assert_eq!(after["revision"], 2);
+        assert_eq!(after["tasks"], tasks);
+        assert_eq!(after["resultWitnesses"], Value::Object(witness.clone()));
+        assert!(store
+            .compare_tasks_and_witnesses(&path, 1, tasks.clone(), witness.clone())
+            .is_err());
+        assert!(store
+            .compare_tasks_and_witnesses(&path, 2, tasks.clone(), witness)
+            .is_err());
+        store.compare_tasks(&path, 2, tasks).unwrap();
+        assert_eq!(
+            SessionFile::default().revisioned(&path).unwrap()["resultWitnesses"],
+            after["resultWitnesses"]
+        );
     }
 
     #[test]

@@ -2,7 +2,7 @@
 use super::{
     mission, reconcile_session_startup, session_path, validate_session_entries, MemoryState, Result,
 };
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use tauri::{Emitter, Manager};
@@ -125,13 +125,218 @@ fn guard_source_provenance(sessions: &[Value], old: &[Value], next: &[Value]) ->
 
 // Admission and completion hold both metadata and the target transcript owner.
 // Historical completed records remain readable without invented provenance.
+fn message_digest(message: &Value) -> Result<String> {
+    let mut canonical = message.clone();
+    canonical.sort_all_objects();
+    super::hash(&canonical)
+}
+
+fn assistant_summary(message: &Value) -> Option<String> {
+    if message["role"] != "assistant" {
+        return None;
+    }
+    let text = message["parts"]
+        .as_array()?
+        .iter()
+        .filter(|part| part["type"] == "text")
+        .filter_map(|part| part["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text =
+        text.trim_matches(|c: char| (c.is_whitespace() && c != '\u{0085}') || c == '\u{feff}');
+    if text.is_empty() {
+        return None;
+    }
+    let mut units: Vec<_> = text.encode_utf16().take(40_000).collect();
+    if units
+        .last()
+        .is_some_and(|unit| (0xd800..=0xdbff).contains(unit))
+    {
+        units.pop();
+    }
+    Some(String::from_utf16_lossy(&units))
+}
+
+// Only the small set of relevant evidence references is copied from the peer
+// ledger on each transcript write, never its entire artifact payload.
+pub(super) struct ResultSource {
+    handoff_id: String,
+    response_id: Option<String>,
+    summary: String,
+    witness: Option<Value>,
+}
+
+fn collect_result_sources(
+    tasks: &[Value],
+    witnesses: Option<&Map<String, Value>>,
+    target_id: &str,
+) -> Result<Vec<ResultSource>> {
+    let mut sources = Vec::new();
+    for task in tasks.iter().filter(|task| {
+        task["targetSessionId"].as_str() == Some(target_id)
+            && task["status"] == "completed"
+            && task.get("targetExecution").is_some()
+    }) {
+        let task_id = task["id"].as_str().ok_or("peer_invalid_identity")?;
+        let handoff_id = format!("peer-handoff:{task_id}");
+        let result = &task["result"];
+        let response_id = match result.get("responseMessageId") {
+            Some(Value::Null) => None,
+            Some(Value::String(id)) if !id.is_empty() => Some(id.clone()),
+            _ => return Err("peer_result_source_invalid".into()),
+        };
+        let summary = result["summary"]
+            .as_str()
+            .ok_or("peer_result_source_invalid")?
+            .to_owned();
+        let witness = witnesses.and_then(|witnesses| witnesses.get(task_id));
+        if let Some(witness) = witness {
+            if witness["targetSessionId"] != task["targetSessionId"]
+                || witness["targetExecution"] != task["targetExecution"]
+                || witness["handoffMessageId"].as_str() != Some(handoff_id.as_str())
+                || witness["responseMessageId"] != result["responseMessageId"]
+                || !witness["transcriptRevision"]
+                    .as_u64()
+                    .is_some_and(|revision| revision > 0 && revision <= 9_007_199_254_740_991)
+                || !witness["handoffDigest"]
+                    .as_str()
+                    .is_some_and(super::valid_hash)
+                || match &response_id {
+                    Some(_) => !witness["responseDigest"]
+                        .as_str()
+                        .is_some_and(super::valid_hash),
+                    None => !witness.get("responseDigest").is_some_and(Value::is_null),
+                }
+            {
+                return Err("peer_result_witness_invalid".into());
+            }
+        }
+        sources.push(ResultSource {
+            handoff_id,
+            response_id,
+            summary,
+            witness: witness.cloned(),
+        });
+    }
+    if let Some(witnesses) = witnesses {
+        // A receipt cannot silently outlive its protected task record.
+        for (task_id, witness) in witnesses {
+            if witness["targetSessionId"].as_str() == Some(target_id)
+                && !tasks.iter().any(|task| {
+                    task["id"].as_str() == Some(task_id.as_str())
+                        && task["targetSessionId"].as_str() == Some(target_id)
+                        && task["status"] == "completed"
+                        && task.get("targetExecution").is_some()
+                })
+            {
+                return Err("peer_result_witness_orphaned".into());
+            }
+        }
+    }
+    Ok(sources)
+}
+
+pub(super) fn result_sources(app: &tauri::AppHandle, target_id: &str) -> Result<Vec<ResultSource>> {
+    app.state::<MemoryState>()
+        .peers
+        .inspect_peer_tasks(&path(app)?, |_, tasks, witnesses| {
+            collect_result_sources(tasks, witnesses, target_id)
+        })
+}
+
+pub(super) fn guard_result_sources(
+    meta: &Value,
+    old: &Value,
+    next: &Value,
+    sources: &[ResultSource],
+    current_revision: u64,
+) -> Result<()> {
+    if sources.is_empty() {
+        return Ok(());
+    }
+    let instructions = mission::bound_instruction_ids(meta)?;
+    let mut protected: BTreeSet<&str> = instructions.iter().map(String::as_str).collect();
+    for source in sources {
+        if !protected.contains(source.handoff_id.as_str()) {
+            return Err("peer_result_instruction_missing".into());
+        }
+        if let Some(id) = &source.response_id {
+            if !protected.insert(id) {
+                return Err("peer_result_source_duplicate".into());
+            }
+        }
+    }
+    fn select<'a>(messages: &'a Value, protected: &BTreeSet<&str>) -> Result<Vec<&'a Value>> {
+        let selected: Vec<_> = messages
+            .as_array()
+            .ok_or("peer_result_transcript_invalid")?
+            .iter()
+            .filter(|message| {
+                message["id"]
+                    .as_str()
+                    .is_some_and(|id| protected.contains(id))
+            })
+            .collect();
+        let unique: BTreeSet<_> = selected
+            .iter()
+            .filter_map(|message| message["id"].as_str())
+            .collect();
+        if selected.len() != protected.len() || unique != *protected {
+            return Err("peer_result_source_missing_or_duplicate".into());
+        }
+        Ok(selected)
+    }
+    let previous = select(old, &protected)?;
+    if previous != select(next, &protected)? {
+        return Err("peer_result_source_changed".into());
+    }
+    for source in sources {
+        let start = previous
+            .iter()
+            .position(|message| {
+                message["id"].as_str() == Some(source.handoff_id.as_str())
+                    && message["role"] == "user"
+            })
+            .ok_or("peer_result_instruction_missing")?;
+        if let Some(witness) = &source.witness {
+            if witness["transcriptRevision"]
+                .as_u64()
+                .is_none_or(|revision| revision > current_revision)
+                || witness["handoffDigest"].as_str()
+                    != Some(message_digest(previous[start])?.as_str())
+            {
+                return Err("peer_result_instruction_integrity_failed".into());
+            }
+        }
+        if let Some(id) = &source.response_id {
+            // Evidence must remain inside the original admission, not merely
+            // somewhere in a later mission's retained transcript.
+            let response = previous[start + 1..]
+                .iter()
+                .take_while(|message| message["role"] != "user")
+                .find(|message| message["id"].as_str() == Some(id.as_str()))
+                .ok_or("peer_result_source_reordered")?;
+            if assistant_summary(response).as_deref() != Some(source.summary.as_str()) {
+                return Err("peer_result_source_integrity_failed".into());
+            }
+            if let Some(witness) = &source.witness {
+                if witness["responseDigest"].as_str() != Some(message_digest(response)?.as_str()) {
+                    return Err("peer_result_source_integrity_failed".into());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn guard_target_provenance(
     sessions: &[Value],
     old: &[Value],
     next: &[Value],
-    mut read_messages: impl FnMut(&str) -> Result<Value>,
-) -> Result<()> {
+    mut read_transcript: impl FnMut(&str) -> Result<Value>,
+) -> Result<Map<String, Value>> {
     let prior: BTreeMap<_, _> = old.iter().map(|task| (task["id"].as_str(), task)).collect();
+    let mut witnesses = Map::new();
     for task in next {
         let previous = prior.get(&task["id"].as_str()).copied();
         let binding = task.get("targetExecution");
@@ -225,8 +430,12 @@ fn guard_target_provenance(
         {
             return Err("peer_target_result_scope_changed".into());
         }
-        let originals = read_messages(target_id)?;
-        let messages = originals
+        let originals = read_transcript(target_id)?;
+        let source_revision = originals["revision"]
+            .as_u64()
+            .filter(|revision| *revision > 0 && *revision <= 9_007_199_254_740_991)
+            .ok_or("peer_target_transcript_revision_invalid")?;
+        let messages = originals["messages"]
             .as_array()
             .ok_or("peer_target_transcript_missing")?;
         let start = messages
@@ -235,33 +444,23 @@ fn guard_target_provenance(
                 message["id"].as_str() == Some(handoff_id.as_str()) && message["role"] == "user"
             })
             .ok_or("peer_target_instruction_missing")?;
-        let response = messages[start + 1..].iter().rev().find_map(|message| {
-            if message["role"] != "assistant" {
-                return None;
-            }
-            let text = message["parts"]
-                .as_array()?
-                .iter()
-                .filter(|part| part["type"] == "text")
-                .filter_map(|part| part["text"].as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            let text = text
-                .trim_matches(|c: char| (c.is_whitespace() && c != '\u{0085}') || c == '\u{feff}');
-            if text.is_empty() {
-                return None;
-            }
-            let mut units: Vec<_> = text.encode_utf16().take(40_000).collect();
-            if units
-                .last()
-                .is_some_and(|unit| (0xd800..=0xdbff).contains(unit))
-            {
-                units.pop();
-            }
-            Some((message["id"].as_str()?, String::from_utf16_lossy(&units)))
-        });
-        let matches = match response {
-            Some((id, summary)) => {
+        if messages
+            .iter()
+            .filter(|message| message["id"].as_str() == Some(handoff_id.as_str()))
+            .count()
+            != 1
+        {
+            return Err("peer_target_instruction_duplicate".into());
+        }
+        let response = messages[start + 1..]
+            .iter()
+            .rev()
+            .find_map(|message| assistant_summary(message).map(|summary| (message, summary)));
+        let matches = match &response {
+            Some((message, summary)) => {
+                let id = message["id"]
+                    .as_str()
+                    .ok_or("peer_target_result_source_missing")?;
                 result["responseMessageId"].as_str() == Some(id)
                     && result["summary"].as_str() == Some(summary.as_str())
                     && messages
@@ -278,8 +477,20 @@ fn guard_target_provenance(
         if !matches {
             return Err("peer_target_result_source_mismatch".into());
         }
+        witnesses.insert(
+            task_id.into(),
+            serde_json::json!({
+                "targetSessionId": target_id,
+                "targetExecution": binding,
+                "transcriptRevision": source_revision,
+                "handoffMessageId": handoff_id,
+                "handoffDigest": message_digest(&messages[start])?,
+                "responseMessageId": result["responseMessageId"],
+                "responseDigest": response.map(|(message, _)| message_digest(message)).transpose()?,
+            }),
+        );
     }
-    Ok(())
+    Ok(witnesses)
 }
 
 #[cfg(test)]
@@ -336,11 +547,11 @@ mod tests {
     }
 
     fn originals(_: &str) -> Result<Value> {
-        Ok(json!([
+        Ok(json!({"revision": 4, "messages": [
             {"id":"old","role":"assistant","parts":[{"type":"text","text":"Earlier private answer"}]},
             {"id":"peer-handoff:child","role":"user","parts":[{"type":"text","text":"Do the work"}]},
             {"id":"answer","role":"assistant","parts":[{"type":"text","text":"Actual result"}]}
-        ]))
+        ]}))
     }
 
     #[test]
@@ -399,7 +610,13 @@ mod tests {
         let sessions = [target()];
         let old = std::slice::from_ref(&admitted);
         let next = std::slice::from_ref(&result);
-        assert!(guard_target_provenance(&sessions, old, next, originals).is_ok());
+        let witnesses = guard_target_provenance(&sessions, old, next, originals).unwrap();
+        assert_eq!(witnesses["child"]["transcriptRevision"], 4);
+        assert_eq!(witnesses["child"]["responseMessageId"], "answer");
+        assert_eq!(
+            witnesses["child"]["responseDigest"],
+            message_digest(&originals("target").unwrap()["messages"][2]).unwrap()
+        );
         assert!(guard_target_provenance(&sessions, &[target_task()], next, originals).is_err());
         let mut forged = result.clone();
         forged["result"]["responseMessageId"] = json!("old");
@@ -417,7 +634,9 @@ mod tests {
         unfinished["run"]["budget"]["phase"] = json!("hard-limit");
         assert!(guard_target_provenance(&[unfinished], old, next, originals).is_err());
         assert!(
-            guard_target_provenance(&[], next, next, |_| Err("no source needed".into())).is_ok()
+            guard_target_provenance(&[], next, next, |_| Err("no source needed".into()))
+                .unwrap()
+                .is_empty()
         );
         let mut rewritten = result.clone();
         rewritten["result"]["summary"] = json!("Rewritten evidence");
@@ -428,8 +647,8 @@ mod tests {
         );
         assert!(guard_target_provenance(&sessions, old, next, |id| {
             let mut messages = originals(id)?;
-            let duplicate = messages[2].clone();
-            messages.as_array_mut().unwrap().push(duplicate);
+            let duplicate = messages["messages"][2].clone();
+            messages["messages"].as_array_mut().unwrap().push(duplicate);
             Ok(messages)
         })
         .is_err());
@@ -440,12 +659,14 @@ mod tests {
             guard_target_provenance(&sessions, old, std::slice::from_ref(&no_text), originals)
                 .is_err()
         );
-        assert!(guard_target_provenance(&sessions, old, &[no_text], |id| {
+        let no_text_witness = guard_target_provenance(&sessions, old, &[no_text], |id| {
             let mut messages = originals(id)?;
-            messages.as_array_mut().unwrap().pop();
+            messages["messages"].as_array_mut().unwrap().pop();
             Ok(messages)
         })
-        .is_ok());
+        .unwrap();
+        assert!(no_text_witness["child"]["responseDigest"].is_null());
+        assert!(no_text_witness["child"]["responseMessageId"].is_null());
         let mut cancelled = admitted.clone();
         cancelled["status"] = json!("cancelled");
         assert!(guard_target_provenance(
@@ -456,6 +677,190 @@ mod tests {
         )
         .is_ok());
         assert!(guard_target_provenance(&sessions, &[cancelled], old, originals).is_err());
+    }
+
+    #[test]
+    fn accepted_peer_response_cannot_disappear_in_a_later_authorized_transcript() {
+        let snapshot = originals("target").unwrap();
+        let old = snapshot["messages"].clone();
+        let result = target_result();
+        let tasks = std::slice::from_ref(&result);
+        let witnesses =
+            guard_target_provenance(&[target()], &[target_bound()], tasks, originals).unwrap();
+        let sources = collect_result_sources(tasks, Some(&witnesses), "target").unwrap();
+        let mut next = old.clone();
+        next.as_array_mut().unwrap().pop();
+        assert!(guard_result_sources(&target(), &old, &next, &sources, 4).is_err());
+        let mut next = old.clone();
+        next[2]["parts"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":"tool-result","output":"Rewritten evidence"}));
+        assert!(guard_result_sources(&target(), &old, &next, &sources, 4).is_err());
+        assert!(guard_result_sources(&target(), &next, &next, &sources, 4).is_err());
+        let mut next = old.clone();
+        next.as_array_mut().unwrap().swap(1, 2);
+        assert!(guard_result_sources(&target(), &old, &next, &sources, 4).is_err());
+        let mut next = old.clone();
+        next.as_array_mut().unwrap().push(old[2].clone());
+        assert!(guard_result_sources(&target(), &old, &next, &sources, 4).is_err());
+        assert!(guard_result_sources(&target(), &old, &old, &sources, 3).is_err());
+        let mut next = old.clone();
+        next[0]["parts"][0]["text"] = json!("Unrelated history may still change");
+        assert!(guard_result_sources(&target(), &old, &next, &sources, 4).is_ok());
+        let legacy = collect_result_sources(tasks, None, "target").unwrap();
+        assert!(legacy[0].witness.is_none());
+        assert!(guard_result_sources(&target(), &old, &next, &legacy, 4).is_ok());
+        assert!(collect_result_sources(&[], Some(&witnesses), "target").is_err());
+    }
+
+    #[test]
+    fn result_source_survives_reopen_new_mission_and_owned_transcript_cas() {
+        use super::super::session_file::{SessionFile, TranscriptExpected};
+        let directory = tempfile::tempdir().unwrap();
+        let peers = directory.path().join("peers.json");
+        let sessions = directory.path().join("sessions.json");
+        let original = originals("target").unwrap();
+        let task = target_result();
+        let witnesses = guard_target_provenance(
+            &[target()],
+            &[target_bound()],
+            std::slice::from_ref(&task),
+            originals,
+        )
+        .unwrap();
+        let store = SessionFile::default();
+        store
+            .compare_tasks_and_witnesses(&peers, 0, json!([task]), witnesses)
+            .unwrap();
+        let reopened = SessionFile::default();
+        let sources = reopened
+            .inspect_peer_tasks(&peers, |_, tasks, witnesses| {
+                collect_result_sources(tasks, witnesses, "target")
+            })
+            .unwrap();
+        let mut meta = target();
+        meta["missionHistory"] = json!([meta["mission"].clone()]);
+        meta["mission"] = json!({"id":"33333333-3333-4333-8333-333333333333","revision":1,"generation":2,"runStarts":[30],"instructionIds":["new-instruction"]});
+        meta["run"] = json!({"state":"running","missionId":"33333333-3333-4333-8333-333333333333","missionRevision":1,"executionGeneration":2,"startedAt":30});
+        let mut messages = original["messages"].clone();
+        messages.as_array_mut().unwrap().push(json!({"id":"new-instruction","role":"user","parts":[{"type":"text","text":"New mission"}]}));
+        std::fs::write(&sessions, serde_json::to_vec(&json!({"sessions":[meta],"messages:target":messages,"transcript-revision:target":5})).unwrap()).unwrap();
+        let expected: TranscriptExpected = serde_json::from_value(json!({"revision":5,"execution":{"missionId":"33333333-3333-4333-8333-333333333333","missionRevision":1,"executionGeneration":2,"startedAt":30}})).unwrap();
+        let session_store = SessionFile::default();
+        let mut replaced = messages.clone();
+        replaced.as_array_mut().unwrap().swap(2, 3);
+        assert!(session_store
+            .compare_transcript_with_evidence(&sessions, "target", &expected, replaced, &sources)
+            .is_err());
+        assert_eq!(
+            SessionFile::default()
+                .transcript(&sessions, "target")
+                .unwrap()["messages"],
+            messages
+        );
+        let mut appended = messages.clone();
+        appended.as_array_mut().unwrap().push(json!({"id":"new-answer","role":"assistant","parts":[{"type":"text","text":"New result"}]}));
+        session_store
+            .compare_transcript_with_evidence(
+                &sessions,
+                "target",
+                &expected,
+                appended.clone(),
+                &sources,
+            )
+            .unwrap();
+        assert_eq!(
+            SessionFile::default()
+                .transcript(&sessions, "target")
+                .unwrap(),
+            json!({"revision":6,"messages":appended})
+        );
+    }
+
+    #[test]
+    fn result_commit_and_transcript_replacement_cannot_both_win_the_owner_race() {
+        use super::super::session_file::TranscriptExpected;
+        use std::sync::Barrier;
+        for completion_first in [true, false] {
+            let directory = tempfile::tempdir().unwrap();
+            let peers = directory.path().join("peers.json");
+            let sessions = directory.path().join("sessions.json");
+            let state = MemoryState::default();
+            let meta = target();
+            let mut messages = originals("target").unwrap()["messages"].clone();
+            std::fs::write(&sessions, serde_json::to_vec(&json!({"sessions":[meta],"messages:target":messages,"transcript-revision:target":4})).unwrap()).unwrap();
+            state
+                .peers
+                .compare_tasks_and_witnesses(&peers, 0, json!([target_bound()]), Map::new())
+                .unwrap();
+            messages.as_array_mut().unwrap().pop();
+            let expected: TranscriptExpected = serde_json::from_value(
+                json!({"revision":4,"execution":target_bound()["targetExecution"]}),
+            )
+            .unwrap();
+            let complete = || -> Result<()> {
+                let task = target_result();
+                let witnesses = guard_target_provenance(
+                    &[target()],
+                    &[target_bound()],
+                    std::slice::from_ref(&task),
+                    |id| state.sessions.transcript(&sessions, id),
+                )?;
+                state
+                    .peers
+                    .compare_tasks_and_witnesses(&peers, 1, json!([task]), witnesses)?;
+                Ok(())
+            };
+            let replace = || -> Result<()> {
+                let sources = state
+                    .peers
+                    .inspect_peer_tasks(&peers, |_, tasks, witnesses| {
+                        collect_result_sources(tasks, witnesses, "target")
+                    })?;
+                state.sessions.compare_transcript_with_evidence(
+                    &sessions,
+                    "target",
+                    &expected,
+                    messages.clone(),
+                    &sources,
+                )
+            };
+            let owner = state.owner("target").unwrap();
+            let first_guard = owner.lock().unwrap();
+            let ready = Barrier::new(2);
+            std::thread::scope(|scope| {
+                let second = scope.spawn(|| {
+                    let owner = state.owner("target").unwrap();
+                    ready.wait();
+                    let _guard = owner.lock().unwrap();
+                    if completion_first {
+                        replace()
+                    } else {
+                        complete()
+                    }
+                });
+                ready.wait();
+                let first = if completion_first {
+                    complete()
+                } else {
+                    replace()
+                };
+                assert!(first.is_ok());
+                drop(first_guard);
+                assert!(second.join().unwrap().is_err());
+            });
+            let durable = state.peers.revisioned(&peers).unwrap();
+            assert_eq!(
+                durable["tasks"][0]["status"],
+                if completion_first {
+                    "completed"
+                } else {
+                    "running"
+                }
+            );
+            assert_eq!(durable.get("resultWitnesses").is_some(), completion_first);
+        }
     }
 
     #[test]
@@ -560,13 +965,12 @@ pub async fn peer_ledger_commit(app: tauri::AppHandle, expected: u64, tasks: Val
             .map(|lock| lock.lock().map_err(|e| e.to_string()))
             .collect::<Result<Vec<_>>>()?;
         guard_source_provenance(entries, prior, list)?;
-        guard_target_provenance(entries, prior, list, |id| {
-            state
-                .sessions
-                .get(&session_path(&app)?, &format!("messages:{id}"))?
-                .ok_or_else(|| "peer_target_transcript_missing".into())
+        let witnesses = guard_target_provenance(entries, prior, list, |id| {
+            state.sessions.transcript(&session_path(&app)?, id)
         })?;
-        let revision = state.peers.compare_tasks(&peer_path, expected, tasks)?;
+        let revision = state
+            .peers
+            .compare_tasks_and_witnesses(&peer_path, expected, tasks, witnesses)?;
         let _ = app.emit("clack:peer-ledger-changed", revision);
         Ok(revision)
     })

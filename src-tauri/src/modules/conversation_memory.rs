@@ -1723,9 +1723,12 @@ pub async fn conversation_source_set(
             let expected: session_file::TranscriptExpected =
                 serde_json::from_value(expected.ok_or("transcript_expected_missing")?)
                     .map_err(|_| "transcript_expected_invalid")?;
+            // The target owner lock also fences peer-result admission. Read
+            // only its retained evidence references before entering SessionFile.
+            let sources = peer_ledger::result_sources(&app, id)?;
             state
                 .sessions
-                .compare_transcript(&path, id, &expected, value)?;
+                .compare_transcript_with_evidence(&path, id, &expected, value, &sources)?;
         }
         for id in ids {
             if let Ok(originals) = originals(&app, &id) {
