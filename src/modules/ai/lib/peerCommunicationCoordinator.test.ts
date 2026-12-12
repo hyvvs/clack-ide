@@ -28,6 +28,7 @@ import {
 } from "@/modules/ai/store/chatRuntime";
 import { dispatchPeerTask } from "@/modules/ai/lib/peerTaskCoordinator";
 import { chats, useChatStore } from "@/modules/ai/store/chatStore";
+import { admitPeerExecutionFixture } from "@/test/peerExecutionFixture";
 import { usePeerTaskStore } from "@/modules/ai/store/peerTaskStore";
 import {
   savePeerTasks,
@@ -175,7 +176,8 @@ beforeEach(() => {
         });
         expect(text).toContain("Use API v2.");
         peerWaitingSessions.delete(id);
-        chats.set(id, chat("Implemented API v2."));
+        const target = chats.get(id)!;
+        target.messages = [...target.messages, ...chat("Implemented API v2.").messages];
         useChatStore.getState().recordRunBatch(id, { steps: 1, hitSoftLimit: false, finishReason: "stop" });
       }
     },
@@ -196,24 +198,8 @@ it("integrates dispatch, child question, durable source receipt, reply and origi
       session.id === "target" ? { ...session, run: undefined } : session,
     ),
   }));
-  vi.mocked(sendMessageToSession).mockImplementation(async () => {
-    useChatStore.setState((state) => ({
-      sessions: state.sessions.map((session) =>
-        session.id === "target"
-          ? {
-              ...session,
-              run: {
-                state: "running",
-                startedAt: 2,
-                agentId: "builtin:reviewer",
-                modelId: "gpt-4.1-mini",
-                peerTaskId: "task",
-                budget: createRunBudget("full-access"),
-              },
-            }
-          : session,
-      ),
-    }));
+  vi.mocked(sendMessageToSession).mockImplementation(async (id, message, options) => {
+    await admitPeerExecutionFixture(id, message, options, 2);
     await sendPeerCommunication("target", 2, "question", input);
   });
   await dispatchPeerTask("task");
@@ -403,24 +389,8 @@ it("retains isolated work when clarification cannot complete", async () => {
   const remove = vi
     .spyOn(native, "gitAgentWorktreeRemove")
     .mockResolvedValue(undefined);
-  vi.mocked(sendMessageToSession).mockImplementationOnce(async () => {
-    useChatStore.setState((state) => ({
-      sessions: state.sessions.map((session) =>
-        session.id === "target"
-          ? {
-              ...session,
-              run: {
-                state: "running",
-                startedAt: 2,
-                agentId: task.targetAgentId,
-                modelId: task.targetModelId,
-                peerTaskId: "task",
-                budget: createRunBudget("full-access"),
-              },
-            }
-          : session,
-      ),
-    }));
+  vi.mocked(sendMessageToSession).mockImplementationOnce(async (id, message, options) => {
+    await admitPeerExecutionFixture(id, message, options, 2);
     await sendPeerCommunication("target", 2, "question", input);
   });
   vi.mocked(sendPeerCommunicationToSession).mockRejectedValueOnce(

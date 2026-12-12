@@ -26,6 +26,7 @@ import {
   usePeerTaskStore,
 } from "@/modules/ai/store/peerTaskStore";
 import { sendMessageToSession } from "@/modules/ai/store/chatRuntime";
+import { admitPeerExecutionFixture, completePeerExecutionFixture } from "@/test/peerExecutionFixture";
 import {
   requestPeerTask,
   dispatchPeerTask,
@@ -74,6 +75,7 @@ vi.mock("@/modules/ai/lib/peerTasks", async (original) => ({
 vi.mock("@/modules/ai/lib/sessions", async (original) => ({
   ...(await original<typeof import("@/modules/ai/lib/sessions")>()),
   saveSessionsList: (sessions: unknown) => persist("sessions.json", sessions),
+  saveMessages: (id: string, messages: unknown) => persist(`messages-${id}.json`, messages),
 }));
 
 const originalChat = useChatStore.getState();
@@ -395,6 +397,7 @@ beforeEach(async () => {
   baseURL = `http://127.0.0.1:${address.port}/v1`;
   vi.mocked(sendMessageToSession).mockImplementation(
     async (id, message, options) => {
+      await admitPeerExecutionFixture(id, message, options);
       const session = useChatStore.getState().sessions.find((s) => s.id === id);
       const profile = session?.profile;
       if (!profile) throw new Error("Fixture session has no profile");
@@ -457,16 +460,7 @@ beforeEach(async () => {
           expect(await fs.readFile(destination, "utf8")).toBe(expectedContent);
           expect(git(checkout, "status", "--porcelain").trim()).toBe(`?? ${expectedPath}`);
         }
-        const chat = chats.get(id);
-        if (!chat) throw new Error("Fixture chat disappeared");
-        chat.messages = [
-          ...chat.messages,
-          {
-            id: crypto.randomUUID(),
-            role: "assistant",
-            parts: [{ type: "text", text }],
-          },
-        ];
+        completePeerExecutionFixture(id, text);
       } finally {
         releaseWorkspaceWriteLeasesForSession(id);
       }

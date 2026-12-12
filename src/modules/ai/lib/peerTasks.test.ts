@@ -29,6 +29,22 @@ describe("peer task retention", () => {
     expect(normalizePeerTask({ ...child, sourceExecution: null })).toBeNull();
   });
 
+  it("retains target-bound results and rejects malformed provenance", () => {
+    const root = task("root", 0);
+    const child = task("child", 1, {
+      rootTaskId: root.id, parentTaskId: root.id, status: "completed",
+      targetExecution: { missionId: "11111111-1111-4111-8111-111111111111", missionRevision: 1, executionGeneration: 1, startedAt: 10 },
+      result: { summary: "Done", responseMessageId: "answer", targetSessionId: "target", targetAgentId: "agent-b", targetModelId: "model-b", completedAt: 12, artifacts: [] },
+    });
+    const unrelated = Array.from({ length: PEER_TASK_MAX_STORED }, (_, index) => task(`unrelated-${index}`, index + 10));
+    expect(compactPeerTasks([root, child, ...unrelated])).toEqual(expect.arrayContaining([root, child]));
+    expect(normalizePeerTask(child)?.targetExecution).toEqual(child.targetExecution);
+    expect(normalizePeerTask(child)?.result?.responseMessageId).toBe("answer");
+    expect(normalizePeerTask({ ...child, result: { ...child.result, responseMessageId: undefined } })).toBeNull();
+    expect(normalizePeerTask({ ...child, result: { ...child.result, targetAgentId: "" } })).toBeNull();
+    expect(normalizePeerTask({ ...child, status: "queued" })).toBeNull();
+  });
+
   it("refuses overflow rather than evicting protected worktree lineages", () => {
     const protectedTasks = Array.from({ length: PEER_TASK_MAX_STORED }, (_, index) => task(`worktree-${index}`, index, {
       worktree: { checkoutRoot: `C:/cache/worktree-${index}`, baseSha: "c".repeat(40) },

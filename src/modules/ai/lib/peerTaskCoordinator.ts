@@ -1,7 +1,8 @@
 import type { UIMessage } from "@ai-sdk/react";
 import type { AttachmentRecord } from "./attachments";
 import type { AttachmentMessageReference } from "./attachmentMessages";
-import { awaitSessionWrites, transcriptExecution, workspaceEnvironmentFromId, type SessionMeta } from "./sessions";
+import { awaitSessionWrites, transcriptExecution, workspaceEnvironmentFromId, type SessionMeta, type SessionRun } from "./sessions";
+import { sameExecution } from "./missionIdentity";
 import { workspacePathsEqual } from "@/modules/workspace";
 import { normalizeAiError } from "./errors";
 import {
@@ -46,7 +47,7 @@ import {
   acquireWorkspaceWriteLease,
   releaseWorkspaceWriteLeasesForSession,
 } from "./workspaceWriteLease";
-import { cancelRun, getChat, isObservedRun, useChatStore } from "../store/chatStore";
+import { cancelRun, getChat, isObservedRun, persistCompactionSource, useChatStore } from "../store/chatStore";
 import {
   sendMessageToSession,
   sendPeerCommunicationToSession,
@@ -326,6 +327,10 @@ export async function dispatchPeerTask(taskId: string): Promise<void> {
     peerStore.fail(taskId, { code: "peer_retry_identity_changed", message: "The captured retry Agent/model changed before dispatch. No task was replayed." });
     return;
   }
+  if (target.profile?.agentId !== task.targetAgentId || target.profile?.modelId !== task.targetModelId) {
+    peerStore.fail(taskId, { code: "peer_target_identity_changed", message: "The selected target Agent/model changed before dispatch.", }, true);
+    return;
+  }
   if (target.run?.state === "running") return;
   if (
     !target.profile?.workspaceId ||
@@ -350,6 +355,18 @@ export async function dispatchPeerTask(taskId: string): Promise<void> {
   let captureStarted = false;
   let unresolvedSetup = false;
   let possibleEffect = false;
+  let admittedTarget: SessionRun | undefined;
+  const targetCurrent = () => {
+    const current = useChatStore.getState().sessions.find(session => session.id === claimed.targetSessionId)?.run;
+    if (!admittedTarget || !current || !sameExecution(current, admittedTarget) ||
+      current.peerTaskId !== claimed.id || current.agentId !== admittedTarget.agentId ||
+      current.modelId !== admittedTarget.modelId || current.workspaceId !== admittedTarget.workspaceId ||
+      current.workspaceRoot !== admittedTarget.workspaceRoot ||
+      (current.state !== "running" && current.state !== "completed") ||
+      isObservedRun(claimed.targetSessionId))
+      throw new Error("The delegated target execution changed; its result cannot be attributed to this task.");
+    return current;
+  };
   try {
     await flushPeerTasks();
     if (!claimCurrent()) return;
@@ -481,22 +498,27 @@ export async function dispatchPeerTask(taskId: string): Promise<void> {
         mutationMode: claimed.executionMode,
         workspaceEnvironment: claimed.workspaceEnvironment,
         ...checkout,
+        onPeerAdmission: async (run) => {
+          if (!claimCurrent()) throw new Error("The delegated task is no longer active.");
+          const execution = transcriptExecution(run);
+          if (!execution) throw new Error("Missing canonical delegated execution.");
+          admittedTarget = run;
+          targetCurrent();
+          await usePeerTaskStore.getState().updateCommunication(tasks =>
+            tasks.map(item => item.id === claimed.id ? { ...item, targetExecution: execution } : item));
+          if (!claimCurrent()) throw new Error("The delegated task is no longer active.");
+          targetCurrent();
+        },
       },
     );
     for (;;) {
       if (!usePeerTaskStore.getState().recoveryReady)
         throw new Error("Peer task persistence requires recovery.");
-      const generation = useChatStore
-        .getState()
-        .sessions.find((session) => session.id === claimed.targetSessionId)
-        ?.run?.startedAt;
+      const generation = targetCurrent().startedAt;
       const clarification = await awaitPeerClarification(claimed.id);
       if (!clarification) break;
-      if (
-        usePeerTaskStore.getState().tasks.find((item) => item.id === claimed.id)
-          ?.status !== "running"
-      )
-        return;
+      if (!claimCurrent()) return;
+      targetCurrent();
       await sendPeerCommunicationToSession(
         claimed.targetSessionId,
         clarification,
@@ -514,16 +536,14 @@ export async function dispatchPeerTask(taskId: string): Promise<void> {
       .tasks.find((item) => item.id === claimed.id);
     if (afterRun?.status !== "running") return;
     await validatePeerReview(afterRun);
-    const currentTarget = useChatStore
-      .getState()
-      .sessions.find((session) => session.id === claimed.targetSessionId);
-    if (currentTarget?.run?.budget && currentTarget.run.budget.phase !== "complete")
+    const currentTarget = targetCurrent();
+    if (currentTarget.budget?.phase !== "complete")
       throw new Error("The task stopped with unfinished required work or an exhausted continuation budget. Review its plan and effects in the task chat before continuing.");
-    const summary = latestVisibleAssistantText(
-      (getChat(claimed.targetSessionId)?.messages ?? []).filter(
-        (message) => !priorMessageIds.has(message.id),
-      ),
-    );
+    const messages = getChat(claimed.targetSessionId)?.messages;
+    const handoffIndex = messages?.findIndex(message => message.id === `peer-handoff:${claimed.id}` && message.role === "user") ?? -1;
+    if (!messages || handoffIndex < 0) throw new Error("The delegated instruction is missing from its original transcript.");
+    const response = latestVisibleAssistantText(messages.slice(handoffIndex + 1).filter(
+      message => !priorMessageIds.has(message.id)));
     let returnedArtifacts: PeerTaskArtifact[] = [];
     if (claimed.executionMode === "isolated-worktree") {
       const worktree = usePeerTaskStore
@@ -562,8 +582,8 @@ export async function dispatchPeerTask(taskId: string): Promise<void> {
           {
             sourceSessionId: claimed.targetSessionId,
             sourceTaskId: claimed.id,
-            sourceAgentId: currentTarget?.run?.agentId ?? claimed.targetAgentId,
-            sourceModelId: currentTarget?.run?.modelId ?? claimed.targetModelId,
+            sourceAgentId: currentTarget.agentId ?? claimed.targetAgentId,
+            sourceModelId: currentTarget.modelId ?? claimed.targetModelId,
             workspaceId: claimed.workspaceId,
             workspaceRoot: claimed.workspaceRoot,
           },
@@ -571,14 +591,24 @@ export async function dispatchPeerTask(taskId: string): Promise<void> {
         retainPeerTaskArtifactContent(returnedArtifacts);
       }
     }
+    if (!claimCurrent()) return;
+    targetCurrent();
+    await persistCompactionSource(claimed.targetSessionId, messages);
+    if (!claimCurrent()) return;
+    targetCurrent();
+    await awaitSessionWrites(claimed.targetSessionId);
+    if (!claimCurrent()) return;
+    targetCurrent();
     usePeerTaskStore.getState().complete(claimed.id, {
-      summary: summary || "The peer run completed without a text response.",
+      summary: response?.text || "The peer run completed without a text response.",
+      responseMessageId: response?.id ?? null,
       targetSessionId: claimed.targetSessionId,
-      targetAgentId: currentTarget?.run?.agentId ?? claimed.targetAgentId,
-      targetModelId: currentTarget?.run?.modelId ?? claimed.targetModelId,
+      targetAgentId: currentTarget.agentId ?? claimed.targetAgentId,
+      targetModelId: currentTarget.modelId ?? claimed.targetModelId,
       completedAt: Date.now(),
       artifacts: returnedArtifacts,
     });
+    await flushPeerTasks();
   } catch (error) {
     const cancelled =
       usePeerTaskStore.getState().tasks.find((item) => item.id === claimed.id)
@@ -603,7 +633,7 @@ export async function dispatchPeerTask(taskId: string): Promise<void> {
         // metadata when cleanup itself fails.
       }
     }
-    if (cancelled) return;
+    if (cancelled || !usePeerTaskStore.getState().recoveryReady) return;
     const normalized = normalizeAiError(error, { disposition: "terminal" });
     usePeerTaskStore.getState().fail(
       claimed.id,
@@ -612,7 +642,9 @@ export async function dispatchPeerTask(taskId: string): Promise<void> {
       possibleEffect || unresolvedSetup ? undefined : true,
     );
   } finally {
-    if (peerWaitingSessions.delete(claimed.targetSessionId)) {
+    const run = useChatStore.getState().sessions.find(session => session.id === claimed.targetSessionId)?.run;
+    if (admittedTarget && sameExecution(run, admittedTarget) && run?.peerTaskId === claimed.id &&
+        peerWaitingSessions.delete(claimed.targetSessionId)) {
       useChatStore.getState().finishRun(claimed.targetSessionId, "failed");
     }
   }
@@ -680,7 +712,8 @@ export async function cancelPeerTask(
       .sessions.find((session) => session.id === task.targetSessionId)?.run;
     if (
       targetRun?.state !== "running" ||
-      targetRun.peerTaskId !== transition.taskId
+      targetRun.peerTaskId !== transition.taskId ||
+      (task.targetExecution && !sameExecution(targetRun, task.targetExecution))
     ) {
       continue;
     }
@@ -1004,7 +1037,7 @@ function peerArtifactFailureCode(error: unknown): string {
   return "peer_run_failed";
 }
 
-function latestVisibleAssistantText(messages: readonly UIMessage[]): string {
+function latestVisibleAssistantText(messages: readonly UIMessage[]): { id: string; text: string } | undefined {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index];
     if (message?.role !== "assistant") continue;
@@ -1015,7 +1048,7 @@ function latestVisibleAssistantText(messages: readonly UIMessage[]): string {
       .map((part) => part.text)
       .join("\n")
       .trim();
-    if (text) return text.slice(0, 40_000);
+    if (text) return { id: message.id, text: text.slice(0, 40_000).replace(/[\uD800-\uDBFF]$/, "") };
   }
-  return "";
+  return undefined;
 }

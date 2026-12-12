@@ -132,6 +132,8 @@ export type PeerTaskArtifact = {
 
 export type PeerTaskResult = {
   summary: string;
+  /** Exact original assistant message, or null for a response without visible text. */
+  responseMessageId?: string | null;
   targetSessionId: string;
   targetAgentId: string;
   targetModelId: string;
@@ -187,6 +189,8 @@ export type PeerTask = {
   sourceSessionId: string;
   /** Exact requesting execution; absent for legacy or idle-source tasks. */
   sourceExecution?: TranscriptExecution;
+  /** Canonical execution admitted for this handoff, before inference dispatch. */
+  targetExecution?: TranscriptExecution;
   targetSessionId: string;
   sourceAgentId: string;
   sourceModelId: string;
@@ -309,6 +313,7 @@ export function compactPeerTasks(tasks: readonly PeerTask[]): PeerTask[] {
           task.status === "queued" ||
           task.status === "running" ||
           Boolean(task.sourceExecution) ||
+          Boolean(task.targetExecution) ||
           Boolean(task.recovery) ||
           Boolean(pendingPeerQuestion(task)) ||
           Boolean(task.worktree) ||
@@ -422,7 +427,13 @@ export function normalizePeerTask(value: unknown): PeerTask | null {
     !isKind(task.kind) ||
     !isStatus(task.status) ||
     (task.sourceExecution !== undefined &&
-      (task.schemaVersion !== PEER_TASK_SCHEMA_VERSION || !validSourceExecution(task.sourceExecution)))
+      (task.schemaVersion !== PEER_TASK_SCHEMA_VERSION || !validSourceExecution(task.sourceExecution))) ||
+    (task.targetExecution !== undefined &&
+      (task.schemaVersion !== PEER_TASK_SCHEMA_VERSION || !validSourceExecution(task.targetExecution) ||
+        !["running", "completed", "failed", "cancelled"].includes(task.status) ||
+        (task.status !== "completed" && task.result != null) ||
+        (task.status === "completed" && (!task.result ||
+          (task.result.responseMessageId !== null && !nonEmpty(task.result.responseMessageId))))))
   ) {
     return null;
   }
@@ -432,6 +443,7 @@ export function normalizePeerTask(value: unknown): PeerTask | null {
     task.result,
     normalizeArtifacts(task.result?.artifacts),
   );
+  if (task.targetExecution && task.status === "completed" && !result) return null;
   return {
     ...(task as PeerTask),
     schemaVersion: PEER_TASK_SCHEMA_VERSION,
@@ -668,6 +680,8 @@ function normalizeResult(
   }
   return {
     summary: value.summary,
+    ...(value.responseMessageId === null || nonEmpty(value.responseMessageId)
+      ? { responseMessageId: value.responseMessageId } : {}),
     targetSessionId: value.targetSessionId,
     targetAgentId: value.targetAgentId,
     targetModelId: value.targetModelId,

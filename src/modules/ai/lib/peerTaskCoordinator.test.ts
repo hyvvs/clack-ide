@@ -78,6 +78,7 @@ import { normalizePeerTask } from "@/modules/ai/lib/peerTasks";
 import { executionHistory } from "@/modules/ai/lib/customToolExecution";
 import { loadAttachmentContent } from "@/modules/ai/lib/attachmentStore";
 import { createRunBudget } from "@/modules/ai/lib/runBudget";
+import { admitPeerExecutionFixture, completePeerExecutionFixture } from "@/test/peerExecutionFixture";
 
 const SOURCE = "chat-source";
 const TARGET = "chat-target";
@@ -87,9 +88,9 @@ beforeEach(() => {
   vi.mocked(executionHistory).mockResolvedValue([]);
   vi.spyOn(native, "gitStatus").mockResolvedValue({ repoRoot: "C:/workspace", branch: "main", upstream: null, ahead: 0, behind: 0, isDetached: false, truncated: false, changedFiles: [] });
   vi.mocked(sendMessageToSession).mockClear();
-  vi.mocked(sendMessageToSession).mockImplementation(async () => {
-    const chat = chats.get(TARGET);
-    if (chat) chat.messages = chat.messages.map((message) => ({ ...message, id: crypto.randomUUID() }));
+  vi.mocked(sendMessageToSession).mockImplementation(async (id, message, options) => {
+    await admitPeerExecutionFixture(id, message, options);
+    completePeerExecutionFixture(id, "Independent review result");
   });
   chats.clear();
   chats.set(TARGET, {
@@ -138,6 +139,36 @@ afterEach(() => {
 });
 
 describe("peer task coordination", () => {
+  it("does not accept an unrelated replacement run's assistant answer as the delegated result", async () => {
+    const pending = task({ id: "replaced-worker" });
+    usePeerTaskStore.setState({ tasks: [pending] });
+    vi.mocked(sendMessageToSession).mockImplementationOnce(async (id, message, options) => {
+      await admitPeerExecutionFixture(id, message, options);
+      useChatStore.setState(state => ({ sessions: state.sessions.map(session => session.id === TARGET ? {
+        ...session, run: { state: "completed", startedAt: 20, peerTaskId: "unrelated-task",
+          missionId: "11111111-1111-4111-8111-111111111111", missionRevision: 1, executionGeneration: 2 },
+      } : session) }));
+      const chat = chats.get(TARGET)!;
+      chat.messages = [{ id: "unrelated-answer", role: "assistant", parts: [{ type: "text", text: "Unrelated success" }] }];
+    });
+    await dispatchPeerTask(pending.id);
+    expect(usePeerTaskStore.getState().tasks.find(t => t.id === pending.id)).toMatchObject({ status: "failed" });
+    expect(usePeerTaskStore.getState().tasks.find(t => t.id === pending.id)?.result).toBeUndefined();
+  });
+  it("rejects a recovered target generation even when its task and logical run are unchanged", async () => {
+    const pending = task({ id: "recovered-worker" });
+    usePeerTaskStore.setState({ tasks: [pending] });
+    vi.mocked(sendMessageToSession).mockImplementationOnce(async (id, message, options) => {
+      const admitted = await admitPeerExecutionFixture(id, message, options);
+      completePeerExecutionFixture(id, "Result from another generation");
+      useChatStore.setState(state => ({ sessions: state.sessions.map(session => session.id === TARGET && session.run ? {
+        ...session, run: { ...session.run, executionGeneration: admitted.executionGeneration! + 1, recoveryAttempts: 1 },
+      } : session) }));
+    });
+    await dispatchPeerTask(pending.id);
+    expect(usePeerTaskStore.getState().tasks.find(t => t.id === pending.id)).toMatchObject({ status: "failed", targetExecution: { executionGeneration: 1 } });
+    expect(usePeerTaskStore.getState().tasks.find(t => t.id === pending.id)?.result).toBeUndefined();
+  });
   it("binds a queued delegation to the actual requesting mission execution", async () => {
     const execution = { missionId: "11111111-1111-4111-8111-111111111111", missionRevision: 1, executionGeneration: 2, startedAt: 10 };
     useChatStore.setState(state => ({ sessions: state.sessions.map(item => item.id === SOURCE
@@ -168,9 +199,10 @@ describe("peer task coordination", () => {
   it.each(["soft-limit", "hard-limit"] as const)("does not publish a Completed result when a worker stops at %s with unfinished work", async phase => {
     const pending = task({ id: "unfinished-worker" });
     usePeerTaskStore.setState({ tasks: [pending] });
-    vi.mocked(sendMessageToSession).mockImplementationOnce(async () => {
+    vi.mocked(sendMessageToSession).mockImplementationOnce(async (id, message, options) => {
+      const admitted = await admitPeerExecutionFixture(id, message, options);
       useChatStore.setState(state => ({ sessions: state.sessions.map(session => session.id === TARGET ? {
-        ...session, run: { state: "running", startedAt: 10, budget: { ...createRunBudget("full-access"), phase, stopReason: "unfinished-work", lastFinishReason: "stop" } },
+        ...session, run: { ...admitted, budget: { ...createRunBudget("full-access"), phase, stopReason: "unfinished-work", lastFinishReason: "stop" } },
       } : session) }));
     });
     await dispatchPeerTask(pending.id);
@@ -193,12 +225,14 @@ describe("peer task coordination", () => {
     usePeerTaskStore.setState({ tasks: [completed, ready] });
     let finish!: () => void;
     const waiting = new Promise<void>((resolve) => { finish = resolve; });
-    vi.mocked(sendMessageToSession).mockImplementationOnce(async () => {
+    vi.mocked(sendMessageToSession).mockImplementationOnce(async (id, message, options) => {
+      await admitPeerExecutionFixture(id, message, options);
       const attempt = beginInference({ sessionId: TARGET, runId: "peer-run", label: "AI Server", isCurrent: () => true }, () => {});
       attempt.update("queued");
       await waiting;
       attempt.update("completed");
       attempt.settle();
+      completePeerExecutionFixture(id, "Independent review result");
     });
     const dispatch = dispatchPeerTask(ready.id);
     await vi.waitFor(() => expect(sessionInference(TARGET)?.phase).toBe("queued"));

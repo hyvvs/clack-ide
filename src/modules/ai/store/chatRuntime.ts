@@ -62,6 +62,7 @@ import {
   loadExactStoredMessages,
   workspaceEnvironmentFromId,
   awaitSessionWrites,
+  type SessionRun,
 } from "../lib/sessions";
 import type { ToolContext } from "../tools/tools";
 import {
@@ -1083,6 +1084,7 @@ export async function sendMessageToSession(
     mutationMode?: "read-only" | "shared-write" | "isolated-worktree";
     workspaceEnvironment?: import("@/modules/workspace/env").WorkspaceEnv;
     missionIntent?: import("@/modules/ai/lib/missionIdentity").MissionIntent;
+    onPeerAdmission?: (run: SessionRun) => Promise<void>;
   },
 ): Promise<void> {
   const normalized = admissionMessage(message);
@@ -1110,14 +1112,18 @@ export async function sendMessageToSession(
   const ownerCurrent = () => {
     const current = useChatStore.getState().sessions.find((session) => session.id === sessionId)?.run;
     return !!admitted && current?.state === "running" &&
-      current.startedAt === admitted.startedAt && current.missionId === admitted.missionId &&
-      current.executionGeneration === admitted.executionGeneration;
+      sameExecution(current, admitted) && current.peerTaskId === admitted.peerTaskId;
   };
   if (admitted?.modelId) recordSelectedModelUse(admitted.modelId);
   try {
     if (!admitted) throw new Error("Missing admitted mission run.");
     await awaitRunAdmission(sessionId, admitted.startedAt);
     if (!ownerCurrent()) throw new Error("Mission run changed before submission.");
+    if (options?.peerTaskId) {
+      if (!options.onPeerAdmission) throw new Error("Peer execution admission witness is missing.");
+      await options.onPeerAdmission(admitted);
+      if (!ownerCurrent()) throw new Error("Peer execution changed before submission.");
+    }
     if (chat.messages[chat.messages.length - 1]?.id !== instruction.id)
       throw new Error("Committed mission instruction is missing from the current chat.");
     await chat.sendMessage();

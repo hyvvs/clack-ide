@@ -34,7 +34,9 @@ fn guard_source_provenance(sessions: &[Value], old: &[Value], next: &[Value]) ->
     let protected_roots: BTreeSet<_> = old
         .iter()
         .chain(next)
-        .filter(|task| task.get("sourceExecution").is_some())
+        .filter(|task| {
+            task.get("sourceExecution").is_some() || task.get("targetExecution").is_some()
+        })
         .map(|task| task["rootTaskId"].as_str().ok_or("peer_invalid_root"))
         .collect::<std::result::Result<_, _>>()?;
     for (id, task) in &prior {
@@ -43,12 +45,14 @@ fn guard_source_provenance(sessions: &[Value], old: &[Value], next: &[Value]) ->
             .is_some_and(|root| protected_roots.contains(root))
         {
             let successor = retained.get(id).ok_or("peer_bound_history_removed")?;
-            if task.get("sourceExecution").is_some()
+            if (task.get("sourceExecution").is_some() || successor.get("targetExecution").is_some())
                 && [
                     "sourceSessionId",
                     "targetSessionId",
                     "sourceAgentId",
                     "sourceModelId",
+                    "targetAgentId",
+                    "targetModelId",
                     "workspaceId",
                     "workspaceRoot",
                     "rootTaskId",
@@ -119,6 +123,165 @@ fn guard_source_provenance(sessions: &[Value], old: &[Value], next: &[Value]) ->
     Ok(())
 }
 
+// Admission and completion hold both metadata and the target transcript owner.
+// Historical completed records remain readable without invented provenance.
+fn guard_target_provenance(
+    sessions: &[Value],
+    old: &[Value],
+    next: &[Value],
+    mut read_messages: impl FnMut(&str) -> Result<Value>,
+) -> Result<()> {
+    let prior: BTreeMap<_, _> = old.iter().map(|task| (task["id"].as_str(), task)).collect();
+    for task in next {
+        let previous = prior.get(&task["id"].as_str()).copied();
+        let binding = task.get("targetExecution");
+        let previous_binding = previous.and_then(|task| task.get("targetExecution"));
+        if previous_binding.is_some() && previous_binding != binding {
+            return Err("peer_target_execution_changed".into());
+        }
+        if binding.is_some() && previous.is_some_and(|old| old["startedAt"] != task["startedAt"]) {
+            return Err("peer_target_claim_changed".into());
+        }
+        if previous_binding.is_some()
+            && previous.is_some_and(|old| {
+                if old["status"] == "running" {
+                    !matches!(
+                        task["status"].as_str(),
+                        Some("running" | "completed" | "failed" | "cancelled")
+                    )
+                } else {
+                    old["status"] != task["status"]
+                }
+            })
+        {
+            return Err("peer_target_execution_reactivated".into());
+        }
+        let admitted = binding.is_some() && previous_binding.is_none();
+        let completed = task["status"] == "completed";
+        if binding.is_some() && !completed && !task["result"].is_null() {
+            return Err("peer_target_result_unfinished".into());
+        }
+        if previous.is_some_and(|task| task["status"] == "completed") {
+            if admitted
+                || (previous_binding.is_some()
+                    && (!completed
+                        || previous.and_then(|task| task.get("result")) != task.get("result")))
+            {
+                return Err("peer_target_result_changed".into());
+            }
+            continue;
+        }
+        if !admitted && !completed {
+            continue;
+        }
+        if !previous.is_some_and(|task| task["status"] == "running")
+            || (admitted && task["status"] != "running")
+        {
+            return Err("peer_target_admission_required".into());
+        }
+        let execution: mission::TranscriptExecution =
+            serde_json::from_value(binding.ok_or("peer_target_execution_required")?.clone())
+                .map_err(|_| "peer_target_execution_invalid")?;
+        let target_id = task["targetSessionId"]
+            .as_str()
+            .ok_or("peer_target_missing")?;
+        let target = sessions
+            .iter()
+            .find(|entry| entry["id"].as_str() == Some(target_id))
+            .ok_or("peer_target_missing")?;
+        mission::guard_transcript_execution(target, Some(&execution))?;
+        let run = &target["run"];
+        let task_id = task["id"].as_str().ok_or("peer_invalid_identity")?;
+        let handoff_id = format!("peer-handoff:{task_id}");
+        if run["peerTaskId"].as_str() != Some(task_id)
+            || run["agentId"] != task["targetAgentId"]
+            || run["modelId"] != task["targetModelId"]
+            || run["workspaceId"] != task["workspaceId"]
+            || run["workspaceRoot"] != task["workspaceRoot"]
+            || run["mutationMode"] != task["executionMode"]
+            || target["mission"]["instructionIds"]
+                .as_array()
+                .and_then(|ids| ids.last())
+                .and_then(Value::as_str)
+                != Some(handoff_id.as_str())
+        {
+            return Err("peer_target_scope_changed".into());
+        }
+        if admitted {
+            if run["state"] != "running" {
+                return Err("peer_target_execution_stale".into());
+            }
+            continue;
+        }
+        if (run["state"] != "running" && run["state"] != "completed")
+            || run["budget"]["phase"] != "complete"
+        {
+            return Err("peer_target_execution_unfinished".into());
+        }
+        let result = &task["result"];
+        if result["targetSessionId"] != task["targetSessionId"]
+            || result["targetAgentId"] != run["agentId"]
+            || result["targetModelId"] != run["modelId"]
+        {
+            return Err("peer_target_result_scope_changed".into());
+        }
+        let originals = read_messages(target_id)?;
+        let messages = originals
+            .as_array()
+            .ok_or("peer_target_transcript_missing")?;
+        let start = messages
+            .iter()
+            .position(|message| {
+                message["id"].as_str() == Some(handoff_id.as_str()) && message["role"] == "user"
+            })
+            .ok_or("peer_target_instruction_missing")?;
+        let response = messages[start + 1..].iter().rev().find_map(|message| {
+            if message["role"] != "assistant" {
+                return None;
+            }
+            let text = message["parts"]
+                .as_array()?
+                .iter()
+                .filter(|part| part["type"] == "text")
+                .filter_map(|part| part["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let text = text
+                .trim_matches(|c: char| (c.is_whitespace() && c != '\u{0085}') || c == '\u{feff}');
+            if text.is_empty() {
+                return None;
+            }
+            let mut units: Vec<_> = text.encode_utf16().take(40_000).collect();
+            if units
+                .last()
+                .is_some_and(|unit| (0xd800..=0xdbff).contains(unit))
+            {
+                units.pop();
+            }
+            Some((message["id"].as_str()?, String::from_utf16_lossy(&units)))
+        });
+        let matches = match response {
+            Some((id, summary)) => {
+                result["responseMessageId"].as_str() == Some(id)
+                    && result["summary"].as_str() == Some(summary.as_str())
+                    && messages
+                        .iter()
+                        .filter(|message| message["id"].as_str() == Some(id))
+                        .count()
+                        == 1
+            }
+            None => {
+                result.get("responseMessageId").is_some_and(Value::is_null)
+                    && result["summary"] == "The peer run completed without a text response."
+            }
+        };
+        if !matches {
+            return Err("peer_target_result_source_mismatch".into());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,6 +301,161 @@ mod tests {
             "workspaceId":"local:/w","workspaceRoot":"/w","status":"queued",
             "sourceExecution":{"missionId":"11111111-1111-4111-8111-111111111111",
             "missionRevision":1,"executionGeneration":1,"startedAt":10}})
+    }
+
+    fn target() -> Value {
+        json!({"id":"target","mission":{"id":"22222222-2222-4222-8222-222222222222",
+            "revision":1,"generation":1,"runStarts":[20],"instructionIds":["peer-handoff:child"]},"missionHistory":[],
+            "run":{"state":"running","missionId":"22222222-2222-4222-8222-222222222222",
+            "missionRevision":1,"executionGeneration":1,"startedAt":20,"peerTaskId":"child",
+            "agentId":"b","modelId":"n","workspaceId":"local:/w","workspaceRoot":"/w","budget":{"phase":"complete"}},
+            "profile":{"agentId":"b","modelId":"n","workspaceId":"local:/w","workspaceRoot":"/w"}})
+    }
+
+    fn target_task() -> Value {
+        let mut task = bound();
+        task["status"] = json!("running");
+        task["targetAgentId"] = json!("b");
+        task["targetModelId"] = json!("n");
+        task
+    }
+
+    fn target_bound() -> Value {
+        let mut task = target_task();
+        task["targetExecution"] = json!({"missionId":"22222222-2222-4222-8222-222222222222",
+            "missionRevision":1,"executionGeneration":1,"startedAt":20});
+        task
+    }
+
+    fn target_result() -> Value {
+        let mut task = target_bound();
+        task["status"] = json!("completed");
+        task["result"] = json!({"targetSessionId":"target","targetAgentId":"b","targetModelId":"n",
+            "responseMessageId":"answer","summary":"Actual result","artifacts":[],"completedAt":21});
+        task
+    }
+
+    fn originals(_: &str) -> Result<Value> {
+        Ok(json!([
+            {"id":"old","role":"assistant","parts":[{"type":"text","text":"Earlier private answer"}]},
+            {"id":"peer-handoff:child","role":"user","parts":[{"type":"text","text":"Do the work"}]},
+            {"id":"answer","role":"assistant","parts":[{"type":"text","text":"Actual result"}]}
+        ]))
+    }
+
+    #[test]
+    fn target_binding_requires_exact_running_handoff_and_prior_claim() {
+        let task = target_task();
+        let admitted = target_bound();
+        let sessions = [target()];
+        assert!(guard_target_provenance(
+            &sessions,
+            std::slice::from_ref(&task),
+            std::slice::from_ref(&admitted),
+            originals
+        )
+        .is_ok());
+        assert!(guard_target_provenance(
+            &sessions,
+            &[],
+            std::slice::from_ref(&admitted),
+            originals
+        )
+        .is_err());
+        let mut unrelated = target();
+        unrelated["run"]["peerTaskId"] = json!("other");
+        assert!(guard_target_provenance(
+            &[unrelated],
+            std::slice::from_ref(&task),
+            std::slice::from_ref(&admitted),
+            originals
+        )
+        .is_err());
+        let mut wrong_instruction = target();
+        wrong_instruction["mission"]["instructionIds"] = json!(["different"]);
+        assert!(guard_target_provenance(
+            &[wrong_instruction],
+            std::slice::from_ref(&task),
+            std::slice::from_ref(&admitted),
+            originals
+        )
+        .is_err());
+        let mut stale = admitted.clone();
+        stale["targetExecution"]["executionGeneration"] = json!(2);
+        assert!(guard_target_provenance(&sessions, &[task], &[stale], originals).is_err());
+        assert!(guard_target_provenance(
+            &sessions,
+            std::slice::from_ref(&admitted),
+            &[target_task()],
+            originals
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn result_requires_durable_original_and_current_target_generation() {
+        let admitted = target_bound();
+        let result = target_result();
+        let sessions = [target()];
+        let old = std::slice::from_ref(&admitted);
+        let next = std::slice::from_ref(&result);
+        assert!(guard_target_provenance(&sessions, old, next, originals).is_ok());
+        assert!(guard_target_provenance(&sessions, &[target_task()], next, originals).is_err());
+        let mut forged = result.clone();
+        forged["result"]["responseMessageId"] = json!("old");
+        assert!(guard_target_provenance(&sessions, old, &[forged], originals).is_err());
+        let mut forged = result.clone();
+        forged["result"]["summary"] = json!("Invented success");
+        assert!(guard_target_provenance(&sessions, old, &[forged], originals).is_err());
+        let mut replacement = target();
+        replacement["mission"]["generation"] = json!(2);
+        replacement["mission"]["recoveryStarts"] = json!([20]);
+        replacement["run"]["executionGeneration"] = json!(2);
+        replacement["run"]["recoveryAttempts"] = json!(1);
+        assert!(guard_target_provenance(&[replacement], old, next, originals).is_err());
+        let mut unfinished = target();
+        unfinished["run"]["budget"]["phase"] = json!("hard-limit");
+        assert!(guard_target_provenance(&[unfinished], old, next, originals).is_err());
+        assert!(
+            guard_target_provenance(&[], next, next, |_| Err("no source needed".into())).is_ok()
+        );
+        let mut rewritten = result.clone();
+        rewritten["result"]["summary"] = json!("Rewritten evidence");
+        assert!(guard_target_provenance(&[], next, &[rewritten], originals).is_err());
+        assert!(
+            guard_target_provenance(&sessions, old, next, |_| Err("source missing".into()))
+                .is_err()
+        );
+        assert!(guard_target_provenance(&sessions, old, next, |id| {
+            let mut messages = originals(id)?;
+            let duplicate = messages[2].clone();
+            messages.as_array_mut().unwrap().push(duplicate);
+            Ok(messages)
+        })
+        .is_err());
+        let mut no_text = result.clone();
+        no_text["result"]["responseMessageId"] = Value::Null;
+        no_text["result"]["summary"] = json!("The peer run completed without a text response.");
+        assert!(
+            guard_target_provenance(&sessions, old, std::slice::from_ref(&no_text), originals)
+                .is_err()
+        );
+        assert!(guard_target_provenance(&sessions, old, &[no_text], |id| {
+            let mut messages = originals(id)?;
+            messages.as_array_mut().unwrap().pop();
+            Ok(messages)
+        })
+        .is_ok());
+        let mut cancelled = admitted.clone();
+        cancelled["status"] = json!("cancelled");
+        assert!(guard_target_provenance(
+            &sessions,
+            old,
+            std::slice::from_ref(&cancelled),
+            originals
+        )
+        .is_ok());
+        assert!(guard_target_provenance(&sessions, &[cancelled], old, originals).is_err());
     }
 
     #[test]
@@ -201,7 +519,7 @@ pub async fn peer_ledger_commit(app: tauri::AppHandle, expected: u64, tasks: Val
             }
         }
         let state = app.state::<MemoryState>();
-        // Keep the source mission stable through durable peer admission.
+        // Keep mission metadata stable through durable peer admission and completion.
         let _metadata = state.metadata.lock().map_err(|e| e.to_string())?;
         reconcile_session_startup(&app, &state)?;
         let sessions = state
@@ -215,11 +533,39 @@ pub async fn peer_ledger_commit(app: tauri::AppHandle, expected: u64, tasks: Val
         if previous["revision"].as_u64() != Some(expected) {
             return Err("peer_ledger_stale: reload before dispatching work".into());
         }
-        guard_source_provenance(
-            entries,
-            previous["tasks"].as_array().ok_or("peer_invalid_ledger")?,
-            list,
-        )?;
+        let prior = previous["tasks"].as_array().ok_or("peer_invalid_ledger")?;
+        // Transcript replacements take a per-session owner lock, not the
+        // metadata lock. Hold both through evidence read and peer ledger CAS.
+        let targets: BTreeSet<_> = list
+            .iter()
+            .filter(|task| {
+                let before = prior.iter().find(|old| old["id"] == task["id"]);
+                (task.get("targetExecution").is_some()
+                    && before.and_then(|old| old.get("targetExecution")).is_none())
+                    || (task["status"] == "completed"
+                        && !before.is_some_and(|old| old["status"] == "completed"))
+            })
+            .map(|task| {
+                task["targetSessionId"]
+                    .as_str()
+                    .ok_or("peer_target_missing")
+            })
+            .collect::<std::result::Result<_, _>>()?;
+        let locks = targets
+            .iter()
+            .map(|id| state.owner(id))
+            .collect::<Result<Vec<_>>>()?;
+        let _guards = locks
+            .iter()
+            .map(|lock| lock.lock().map_err(|e| e.to_string()))
+            .collect::<Result<Vec<_>>>()?;
+        guard_source_provenance(entries, prior, list)?;
+        guard_target_provenance(entries, prior, list, |id| {
+            state
+                .sessions
+                .get(&session_path(&app)?, &format!("messages:{id}"))?
+                .ok_or_else(|| "peer_target_transcript_missing".into())
+        })?;
         let revision = state.peers.compare_tasks(&peer_path, expected, tasks)?;
         let _ = app.emit("clack:peer-ledger-changed", revision);
         Ok(revision)

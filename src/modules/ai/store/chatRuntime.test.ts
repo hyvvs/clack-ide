@@ -1289,6 +1289,48 @@ describe("sendMessageToSession", () => {
     expect(chat.sendMessage).not.toHaveBeenCalled();
   });
 
+  it("waits for durable peer admission and fences cancellation before actual SDK submission", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const onPeerAdmission = vi.fn(async () => gate);
+    const chat = { messages: [] as UIMessage[], sendMessage: vi.fn().mockResolvedValue(undefined), stop: vi.fn().mockResolvedValue(undefined) };
+    chats.set(SESSION_ID, chat as unknown as Chat<UIMessage>);
+    useChatStore.setState({
+      sessions: [{ ...sessionMeta(), profile: { ...sessionMeta().profile, workspaceId: "local:c:/work/clack", workspaceRoot: "C:/work/clack" } }],
+      apiKeys: { ...ORIGINAL_API_KEYS, openai: "test-key" },
+    });
+    const sending = sendMessageToSession(SESSION_ID, {
+      id: "peer-handoff:task", role: "user", parts: [{ type: "text", text: "Delegated task" }],
+    }, { peerTaskId: "task", onPeerAdmission });
+    const rejected = expect(sending).rejects.toThrow("Peer execution changed");
+    try {
+      await vi.waitFor(() => expect(onPeerAdmission).toHaveBeenCalledOnce());
+      expect(onPeerAdmission).toHaveBeenCalledWith(expect.objectContaining({
+        peerTaskId: "task", missionId: expect.any(String), executionGeneration: 1,
+      }));
+      expect(chat.messages[0]?.id).toBe("peer-handoff:task");
+      expect(chat.sendMessage).not.toHaveBeenCalled();
+      await cancelRun(SESSION_ID);
+    } finally { release(); }
+    await rejected;
+    expect(chat.sendMessage).not.toHaveBeenCalled();
+    expect(useChatStore.getState().sessions[0].run?.state).toBe("cancelled");
+  });
+
+  it("does not submit a peer run if its execution binding is not durably acknowledged", async () => {
+    const chat = { messages: [] as UIMessage[], sendMessage: vi.fn().mockResolvedValue(undefined) };
+    chats.set(SESSION_ID, chat as unknown as Chat<UIMessage>);
+    useChatStore.setState({
+      sessions: [{ ...sessionMeta(), profile: { ...sessionMeta().profile, workspaceId: "local:c:/work/clack", workspaceRoot: "C:/work/clack" } }],
+      apiKeys: { ...ORIGINAL_API_KEYS, openai: "test-key" },
+    });
+    await expect(sendMessageToSession(SESSION_ID, {
+      id: "peer-handoff:task", role: "user", parts: [{ type: "text", text: "Delegated task" }],
+    }, { peerTaskId: "task", onPeerAdmission: async () => { throw new Error("peer ledger write failed"); } })).rejects.toThrow("peer ledger write failed");
+    expect(chat.sendMessage).not.toHaveBeenCalled();
+    expect(useChatStore.getState().sessions[0].run?.state).toBe("failed");
+  });
+
   it("keeps compact submission free of transcript visibility actions", () => {
     const composer = readFileSync(
       join(process.cwd(), "src", "modules", "ai", "lib", "composer.tsx"),
