@@ -1105,7 +1105,8 @@ export const useChatStore = create<StoreState>((set, get) => ({
       : state === "cancelled" ? "agent-run-cancelled"
       : "agent-run-interrupted");
     void saveSessionsList(next);
-    useTodosStore.getState().finalizeRun(id, state);
+    // Run termination changes the run, not the accepted Todo ledger. A
+    // renderer that has not hydrated Todos must never save an empty plan.
     runLoopTrackers.delete(id);
     chargedBatchSteps.delete(id);
     releaseWorkspaceWriteLeasesForSession(id);
@@ -1147,9 +1148,6 @@ export const useChatStore = create<StoreState>((set, get) => ({
           useTodosStore.getState().hydrate(id),
         ),
       );
-      for (const id of recovered.interruptedIds) {
-        useTodosStore.getState().finalizeRun(id, "interrupted");
-      }
       await saveSessionsList(sessions);
     }
 

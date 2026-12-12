@@ -56,6 +56,8 @@ import {
   awaitSessionWrites,
   recoverInterruptedSessions,
 } from "@/modules/ai/lib/sessions";
+import { loadTodos, saveTodos, type Todo } from "@/modules/ai/lib/todos";
+import { flushTodoPersistence, useTodosStore } from "./todoStore";
 
 const id = "recovery",
   partial =
@@ -80,7 +82,11 @@ function run() {
   if (!current) throw new Error("Expected an existing run");
   return current;
 }
-beforeEach(() => {
+beforeEach(async () => {
+  await flushTodoPersistence();
+  useTodosStore.setState({ bySession: {}, hydrated: new Set() });
+  vi.mocked(loadTodos).mockReset().mockResolvedValue([]);
+  vi.mocked(saveTodos).mockReset().mockResolvedValue(undefined);
   calls = 0;
   disk.clear();
   chats.clear();
@@ -214,6 +220,62 @@ async function interrupt() {
   return chat;
 }
 describe("D3 actual Chat, transport, run store and persistence boundary", () => {
+  const accepted: Todo[] = [{ id: "accepted", title: "Preserve the accepted obligation", status: "pending" }];
+
+  it("terminalizing an unhydrated run cannot overwrite the durable plan with an empty snapshot", async () => {
+    vi.mocked(loadTodos).mockResolvedValue(accepted);
+    await interrupt();
+    await flushTodoPersistence();
+    expect(saveTodos).not.toHaveBeenCalled();
+    expect(useTodosStore.getState().hydrated.has(id)).toBe(false);
+    await useTodosStore.getState().hydrate(id);
+    expect(useTodosStore.getState().bySession[id]).toEqual(accepted);
+  });
+
+  it("manual recovery waits for the accepted Todo snapshot to commit before effect-ledger admission", async () => {
+    await interrupt();
+    await flushTodoPersistence();
+    let release = () => {};
+    let entered = false;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    vi.mocked(saveTodos).mockImplementationOnce(async () => {
+      entered = true;
+      await gate;
+    });
+    useTodosStore.getState().setTodos(id, accepted);
+    let retry: Promise<boolean> | undefined;
+    try {
+      await vi.waitFor(() => expect(entered).toBe(true));
+      retry = retryInterruptedRun(id);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(history).not.toHaveBeenCalled();
+      expect(calls).toBe(1);
+    } finally {
+      release();
+      await retry;
+      await flushTodoPersistence();
+    }
+    expect(await retry).toBe(true);
+    expect(calls).toBe(2);
+    expect(useTodosStore.getState().bySession[id]).toEqual(accepted);
+  });
+
+  it("manual recovery fails closed after a rejected Todo persistence operation", async () => {
+    await interrupt();
+    await flushTodoPersistence();
+    vi.mocked(saveTodos).mockRejectedValueOnce(new Error("injected Todo write failure"));
+    useTodosStore.getState().setTodos(id, accepted);
+    try {
+      await expect(flushTodoPersistence()).rejects.toThrow("todo-persistence-failed");
+      expect(await retryInterruptedRun(id)).toBe(false);
+      expect(calls).toBe(1);
+      expect(history).not.toHaveBeenCalled();
+    } finally {
+      useTodosStore.getState().setTodos(id, accepted);
+      await flushTodoPersistence();
+    }
+  });
+
   it("F2 persists the stopped run and partial output across restart without recovery or tool replay", async () => {
     plans = [[...text(partial + " ".repeat(8200)), finish]];
     const chat = getOrCreateChat(id);

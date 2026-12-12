@@ -37,7 +37,7 @@ import { BUILTIN_AGENTS } from "../lib/agents";
 import { TERAX_CMD_RE } from "../lib/slashCommands";
 import { useAgentsStore } from "./agentsStore";
 import { usePlanStore } from "./planStore";
-import { flushTodoPersistence, getTodos } from "@/modules/ai/store/todoStore";
+import { flushTodoPersistence, getTodos, useTodosStore } from "@/modules/ai/store/todoStore";
 import { createContextAwareTransport } from "../lib/transport";
 import {
   describeAiErrorShape,
@@ -1125,7 +1125,9 @@ export async function retryInterruptedRun(sessionId: string): Promise<boolean> {
     active: usePlanStore.getState().active,
     queue: usePlanStore.getState().queue,
   });
-  const originalTodos = JSON.stringify(getTodos(sessionId));
+  let originalTodos = useTodosStore.getState().hydrated.has(sessionId)
+    ? JSON.stringify(getTodos(sessionId))
+    : undefined;
   chat.clearError();
   useChatStore.setState((current) => ({
     sessions: current.sessions.map((item) =>
@@ -1177,11 +1179,20 @@ export async function retryInterruptedRun(sessionId: string): Promise<boolean> {
           usePreferencesStore.getState().agentWorkspacePermissions,
         ]) !== originalPermissions ||
         JSON.stringify({ active: usePlanStore.getState().active, queue: usePlanStore.getState().queue }) !== originalPlan ||
-        JSON.stringify(getTodos(sessionId)) !== originalTodos)
+        (originalTodos !== undefined && JSON.stringify(getTodos(sessionId)) !== originalTodos))
       throw new Error("Interrupted-run recovery owner, permissions or plan changed before dispatch.");
   };
   try {
     checkOwner();
+    // The same captured run may recover only from accepted durable mission
+    // state, not an optimistic cache snapshot or an unhydrated empty plan.
+    await waitForRecovery(useTodosStore.getState().hydrate(sessionId), preparation.signal);
+    checkOwner();
+    checkTranscript();
+    originalTodos ??= JSON.stringify(getTodos(sessionId));
+    await waitForRecovery(flushTodoPersistence(), preparation.signal);
+    checkOwner();
+    checkTranscript();
     const sourceRoot = run.checkoutRoot ?? run.workspaceRoot;
     const initialWorkspaceRevision = sourceRoot
       ? await waitForRecovery(native.agentWorkspaceFingerprint(sourceRoot, run.workspaceEnvironment), preparation.signal)
@@ -1217,6 +1228,7 @@ export async function retryInterruptedRun(sessionId: string): Promise<boolean> {
       if (!latestWorkspace.revision || latestWorkspace.revision !== initialWorkspaceRevision.revision)
         throw new Error("Interrupted-run recovery workspace changed before dispatch.");
     }
+    await waitForRecovery(flushTodoPersistence(), preparation.signal);
     checkOwner();
     checkTranscript();
     lifecycle.update("completed");

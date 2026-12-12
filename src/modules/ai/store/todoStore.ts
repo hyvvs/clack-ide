@@ -5,8 +5,6 @@ import {
   saveTodos as persistSave,
   reconcileTodos,
   type Todo,
-  type TodoTerminalState,
-  terminalizeTodos,
 } from "@/modules/ai/lib/todos";
 import { create } from "zustand";
 
@@ -23,11 +21,9 @@ type TodosState = {
     ownerCurrent: () => boolean,
   ) => Promise<boolean>;
   prepareRun: (sessionId: string) => void;
-  finalizeRun: (sessionId: string, state: TodoTerminalState) => void;
   clearSession: (sessionId: string) => Promise<void>;
 };
 
-const persistQueues = new Map<string, Promise<void>>();
 // Every mission shares one underlying LazyStore file. Per-session queues alone
 // can interleave store.set/delete/save across sessions and publish a stale
 // whole-file snapshot. One writer chain serializes that existing native store.
@@ -35,7 +31,13 @@ let durableWriter: Promise<void> = Promise.resolve();
 const persistenceFailures = new Map<string, unknown>();
 
 export async function flushTodoPersistence(): Promise<void> {
-  await Promise.all([...persistQueues.values()]);
+  // Operations can be queued while a pending save is settling. Drain to a
+  // stable writer boundary instead of trusting an earlier queue snapshot.
+  let observed: Promise<void>;
+  do {
+    observed = durableWriter;
+    await observed;
+  } while (observed !== durableWriter);
   if (persistenceFailures.size)
     throw new Error("todo-persistence-failed: an accepted mission state was not durably written");
 }
@@ -57,11 +59,7 @@ function enqueuePersistence<T>(
     },
     (error) => { persistenceFailures.set(sessionId, error); },
   );
-  persistQueues.set(sessionId, settled);
   durableWriter = settled;
-  void settled.finally(() => {
-    if (persistQueues.get(sessionId) === settled) persistQueues.delete(sessionId);
-  });
   return committed;
 }
 
@@ -181,22 +179,6 @@ export const useTodosStore = create<TodosState>((set, get) => ({
       };
     });
     void queuePersistence(sessionId, () => persistDelete(sessionId));
-  },
-
-  finalizeRun(sessionId, terminalState) {
-    const current = get().bySession[sessionId] ?? [];
-    const finalized = terminalizeTodos(current, terminalState);
-    set((state) => {
-      const nextHydrated = new Set(state.hydrated);
-      nextHydrated.add(sessionId);
-      return {
-        bySession: { ...state.bySession, [sessionId]: finalized },
-        hydrated: nextHydrated,
-      };
-    });
-    void queuePersistence(sessionId, async () => {
-      await persistSave(sessionId, finalized);
-    });
   },
 
   async clearSession(sessionId) {
