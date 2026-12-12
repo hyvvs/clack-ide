@@ -501,14 +501,16 @@ impl SessionFile {
         value: Option<Value>,
         persist: impl FnOnce(&Path, &[u8]) -> Result<()>,
     ) -> Result<()> {
-        self.with_cache(path, |cache| {
+        let mut guard = self.0.lock().map_err(|e| e.to_string())?;
+        if guard.is_none() {
+            *guard = Some(Self::read_file(path)?);
+        }
+        let result = (|| {
+            let cache = guard.as_mut().ok_or("session_store_unavailable")?;
             let previous = cache.get(key).cloned();
             let revision_key = key
                 .strip_prefix("messages:")
                 .map(|id| format!("transcript-revision:{id}"));
-            let previous_revision = revision_key
-                .as_ref()
-                .and_then(|key| cache.get(key).cloned());
             if let Some(id) = key.strip_prefix("messages:") {
                 if let Some(meta) =
                     cache
@@ -539,33 +541,16 @@ impl SessionFile {
                     }
                 }
             }
-            let result = serde_json::to_vec(cache)
+            serde_json::to_vec(cache)
                 .map_err(|e| e.to_string())
-                .and_then(|bytes| persist(path, &bytes));
-            if result.is_err() {
-                // A directory sync can fail after atomic replacement succeeded.
-                // Keep the cache on the actual old-or-new durable file.
-                if let Some(disk) = fs::read(path)
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-                {
-                    *cache = disk;
-                } else {
-                    if let (Some(key), Some(revision)) = (revision_key, previous_revision) {
-                        cache.insert(key, revision);
-                    }
-                    match previous {
-                        Some(previous) => {
-                            cache.insert(key.into(), previous);
-                        }
-                        None => {
-                            cache.remove(key);
-                        }
-                    }
-                }
-            }
-            result
-        })
+                .and_then(|bytes| persist(path, &bytes))
+        })();
+        if result.is_err() {
+            // Replacement may have succeeded. If durable state cannot be
+            // read, invalidate the cache instead of reviving its predecessor.
+            *guard = Self::read_file(path).ok();
+        }
+        result
     }
 }
 
@@ -1312,6 +1297,35 @@ mod tests {
         assert_eq!(
             SessionFile::default().get(&path, "messages:a").unwrap(),
             None
+        );
+    }
+
+    #[test]
+    fn uncertain_execution_replacement_cannot_publish_from_stale_cache() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("custom-tools.json");
+        let store = SessionFile::default();
+        let old = json!([{"id":"effect","state":"running"}]);
+        let next = json!([{"id":"effect","state":"interrupted","effect":"unknown"}]);
+        store.set(&path, "executions", Some(old)).unwrap();
+        let mut replaced = Vec::new();
+        assert!(store
+            .update(&path, "executions", Some(next.clone()), |path, bytes| {
+                atomic_write(path, bytes)?;
+                replaced.extend_from_slice(bytes);
+                fs::write(path, b"{unreadable").map_err(|error| error.to_string())?;
+                Err("injected unreadable post-replacement state".into())
+            })
+            .is_err());
+        assert!(store.get(&path, "executions").is_err());
+        assert!(store.set(&path, "registry", Some(json!([]))).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"{unreadable");
+        fs::write(&path, replaced).unwrap();
+        assert_eq!(store.get(&path, "executions").unwrap(), Some(next.clone()));
+        store.set(&path, "registry", Some(json!([]))).unwrap();
+        assert_eq!(
+            SessionFile::default().get(&path, "executions").unwrap(),
+            Some(next)
         );
     }
 
