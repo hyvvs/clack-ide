@@ -777,7 +777,10 @@ fn view(registry: &Registry, access: &Access) -> Value {
 }
 fn registry_view(registry: &Registry, access: &Access, eligible_only: bool) -> Value {
     let entries: Vec<_> = registry.entries.iter()
-        .filter(|entry| if eligible_only { eligible(entry, access) } else { visible(entry, access) })
+        .filter(|entry| {
+            (if eligible_only { eligible(entry, access) } else { visible(entry, access) })
+                && mcp::viewable_definition(registry, access, &latest(entry).definition)
+        })
         .map(|entry| json!({
             "id": entry.id, "workspaceId": entry.workspace_id, "current": latest(entry),
             "versions": if eligible_only { vec![] } else if entry.workspace_id == access.workspace { entry.versions.clone() } else { vec![latest(entry).clone()] },

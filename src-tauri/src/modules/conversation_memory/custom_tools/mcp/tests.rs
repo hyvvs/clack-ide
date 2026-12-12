@@ -380,6 +380,146 @@ fn endpoints_scopes_assignments_and_capacity_are_bounded() {
     assert!(validate_registry(&registry).is_err());
 }
 #[test]
+fn registry_view_only_discloses_connections_currently_assigned_to_the_requester() {
+    let registry = ready();
+    let id = registry.connections[0].id.clone();
+    assert_eq!(visible_connections(&registry, &owner()).count(), 1);
+    let foreign_agents = Access {
+        agent: "builtin:reviewer".into(),
+        ..owner()
+    };
+    let foreign_chat = Access {
+        session: "other-conversation".into(),
+        ..owner()
+    };
+    let foreign_peer = Access {
+        session: "peer-task".into(),
+        run: Some(11),
+        ..owner()
+    };
+    let foreign_workspace = Access {
+        workspace: "local:/other".into(),
+        ..owner()
+    };
+    for foreign in [
+        &foreign_agents,
+        &foreign_chat,
+        &foreign_peer,
+        &foreign_workspace,
+    ] {
+        assert_eq!(visible_connections(&registry, foreign).count(), 0);
+    }
+    // Disabling does not hide a connection from its authorized owner, who
+    // still needs to see it to correct configuration or reauthorize.
+    let disabled = apply_connection(
+        &registry,
+        &owner(),
+        registry.revision,
+        ConnectionChange::Disable { id },
+    )
+    .unwrap();
+    assert_eq!(visible_connections(&disabled, &owner()).count(), 1);
+    assert_eq!(visible_connections(&disabled, &foreign_chat).count(), 0);
+
+    let mut scoped = config();
+    scoped.scope = "agent".into();
+    scoped.conversations.clear();
+    let shared = apply_connection(
+        &Registry::default(),
+        &owner(),
+        0,
+        ConnectionChange::Create { config: scoped },
+    )
+    .unwrap();
+    assert_eq!(visible_connections(&shared, &foreign_chat).count(), 1);
+    assert_eq!(visible_connections(&shared, &foreign_agents).count(), 0);
+
+    let discovered = discovery();
+    let registered = register(&registry, &owner(), &registry.connections[0], &discovered).unwrap();
+    let definition = &latest(&registered.entries[0]).definition;
+    assert!(viewable_definition(&registered, &owner(), definition));
+    for foreign in [
+        &foreign_agents,
+        &foreign_chat,
+        &foreign_peer,
+        &foreign_workspace,
+    ] {
+        assert!(!viewable_definition(&registered, foreign, definition));
+    }
+    let mut narrowed = definition.clone();
+    narrowed.agents = vec!["builtin:reviewer".into()];
+    assert!(!viewable_definition(&registered, &owner(), &narrowed));
+}
+#[test]
+fn withdrawn_server_tools_revoke_t1_authority_and_reappearance_needs_fresh_consent() {
+    let registry = ready();
+    let discovery = discovery();
+    let registered = register(&registry, &owner(), &registry.connections[0], &discovery).unwrap();
+    let id = registered.entries[0].id.clone();
+    let mut authorized = registered;
+    for action in [
+        Change::Authorize { id: id.clone() },
+        Change::Enable { id: id.clone() },
+    ] {
+        authorized = apply(
+            &authorized,
+            &owner(),
+            authorized.revision,
+            action,
+            Authority::NativeUser,
+        )
+        .unwrap();
+    }
+    assert!(eligible(&authorized.entries[0], &owner()));
+    let original_version = latest(&authorized.entries[0]).version;
+
+    let mut empty = discovery.clone();
+    empty.tools.clear();
+    empty.hash = "d".repeat(64);
+    let withdrawn = register(&authorized, &owner(), &authorized.connections[0], &empty).unwrap();
+    assert_eq!(withdrawn.entries.len(), 1);
+    assert_eq!(withdrawn.entries[0].id, id);
+    assert_eq!(latest(&withdrawn.entries[0]).status, "revoked");
+    assert!(latest(&withdrawn.entries[0]).invalidates_previous);
+    assert_eq!(latest(&withdrawn.entries[0]).version, original_version + 1);
+    assert!(!eligible(&withdrawn.entries[0], &owner()));
+    assert!(contract(
+        &withdrawn.connections[0],
+        &latest(&authorized.entries[0]).definition,
+        &empty
+    )
+    .is_err());
+
+    let repeated = register(&withdrawn, &owner(), &withdrawn.connections[0], &empty).unwrap();
+    assert_eq!(latest(&repeated.entries[0]).version, original_version + 1);
+    let mut restored = discovery;
+    restored.hash = "e".repeat(64);
+    let readded = register(&repeated, &owner(), &repeated.connections[0], &restored).unwrap();
+    assert_eq!(readded.entries.len(), 1);
+    assert_eq!(readded.entries[0].id, id);
+    assert_eq!(latest(&readded.entries[0]).status, "draft");
+    assert!(!latest(&readded.entries[0]).enabled);
+    assert!(!eligible(&readded.entries[0], &owner()));
+    assert!(contract(
+        &readded.connections[0],
+        &latest(&authorized.entries[0]).definition,
+        &restored
+    )
+    .is_err());
+    // Withdrawal and new discovery publication are atomic T1 operations:
+    // a duplicate or corrupt discovery cannot partly revoke the ledger.
+    let mut duplicate = restored;
+    duplicate.tools.push(duplicate.tools[0].clone());
+    assert!(register(
+        &authorized,
+        &owner(),
+        &authorized.connections[0],
+        &duplicate
+    )
+    .is_err());
+    assert_eq!(latest(&authorized.entries[0]).version, original_version);
+}
+#[test]
 fn reconnect_deduplicates_and_schema_changes_reset_t1_authorization() {
     let registry = ready();
     let discovered = discovery();

@@ -298,6 +298,26 @@ fn assigned_to(connection: &Connection, access: &Access) -> Result<()> {
     }
     Ok(())
 }
+pub(super) fn viewable_definition(
+    registry: &Registry,
+    access: &Access,
+    definition: &Definition,
+) -> bool {
+    let Binding::Mcp { server, .. } = &definition.binding else {
+        return true;
+    };
+    // The T1 registry exposes revision history and full tool definitions in
+    // its management view, not only the currently executable subset. Scope
+    // MCP observations by *current* connection ownership as well as the
+    // particular tool's possibly narrower assignment; stale definitions from
+    // earlier owners must not leak via the generic registry endpoint.
+    owned(registry, access, server)
+        .and_then(|connection| assigned_to(connection, access))
+        .is_ok()
+        && definition.agents.contains(&access.agent)
+        && (definition.scope != "conversation"
+            || definition.conversations.contains(&access.session))
+}
 fn allowed(connection: &Connection, access: &Access) -> Result<()> {
     assigned_to(connection, access)?;
     let version = current(connection);
@@ -496,6 +516,43 @@ fn register(
     discovery: &protocol::Discovery,
 ) -> Result<Registry> {
     let mut next = registry.clone();
+    let active_names: BTreeSet<_> = discovery
+        .tools
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect();
+    if discovery.tools.len() > protocol::MAX_DISCOVERED_TOOLS
+        || active_names.len() != discovery.tools.len()
+    {
+        return Err("mcp-discovery-invalid".into());
+    }
+    // A server can withdraw a tool without changing the connection revision.
+    // A pre-existing authorized T1 entry must not stay visibly executable or
+    // silently regain approval if that name reappears after a later reconnect.
+    // Preserve its history in the existing native T1 ledger, never delete it.
+    let withdrawn: Vec<_> = next
+        .entries
+        .iter()
+        .filter_map(|entry| {
+            let Binding::Mcp { server, tool, .. } = &latest(entry).definition.binding else {
+                return None;
+            };
+            (entry.workspace_id == access.workspace
+                && server == &connection.id
+                && !active_names.contains(tool.as_str())
+                && !matches!(latest(entry).status.as_str(), "revoked" | "removed"))
+            .then(|| entry.id.clone())
+        })
+        .collect();
+    for id in withdrawn {
+        next = apply(
+            &next,
+            access,
+            next.revision,
+            Change::Revoke { id },
+            Authority::NativeUser,
+        )?;
+    }
     for tool in &discovery.tools {
         let definition = definition(connection, discovery, tool);
         validate(&definition)?;
@@ -794,8 +851,20 @@ async fn connect_guard<T>(
     }
 }
 
+fn visible_connections<'a>(
+    registry: &'a Registry,
+    access: &'a Access,
+) -> impl Iterator<Item = &'a Connection> {
+    registry
+        .connections
+        .iter()
+        .filter(|connection| assigned_to(connection, access).is_ok())
+}
 fn connection_view(app: &tauri::AppHandle, registry: &Registry, access: &Access) -> Value {
-    let connections: Vec<_> = registry.connections.iter().filter(|c| c.workspace_id == access.workspace).map(|c| {
+    // Endpoint URLs, credential references, agent/conversation assignments,
+    // discovery fingerprints and tools are private to the assigned scope.
+    // Even a disabled connection is visible to its owner for reauthorization.
+    let connections: Vec<_> = visible_connections(registry, access).map(|c| {
         let version = current(c);
         let credential = secret(app, version.credential_ref.as_deref());
         let mut status = runtime(app, &c.id).ok().and_then(|r| {
