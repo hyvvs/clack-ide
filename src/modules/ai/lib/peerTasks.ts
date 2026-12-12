@@ -231,17 +231,21 @@ export function newPeerTaskId(): string {
   return `pt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 9)}`;
 }
 
-export async function loadPeerTasks(): Promise<PeerTask[]> {
+async function readPeerTaskSnapshot(): Promise<{ revision: number; tasks: PeerTask[] }> {
   const ledger = await invoke<{ revision: number; tasks: unknown[] }>(
     "peer_ledger_read",
   );
-  ledgerRevision = ledger.revision;
-  ledgerWrites = Promise.resolve();
-  const tasks = ledger.tasks.flatMap((value) => {
+  if (!ledger || !Number.isSafeInteger(ledger.revision) || ledger.revision < 0 || !Array.isArray(ledger.tasks) || ledger.tasks.length > PEER_TASK_MAX_STORED) {
+    throw new Error("peer_ledger_invalid_snapshot");
+  }
+  const ids = new Set<string>();
+  const tasks = ledger.tasks.map((value) => {
     const task = normalizePeerTask(value);
     if (!task && value && typeof value === "object" && "communication" in value)
       throw new Error("peer_communication_schema_unsupported");
-    return task ? [task] : [];
+    if (!task || ids.has(task.id)) throw new Error("peer_ledger_invalid_task");
+    ids.add(task.id);
+    return task;
   });
   for (const task of tasks) {
     for (const event of task.communication ?? []) {
@@ -256,7 +260,25 @@ export async function loadPeerTasks(): Promise<PeerTask[]> {
       }
     }
   }
-  return tasks;
+  return { revision: ledger.revision, tasks };
+}
+
+// Reference collection observes the ledger but never adopts its write revision.
+export async function readPeerTasks(): Promise<PeerTask[]> {
+  return (await readPeerTaskSnapshot()).tasks;
+}
+
+export async function loadPeerTasks(): Promise<PeerTask[]> {
+  // Only deliberate recovery/hydration may replace the local CAS base. Do not
+  // reset a writer while a concurrent mutation still depends on that base.
+  const observed = ledgerWrites;
+  await observed.catch(() => undefined);
+  if (observed !== ledgerWrites) throw new Error("peer_ledger_writer_changed");
+  const snapshot = await readPeerTaskSnapshot();
+  if (observed !== ledgerWrites) throw new Error("peer_ledger_writer_changed");
+  ledgerRevision = snapshot.revision;
+  ledgerWrites = Promise.resolve();
+  return snapshot.tasks;
 }
 
 export function peerLedgerRevision(): number {

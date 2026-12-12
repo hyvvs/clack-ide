@@ -38,7 +38,7 @@ vi.mock("@/modules/ai/lib/attachmentStore", () => ({
   storeAttachmentContent: vi.fn(),
 }));
 vi.mock("@/modules/ai/lib/peerTasks", () => ({
-  loadPeerTasks: vi.fn().mockResolvedValue([]),
+  readPeerTasks: vi.fn().mockResolvedValue([]),
   collectPeerTaskContentIds: vi.fn().mockReturnValue([]),
 }));
 

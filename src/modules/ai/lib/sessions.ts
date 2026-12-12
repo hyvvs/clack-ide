@@ -342,10 +342,10 @@ export async function reconcilePersistedAttachmentContent(
   if (additionalRetainIds) {
     for (const id of additionalRetainIds) retained.add(id);
   } else {
-    const { collectPeerTaskContentIds, loadPeerTasks } = await import(
+    const { collectPeerTaskContentIds, readPeerTasks } = await import(
       "./peerTasks"
     );
-    for (const id of collectPeerTaskContentIds(await loadPeerTasks())) {
+    for (const id of collectPeerTaskContentIds(await readPeerTasks())) {
       retained.add(id);
     }
   }
