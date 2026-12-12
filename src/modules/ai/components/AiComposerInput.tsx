@@ -351,6 +351,20 @@ export function AiComposerInput({
         )}
       </Popover>
 
+      {c.hasMission && !c.isBusy && (
+        <label className="flex items-center gap-2 px-1 text-[11px] text-muted-foreground">
+          <span>Mission</span>
+          <select
+            aria-label="Mission intent"
+            className="rounded border bg-background px-1.5 py-0.5 text-foreground"
+            value={c.missionIntent.kind}
+            onChange={(event) => c.selectFollowUp(event.target.value === "follow-up")}
+          >
+            <option value="new">New objective</option>
+            <option value="follow-up">Follow up on current mission</option>
+          </select>
+        </label>
+      )}
       {voiceRow.mounted && (
         <div data-state={voiceRow.state} className="clack-reveal">
           <div className="flex items-center gap-1.5 px-1 text-[11px] text-muted-foreground">

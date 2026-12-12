@@ -34,7 +34,7 @@ export async function localAgentRestart() {
     assert(messages?.length, "Original local mission history missing");
     conversations.push({ id: session.id, messages });
     if (session.run?.state === "completed") {
-      const todos = await loadTodos(session.id);
+      const todos = await loadTodos(session.id, session.mission?.id);
       assert(
         todos.length === 3 && todos.every((t) => t.status === "completed"),
         "Reported completed plan lost on restart",

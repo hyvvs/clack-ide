@@ -1012,6 +1012,35 @@ describe("active todo lifecycle", () => {
       .rejects.toThrow("stale_session_source");
     expect(useTodosStore.getState().bySession[SESSION_ID]).toEqual(accepted);
   });
+
+  it("admits a follow-up only for the exact mission revision and retains prior mission lineage", async () => {
+    const state = useChatStore.getState();
+    useChatStore.setState({
+      activeSessionId: SESSION_ID,
+      sessions: [{ id: SESSION_ID, title: "Run", createdAt: 1, updatedAt: 1 }],
+    });
+    const current = () => useChatStore.getState().sessions[0];
+    expect(state.beginRun(SESSION_ID).ok).toBe(true);
+    const first = current().mission;
+    if (!first || !current().run) throw new Error("Missing first mission");
+    await awaitRunAdmission(SESSION_ID, current().run?.startedAt ?? 0);
+    state.finishRun(SESSION_ID, "interrupted");
+    expect(state.beginRun(SESSION_ID, undefined, { missionIntent: {
+      kind: "follow-up", id: first.id, revision: first.revision,
+    }}).ok).toBe(true);
+    await awaitRunAdmission(SESSION_ID, current().run?.startedAt ?? 0);
+    const follow = current().mission;
+    expect(follow).toMatchObject({ id: first.id, revision: 2, generation: 2 });
+    state.finishRun(SESSION_ID, "completed");
+    expect(state.beginRun(SESSION_ID, undefined, { missionIntent: {
+      kind: "follow-up", id: first.id, revision: first.revision,
+    }}).ok).toBe(false);
+    expect(state.beginRun(SESSION_ID).ok).toBe(true);
+    await awaitRunAdmission(SESSION_ID, current().run?.startedAt ?? 0);
+    expect(current().mission).toMatchObject({ revision: 1, generation: 3 });
+    expect(current().mission?.id).not.toBe(first.id);
+    expect(current().missionHistory).toEqual([follow]);
+  });
 });
 
 describe("peer communication continuation", () => {

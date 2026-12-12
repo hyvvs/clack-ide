@@ -1,4 +1,5 @@
 import type { UIMessage } from "@ai-sdk/react";
+import type { MissionIdentity } from "./missionIdentity";
 import { invoke } from "@tauri-apps/api/core";
 import type { NormalizedAiError } from "@/modules/ai/lib/errors";
 import type { RunBudgetState } from "@/modules/ai/lib/runBudget";
@@ -26,6 +27,8 @@ export type ConversationProfile = {
 };
 
 export type SessionMeta = {
+  mission?: MissionIdentity;
+  missionHistory?: MissionIdentity[];
   fallback?: import("@/modules/ai/lib/inferenceFallback").FallbackPolicy;
   effortPreferences?: import("@/modules/ai/lib/reasoningEffort").EffortPreferences;
   modelRevision?: number;
@@ -52,6 +55,9 @@ export type RunMutationMode =
   | "isolated-worktree";
 
 export type SessionRun = {
+  missionId?: string;
+  missionRevision?: number;
+  executionGeneration?: number;
   customTools?: {
     revision: number | null;
     versions: import("@/modules/ai/lib/customTools").CapturedToolVersion[];

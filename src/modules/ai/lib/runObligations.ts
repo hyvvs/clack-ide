@@ -24,6 +24,8 @@ export type ValidationCheck = {
 export type ScopedObligationProof = {
   obligationId: string;
   sessionId: string;
+  missionId?: string;
+  executionGeneration?: number;
   workspaceId: string;
   runStartedAt: number;
   /** Opaque source/checkout revision captured by an independent verifier. */
@@ -272,6 +274,8 @@ export function inspectRunObligations(input: {
         !!run &&
         (run.checkoutId ?? run.workspaceId) === workspaceId &&
         p.runStartedAt === run.startedAt &&
+        p.missionId === run.missionId &&
+        p.executionGeneration === run.executionGeneration &&
         p.source === "trusted-validation" &&
         p.userTurnCount === userTurns &&
         !!input.currentRevision &&
@@ -309,7 +313,9 @@ export function inspectRunObligations(input: {
           c.workspaceId === workspaceId &&
           !!run &&
           (run.checkoutId ?? run.workspaceId) === workspaceId &&
-          c.runStartedAt === run.startedAt;
+          c.runStartedAt === run.startedAt &&
+          c.missionId === run.missionId &&
+          c.executionGeneration === run.executionGeneration;
         const correctTurns =
           c.userTurnCount === userTurns && !unmatchedInstructions;
         const unchanged =

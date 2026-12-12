@@ -77,6 +77,7 @@ import {
   chargeCompactionCall,
   awaitRunAdmission,
   isObservedRun,
+  isModelSelectionLocked,
 } from "./chatStore";
 
 import {
@@ -136,6 +137,8 @@ export async function sendPeerCommunicationToSession(
     if (!replyOnly) throw new Error("The child run is no longer active.");
     const started = state.beginRun(sessionId, undefined, {
       mutationMode: "read-only",
+      ...(session?.mission ? { missionIntent: { kind: "follow-up" as const,
+        id: session.mission.id, revision: session.mission.revision } } : {}),
     });
     if (!started.ok) throw new Error(started.reason);
   }
@@ -163,6 +166,7 @@ export async function sendPeerCommunicationToSession(
   try {
     await continuationCommit;
     const admitted = continuation.find((item) => item.id === sessionId)?.run;
+    if (admitted) await awaitRunAdmission(sessionId, admitted.startedAt);
     const current = useChatStore.getState().sessions.find((item) => item.id === sessionId)?.run;
     if (!admitted || current?.state !== "running" || current.startedAt !== admitted.startedAt)
       throw new Error("The communication recipient changed before dispatch.");
@@ -258,8 +262,9 @@ export function sessionToolContext(sessionId: string) {
       useChatStore.getState().live.readLeafBuffer(leafId),
     readCache,
     getSessionId: () => sessionId,
-    getRunId: () =>
-      owner()?.run?.state === "running" ? owner()?.run?.startedAt : undefined,
+    getRunId: () => activeRun()?.startedAt,
+    getMissionId: () => activeRun()?.missionId,
+    getExecutionGeneration: () => activeRun()?.executionGeneration,
     getUserTurnCount: () => chats.get(sessionId)?.messages.filter(m => m.role === "user").length,
     getCapturedToolVersions: () =>
       owner()?.run?.state === "running"
@@ -1035,6 +1040,7 @@ export async function sendMessageToSession(
     checkoutRoot?: string;
     mutationMode?: "read-only" | "shared-write" | "isolated-worktree";
     workspaceEnvironment?: import("@/modules/workspace/env").WorkspaceEnv;
+    missionIntent?: import("@/modules/ai/lib/missionIdentity").MissionIntent;
   },
 ): Promise<void> {
   const store = useChatStore.getState();
@@ -1050,17 +1056,26 @@ export async function sendMessageToSession(
     options,
   );
   if (!started.ok) throw new Error(started.reason);
-  const runModel = useChatStore
+  const admitted = useChatStore
     .getState()
-    .sessions.find((session) => session.id === sessionId)?.run?.modelId;
-  if (runModel) recordSelectedModelUse(runModel);
+    .sessions.find((session) => session.id === sessionId)?.run;
+  const ownerCurrent = () => {
+    const current = useChatStore.getState().sessions.find((session) => session.id === sessionId)?.run;
+    return !!admitted && current?.state === "running" &&
+      current.startedAt === admitted.startedAt && current.missionId === admitted.missionId &&
+      current.executionGeneration === admitted.executionGeneration;
+  };
+  if (admitted?.modelId) recordSelectedModelUse(admitted.modelId);
   try {
+    if (!admitted) throw new Error("Missing admitted mission run.");
+    await awaitRunAdmission(sessionId, admitted.startedAt);
+    if (!ownerCurrent()) throw new Error("Mission run changed before submission.");
     const chat = getOrCreateChat(sessionId);
     await chat.sendMessage(message);
     // SDK sendMessage settles after onError; a peer refusal must not become a completed task.
     if (options?.peerTaskId && chat.error) throw chat.error;
   } catch (error) {
-    recordTerminalAiFailure(sessionId, error);
+    if (ownerCurrent()) recordTerminalAiFailure(sessionId, error);
     throw error;
   }
 }
@@ -1073,19 +1088,8 @@ export async function sendMessage(text: string): Promise<boolean> {
     (session) => session.id === sessionId,
   )?.profile?.modelId;
   if (!profileModel || !hasKeyForModel(profileModel)) return false;
-  const c = getOrCreateChat(sessionId);
-  const started = state.beginRun(sessionId, commandNameFromMessage({ text }));
-  if (!started.ok) return false;
-  const runModel = useChatStore
-    .getState()
-    .sessions.find((session) => session.id === sessionId)?.run?.modelId;
-  if (runModel) recordSelectedModelUse(runModel);
-  try {
-    await c.sendMessage({ text });
-  } catch (error) {
-    recordTerminalAiFailure(sessionId, error);
-    throw error;
-  }
+  if (isModelSelectionLocked(sessionId, state)) return false;
+  await sendMessageToSession(sessionId, { text });
   return true;
 }
 

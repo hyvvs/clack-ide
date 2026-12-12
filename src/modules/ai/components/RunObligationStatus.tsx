@@ -33,8 +33,10 @@ export function RunObligationStatus({
     | "new-instruction";
 }) {
   const hydrate = useTodosStore((s) => s.hydrate);
-  const hydrated = useTodosStore((s) => s.hydrated.has(sessionId));
-  const todos = useTodosStore((s) => s.bySession[sessionId]) ?? EMPTY;
+  const hydrated = useTodosStore((s) => s.hydrated.has(sessionId) &&
+    s.missionBySession[sessionId] === run.missionId);
+  const todos = useTodosStore((s) => s.missionBySession[sessionId] === run.missionId
+    ? s.bySession[sessionId] : undefined) ?? EMPTY;
   const peerTasks = usePeerTaskStore((s) => s.tasks);
   const [witness, setWitness] = useState<{
     key: string;

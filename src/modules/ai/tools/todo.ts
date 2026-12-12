@@ -46,6 +46,8 @@ export function buildTodoTools(ctx: ToolContext) {
           return { error: "no active session; cannot persist todos" };
         const captured = {
           run: ctx.getRunId?.(),
+          mission: ctx.getMissionId?.(),
+          generation: ctx.getExecutionGeneration?.(),
           agent: ctx.getAgentId(),
           workspace: ctx.getWorkspaceId?.(),
         };
@@ -54,6 +56,8 @@ export function buildTodoTools(ctx: ToolContext) {
         const ownerCurrent = () =>
           ctx.getSessionId() === sessionId &&
           ctx.getRunId?.() === captured.run &&
+          ctx.getMissionId?.() === captured.mission &&
+          ctx.getExecutionGeneration?.() === captured.generation &&
           ctx.getAgentId() === captured.agent &&
           ctx.getWorkspaceId?.() === captured.workspace;
 
@@ -72,7 +76,7 @@ export function buildTodoTools(ctx: ToolContext) {
 
         const planError = await useTodosStore
           .getState()
-          .reconcilePlan(sessionId, normalized, ownerCurrent);
+          .reconcilePlan(sessionId, normalized, ownerCurrent, captured.mission);
         if (planError) return { error: planError };
 
         return {

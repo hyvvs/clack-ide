@@ -25,6 +25,7 @@ static MEMORY_EPOCH: LazyLock<String> =
 pub mod checkpoint;
 pub mod custom_tools;
 pub mod fallback;
+mod mission;
 pub mod peer_ledger;
 pub mod project;
 pub mod reasoning_effort;
@@ -394,6 +395,9 @@ fn provenance(meta: &Value) -> Value {
         "transportModelId",
         "customEndpointId",
         "peerTaskId",
+        "missionId",
+        "missionRevision",
+        "executionGeneration",
         "startedAt",
         "endedAt",
     ] {
@@ -1616,6 +1620,7 @@ pub async fn conversation_source_set(
             validate_session_entries(old)?;
             validate_session_entries(next)?;
             target_context::guard_session_updates(old, next)?;
+            mission::guard_updates(old, next)?;
             old.iter()
                 .chain(next)
                 .filter(|meta| !old.contains(meta) || !next.contains(meta))

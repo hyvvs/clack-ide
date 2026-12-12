@@ -1,0 +1,253 @@
+//! Mission admissions live in the existing native session source, not a second
+//! database. The ordinary source CAS cannot rewrite accepted mission lineage.
+use super::Result;
+use serde::Deserialize;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+
+const LIMIT: usize = 128;
+const MAX_SAFE: u64 = 9_007_199_254_740_991;
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Mission {
+    id: String,
+    revision: u64,
+    generation: u64,
+    run_starts: Vec<u64>,
+}
+
+fn uuid_identity(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()
+            }
+        })
+}
+
+fn lineage(meta: &Value) -> Result<Option<(Mission, Vec<Mission>)>> {
+    let Some(value) = meta.get("mission") else {
+        if meta.get("missionHistory").is_some()
+            || ["missionId", "missionRevision", "executionGeneration"]
+                .iter()
+                .any(|key| meta["run"].get(key).is_some())
+        {
+            return Err("mission_identity_missing".into());
+        }
+        return Ok(None);
+    };
+    let mission: Mission =
+        serde_json::from_value(value.clone()).map_err(|_| "mission_identity_invalid")?;
+    let history: Vec<Mission> = serde_json::from_value(
+        meta.get("missionHistory")
+            .cloned()
+            .ok_or("mission_history_missing")?,
+    )
+    .map_err(|_| "mission_history_invalid")?;
+    if history.len() > LIMIT {
+        return Err("mission_history_capacity".into());
+    }
+    let mut generation = 0u64;
+    let mut previous_start = None;
+    let mut ids = BTreeSet::new();
+    for record in history.iter().chain(std::iter::once(&mission)) {
+        if !uuid_identity(&record.id)
+            || !ids.insert(&record.id)
+            || record.run_starts.is_empty()
+            || record.run_starts.len() > LIMIT
+            || record.revision != record.run_starts.len() as u64
+        {
+            return Err("mission_lineage_invalid".into());
+        }
+        for &started in &record.run_starts {
+            if started > MAX_SAFE || previous_start.is_some_and(|prior| started <= prior) {
+                return Err("mission_execution_identity_invalid".into());
+            }
+            previous_start = Some(started);
+            generation = generation
+                .checked_add(1)
+                .ok_or("mission_generation_exhausted")?;
+        }
+        if record.generation != generation {
+            return Err("mission_generation_invalid".into());
+        }
+    }
+    let run = &meta["run"];
+    if run["missionId"].as_str() != Some(&mission.id)
+        || run["missionRevision"].as_u64() != Some(mission.revision)
+        || run["executionGeneration"].as_u64() != Some(mission.generation)
+        || run["startedAt"].as_u64() != previous_start
+    {
+        return Err("mission_run_owner_invalid".into());
+    }
+    Ok(Some((mission, history)))
+}
+
+pub(super) fn guard_updates(old: &[Value], next: &[Value]) -> Result<()> {
+    let mut previous_owners = BTreeMap::new();
+    for entry in old {
+        if let Some((mission, history)) = lineage(entry)? {
+            let owner = entry["id"].as_str().ok_or("memory_invalid_session")?;
+            for record in history.into_iter().chain(std::iter::once(mission)) {
+                if previous_owners.insert(record.id, owner).is_some() {
+                    return Err("mission_identity_duplicate".into());
+                }
+            }
+        }
+    }
+    let mut ids = BTreeSet::new();
+    for entry in next {
+        let prior = old.iter().find(|value| value["id"] == entry["id"]);
+        let previous = prior.map(lineage).transpose()?.flatten();
+        let current = lineage(entry)?;
+        let Some((mission, history)) = current else {
+            if previous.is_some() {
+                return Err("mission_identity_removed".into());
+            }
+            // Legacy source import and same-generation recovery remain readable.
+            if prior.is_some_and(|prior| {
+                entry["run"]["state"] == "running"
+                    && prior["run"]["startedAt"] != entry["run"]["startedAt"]
+            }) {
+                return Err("mission_admission_required".into());
+            }
+            continue;
+        };
+        for record in history.iter().chain(std::iter::once(&mission)) {
+            if previous_owners
+                .get(&record.id)
+                .is_some_and(|owner| entry["id"].as_str() != Some(*owner))
+            {
+                return Err("mission_identity_owner_changed".into());
+            }
+            if !ids.insert(record.id.clone()) {
+                return Err("mission_identity_duplicate".into());
+            }
+        }
+        if let Some((previous_mission, previous_history)) = previous {
+            if mission == previous_mission && history == previous_history {
+                if entry["run"]["state"] == "running"
+                    && prior.is_some_and(|prior| {
+                        !matches!(
+                            prior["run"]["state"].as_str(),
+                            Some("running" | "interrupted")
+                        )
+                    })
+                {
+                    return Err("mission_execution_settled".into());
+                }
+                continue;
+            }
+            if prior.is_some_and(|prior| prior["run"]["state"] == "running")
+                || entry["run"]["state"] != "running"
+                || mission.generation != previous_mission.generation + 1
+            {
+                return Err("mission_admission_stale".into());
+            }
+            if mission.id == previous_mission.id {
+                if history != previous_history
+                    || mission.revision != previous_mission.revision + 1
+                    || mission.run_starts.len() != previous_mission.run_starts.len() + 1
+                    || !mission.run_starts.starts_with(&previous_mission.run_starts)
+                {
+                    return Err("mission_follow_up_lineage_invalid".into());
+                }
+            } else {
+                let mut expected = previous_history;
+                expected.push(previous_mission);
+                if history != expected || mission.revision != 1 {
+                    return Err("mission_new_lineage_invalid".into());
+                }
+            }
+        } else if !history.is_empty()
+            || mission.revision != 1
+            || entry["run"]["state"] != "running"
+            || prior.is_some_and(|prior| {
+                prior["run"]["state"] == "running"
+                    || prior["run"]["startedAt"].as_u64().is_some_and(|start| {
+                        entry["run"]["startedAt"]
+                            .as_u64()
+                            .is_some_and(|next| next <= start)
+                    })
+            })
+        {
+            return Err("mission_initial_admission_invalid".into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    const A: &str = "11111111-1111-4111-8111-111111111111";
+    const B: &str = "22222222-2222-4222-8222-222222222222";
+
+    fn session(
+        id: &str,
+        mission: &str,
+        starts: &[u64],
+        generation: u64,
+        history: Value,
+        state: &str,
+    ) -> Value {
+        json!({"id": id, "mission": {"id":mission,"revision":starts.len(),"generation":generation,"runStarts":starts},
+            "missionHistory":history, "run":{"state":state,"startedAt":starts.last().unwrap(),"missionId":mission,
+                "missionRevision":starts.len(),"executionGeneration":generation}})
+    }
+
+    #[test]
+    fn mission_follow_up_preserves_identity_and_new_objective_preserves_history() {
+        let first = session("chat", A, &[10], 1, json!([]), "running");
+        guard_updates(&[], &[first.clone()]).unwrap();
+        let mut ended = first.clone();
+        ended["run"]["state"] = "interrupted".into();
+        guard_updates(&[first], &[ended.clone()]).unwrap();
+        let follow = session("chat", A, &[10, 20], 2, json!([]), "running");
+        guard_updates(&[ended], &[follow.clone()]).unwrap();
+        let mut settled = follow.clone();
+        settled["run"]["state"] = "completed".into();
+        let next = session("chat", B, &[30], 3, json!([settled["mission"]]), "running");
+        assert!(guard_updates(&[follow], &[next.clone()]).is_err());
+        guard_updates(&[settled.clone()], &[next.clone()]).unwrap();
+        let mut forged = next.clone();
+        forged["missionHistory"][0]["runStarts"][0] = 9.into();
+        assert!(guard_updates(&[settled], &[forged]).is_err());
+        let mut stale = next.clone();
+        stale["run"]["executionGeneration"] = 2.into();
+        assert!(guard_updates(&[next], &[stale]).is_err());
+    }
+
+    #[test]
+    fn canonical_identity_cannot_disappear_or_move_to_another_session() {
+        let first = session("chat", A, &[10], 1, json!([]), "running");
+        let legacy = json!({"id":"chat","run":{"state":"running","startedAt":10}});
+        assert!(guard_updates(&[first.clone()], &[legacy]).is_err());
+        let duplicate = session("other", A, &[20], 1, json!([]), "running");
+        assert!(guard_updates(&[first.clone()], &[first, duplicate]).is_err());
+    }
+
+    #[test]
+    fn replacing_a_session_cannot_transfer_its_mission_identity() {
+        let first = session("chat", A, &[10], 1, json!([]), "running");
+        let moved = session("other", A, &[20], 1, json!([]), "running");
+        assert!(guard_updates(&[first], &[moved]).is_err());
+    }
+
+    #[test]
+    fn settled_generation_cannot_be_reactivated_without_a_new_admission() {
+        let first = session("chat", A, &[10], 1, json!([]), "running");
+        for state in ["cancelled", "completed", "failed"] {
+            let mut settled = first.clone();
+            settled["run"]["state"] = state.into();
+            assert!(guard_updates(&[settled], &[first.clone()]).is_err());
+        }
+        let mut interrupted = first.clone();
+        interrupted["run"]["state"] = "interrupted".into();
+        guard_updates(&[interrupted], &[first]).unwrap();
+    }
+}

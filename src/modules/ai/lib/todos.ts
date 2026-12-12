@@ -15,6 +15,8 @@ export type NativeTodoCheck = {
   purpose: string;
   command: string;
   sessionId: string;
+  missionId?: string;
+  executionGeneration?: number;
   workspaceId: string;
   runStartedAt: number;
   userTurnCount: number;
@@ -98,7 +100,8 @@ export type TodoTerminalState =
   | "failed";
 
 const STORE_PATH = "terax-ai-todos.json";
-const todosKey = (sessionId: string) => `todos:${sessionId}`;
+const todosKey = (sessionId: string, missionId?: string) =>
+  missionId ? `mission-todos:${sessionId}:${missionId}` : `todos:${sessionId}`;
 
 // All accepted mission publications already await explicit save(). A delayed
 // plugin autosave could instead commit a tentative or rejected cache mutation.
@@ -139,11 +142,11 @@ async function commitTodoValue(key: string, value: Todo[] | undefined): Promise<
   }
 }
 
-export async function loadTodos(sessionId: string): Promise<Todo[]> {
+export async function loadTodos(sessionId: string, missionId?: string): Promise<Todo[]> {
   return withTodoStore(async () => {
-    const value = await store.get<unknown>(todosKey(sessionId));
+    const value = await store.get<unknown>(todosKey(sessionId, missionId));
     if (value === null || value === undefined) return [];
-    if (!validStoredTodos(value, sessionId))
+    if (!validStoredTodos(value, sessionId, missionId))
       throw new Error("todo-ledger-corrupt: persisted mission obligations require review");
     return value;
   });
@@ -152,16 +155,17 @@ export async function loadTodos(sessionId: string): Promise<Todo[]> {
 export async function saveTodos(
   sessionId: string,
   todos: Todo[],
+  missionId?: string,
 ): Promise<void> {
-  if (!validStoredTodos(todos, sessionId))
+  if (!validStoredTodos(todos, sessionId, missionId))
     throw new Error("todo-ledger-invalid: refusing a corrupt mission snapshot");
-  await withTodoStore(() => commitTodoValue(todosKey(sessionId), todos));
+  await withTodoStore(() => commitTodoValue(todosKey(sessionId, missionId), todos));
 }
 
-export async function deleteTodos(sessionId: string): Promise<void> {
+export async function deleteTodos(sessionId: string, missionId?: string): Promise<void> {
   // Deletion is a durable mission-state transition too. Without save(), an
   // app restart can restore a plan that the UI already told the user was gone.
-  await withTodoStore(() => commitTodoValue(todosKey(sessionId), undefined));
+  await withTodoStore(() => commitTodoValue(todosKey(sessionId, missionId), undefined));
 }
 
 export function newTodoId(): string {
@@ -201,7 +205,7 @@ export function validateTodos(todos: Todo[]): string | null {
 /** Durable source is untrusted until its shape and owning session's native
  * verification receipts are checked. Corrupt records cannot be interpreted as
  * an empty requirement ledger or silently replaced by the next model plan. */
-export function validStoredTodos(value: unknown, sessionId: string): value is Todo[] {
+export function validStoredTodos(value: unknown, sessionId: string, missionId?: string): value is Todo[] {
   const statuses: readonly string[] = [
     "pending", "in_progress", "blocked", "completed", "cancelled", "interrupted", "failed",
   ];
@@ -229,6 +233,9 @@ export function validStoredTodos(value: unknown, sessionId: string): value is To
             if (!check || typeof check !== "object" || Array.isArray(check)) return true;
             const receipt = check as Record<string, unknown>;
             return receipt.sessionId !== sessionId ||
+              receipt.missionId !== missionId ||
+              (missionId !== undefined && (typeof receipt.executionGeneration !== "number" ||
+                !Number.isSafeInteger(receipt.executionGeneration) || receipt.executionGeneration < 1)) ||
               !checkStatuses.includes(receipt.status as string) ||
               ["id", "purpose", "command", "workspaceId", "qualification"].some(key =>
                 typeof receipt[key] !== "string" || !(receipt[key] as string)) ||

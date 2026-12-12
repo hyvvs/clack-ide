@@ -10,18 +10,20 @@ import { create } from "zustand";
 
 type TodosState = {
   bySession: Record<string, Todo[]>;
+  missionBySession: Record<string, string | undefined>;
   hydrated: Set<string>;
   hydrate: (sessionId: string) => Promise<void>;
+  restoreMissionScopes: (scopes: Record<string, string | undefined>) => void;
   setTodos: (sessionId: string, todos: Todo[]) => void;
-  reconcilePlan: (sessionId: string, todos: Todo[], ownerCurrent?: () => boolean) => Promise<string | null>;
+  reconcilePlan: (sessionId: string, todos: Todo[], ownerCurrent?: () => boolean, missionId?: string) => Promise<string | null>;
   recordNativeCheck: (
     sessionId: string,
     todoId: string,
     receipt: NativeTodoCheck,
     ownerCurrent: () => boolean,
   ) => Promise<boolean>;
-  prepareRun: (sessionId: string) => void;
-  clearSession: (sessionId: string) => Promise<void>;
+  prepareMission: (sessionId: string, missionId: string, ownerCurrent: () => boolean) => Promise<void>;
+  clearSession: (sessionId: string, missionIds?: string[]) => Promise<void>;
 };
 
 // Every mission shares one underlying LazyStore file. Per-session queues alone
@@ -71,14 +73,29 @@ function queuePersistence(sessionId: string, operation: () => Promise<void>): Pr
 
 export const useTodosStore = create<TodosState>((set, get) => ({
   bySession: {},
+  missionBySession: {},
   hydrated: new Set(),
 
+  restoreMissionScopes(scopes) {
+    set((state) => {
+      const bySession = { ...state.bySession };
+      const hydrated = new Set(state.hydrated);
+      for (const id of Object.keys(scopes)) {
+        if (state.missionBySession[id] === scopes[id]) continue;
+        delete bySession[id];
+        hydrated.delete(id);
+      }
+      return { bySession, hydrated, missionBySession: scopes };
+    });
+  },
+
   async hydrate(sessionId) {
+    const missionId = get().missionBySession[sessionId];
     if (get().hydrated.has(sessionId)) return;
     await durableWriter;
-    const todos = await persistLoad(sessionId);
+    const todos = missionId ? await persistLoad(sessionId, missionId) : await persistLoad(sessionId);
     set((state) => {
-      if (state.hydrated.has(sessionId)) return state;
+      if (state.missionBySession[sessionId] !== missionId || state.hydrated.has(sessionId)) return state;
       const nextHydrated = new Set(state.hydrated);
       nextHydrated.add(sessionId);
       return {
@@ -89,6 +106,7 @@ export const useTodosStore = create<TodosState>((set, get) => ({
   },
 
   setTodos(sessionId, todos) {
+    const missionId = get().missionBySession[sessionId];
     set((state) => {
       const nextHydrated = new Set(state.hydrated);
       nextHydrated.add(sessionId);
@@ -97,17 +115,20 @@ export const useTodosStore = create<TodosState>((set, get) => ({
         hydrated: nextHydrated,
       };
     });
-    void queuePersistence(sessionId, () => persistSave(sessionId, todos));
+    void queuePersistence(sessionId, () => missionId ? persistSave(sessionId, todos, missionId) : persistSave(sessionId, todos));
   },
-  async reconcilePlan(sessionId, todos, ownerCurrent = () => true) {
+  async reconcilePlan(sessionId, todos, ownerCurrent = () => true, expectedMission) {
     if (!ownerCurrent()) return "todo-run-owner-stale";
+    const missionId = get().missionBySession[sessionId];
+    if (missionId !== expectedMission) return "todo-mission-owner-stale";
+    const currentScope = () => ownerCurrent() && get().missionBySession[sessionId] === missionId;
     try {
       if (!get().hydrated.has(sessionId)) await get().hydrate(sessionId);
       // The tool may acknowledge a mission requirement only after the actual
       // existing native Todo store has completed its save. Serialize the entire
       // read/reconcile/save/publish transaction with all other Todo mutations.
       return await enqueuePersistence(sessionId, async () => {
-        if (!ownerCurrent()) return "todo-run-owner-stale";
+        if (!currentScope()) return "todo-run-owner-stale";
         const previous = get().bySession[sessionId];
         let next: Todo[];
         try {
@@ -115,8 +136,9 @@ export const useTodosStore = create<TodosState>((set, get) => ({
         } catch (error) {
           return String(error);
         }
-        await persistSave(sessionId, next);
-        if (!ownerCurrent() || get().bySession[sessionId] !== previous)
+        if (missionId) await persistSave(sessionId, next, missionId);
+        else await persistSave(sessionId, next);
+        if (!currentScope() || get().bySession[sessionId] !== previous)
           return "todo-run-owner-stale";
         set((state) => {
           if (state.bySession[sessionId] !== previous) return state;
@@ -134,13 +156,16 @@ export const useTodosStore = create<TodosState>((set, get) => ({
     }
   },
   async recordNativeCheck(sessionId, todoId, receipt, ownerCurrent) {
+    const missionId = get().missionBySession[sessionId];
+    const currentScope = () => ownerCurrent() && get().missionBySession[sessionId] === missionId;
     try {
       const error = await enqueuePersistence(sessionId, async () => {
         const current = get().bySession[sessionId];
         if (
-          !ownerCurrent() ||
+          !currentScope() ||
           !current ||
           receipt.sessionId !== sessionId ||
+          receipt.missionId !== missionId ||
           !current.some((t) => t.id === todoId && !t.superseded)
         )
           return "todo-check-owner-or-requirement-stale";
@@ -153,8 +178,9 @@ export const useTodosStore = create<TodosState>((set, get) => ({
           return "todo-check-retention-bound";
         // A receipt ID is evidence of a committed observation, not an intent
         // to save one. Keep it invisible until the shared writer has saved it.
-        await persistSave(sessionId, next);
-        if (!ownerCurrent() || get().bySession[sessionId] !== current)
+        if (missionId) await persistSave(sessionId, next, missionId);
+        else await persistSave(sessionId, next);
+        if (!currentScope() || get().bySession[sessionId] !== current)
           return "todo-check-owner-or-requirement-stale";
         set((state) => ({
           bySession: { ...state.bySession, [sessionId]: next },
@@ -169,27 +195,34 @@ export const useTodosStore = create<TodosState>((set, get) => ({
     }
   },
 
-  prepareRun(sessionId) {
-    set((state) => {
-      const nextHydrated = new Set(state.hydrated);
-      nextHydrated.add(sessionId);
-      return {
-        bySession: { ...state.bySession, [sessionId]: [] },
-        hydrated: nextHydrated,
-      };
-    });
-    void queuePersistence(sessionId, () => persistDelete(sessionId));
+  async prepareMission(sessionId, missionId, ownerCurrent) {
+    // New objectives select a different existing-store key. Never erase the
+    // prior accepted ledger; follow-ups reload precisely their own scope.
+    await durableWriter;
+    if (!ownerCurrent()) throw new Error("Mission owner changed before preparation.");
+    const todos = await persistLoad(sessionId, missionId);
+    if (!ownerCurrent()) throw new Error("Mission owner changed during preparation.");
+    set((state) => ({
+      bySession: { ...state.bySession, [sessionId]: todos },
+      missionBySession: { ...state.missionBySession, [sessionId]: missionId },
+      hydrated: new Set(state.hydrated).add(sessionId),
+    }));
   },
 
-  async clearSession(sessionId) {
+  async clearSession(sessionId, missionIds = []) {
     set((state) => {
       const next = { ...state.bySession };
       delete next[sessionId];
+      const scopes = { ...state.missionBySession };
+      delete scopes[sessionId];
       const nextHydrated = new Set(state.hydrated);
       nextHydrated.delete(sessionId);
-      return { bySession: next, hydrated: nextHydrated };
+      return { bySession: next, missionBySession: scopes, hydrated: nextHydrated };
     });
-    await queuePersistence(sessionId, () => persistDelete(sessionId));
+    await queuePersistence(sessionId, async () => {
+      for (const missionId of new Set(missionIds)) await persistDelete(sessionId, missionId);
+      await persistDelete(sessionId);
+    });
   },
 }));
 

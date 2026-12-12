@@ -21,8 +21,10 @@ const EMPTY_TODOS: Todo[] = [];
 
 export function TodoStrip({ sessionId }: Props) {
   const hydrate = useTodosStore((s) => s.hydrate);
+  const missionId = useChatStore((state) =>
+    state.sessions.find((session) => session.id === sessionId)?.mission?.id);
   const todos =
-    useTodosStore((s) => (sessionId ? s.bySession[sessionId] : undefined)) ??
+    useTodosStore((s) => (sessionId && s.missionBySession[sessionId] === missionId ? s.bySession[sessionId] : undefined)) ??
     EMPTY_TODOS;
   const runState = useChatStore(
     (state) =>

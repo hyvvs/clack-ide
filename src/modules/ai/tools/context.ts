@@ -2,6 +2,8 @@ import type { WorkspaceEnv } from "@/modules/workspace/env";
 
 export type ToolContext = {
   getRunId?: () => number | undefined;
+  getMissionId?: () => string | undefined;
+  getExecutionGeneration?: () => number | undefined;
   getUserTurnCount?: () => number | undefined;
   getCapturedToolVersions?: () =>
     | import("@/modules/ai/lib/customTools").CapturedToolVersion[]

@@ -735,7 +735,7 @@ export async function runRealLocalProduct(config: Configuration) {
         messages: await loadMessages(session.id),
         todos:
           phase === "restart"
-            ? await loadTodos(session.id)
+            ? await loadTodos(session.id, session.mission?.id)
             : getTodos(session.id),
         memory: await loadConversationMemory({
           sessionId: session.id,

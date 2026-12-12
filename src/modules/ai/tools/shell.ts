@@ -75,12 +75,16 @@ export function buildShellTools(ctx: ToolContext) {
             error: "verification Todo identity is not accepted in this session",
           };
         const runStartedAt = ctx.getRunId?.();
+        const missionId = ctx.getMissionId?.();
+        const executionGeneration = ctx.getExecutionGeneration?.();
         const userTurnCount = ctx.getUserTurnCount?.();
         const workspaceId = ctx.getWorkspaceId?.();
         const agentId = ctx.getAgentId();
         const ownerCurrent = () =>
           ctx.getSessionId() === sid &&
           ctx.getRunId?.() === runStartedAt &&
+          ctx.getMissionId?.() === missionId &&
+          ctx.getExecutionGeneration?.() === executionGeneration &&
           ctx.getUserTurnCount?.() === userTurnCount &&
           ctx.getWorkspaceId?.() === workspaceId &&
           ctx.getAgentId() === agentId;
@@ -118,6 +122,7 @@ export function buildShellTools(ctx: ToolContext) {
             ),
             command: command.slice(0, 240),
             sessionId: sid,
+            ...(missionId ? { missionId, executionGeneration } : {}),
             workspaceId,
             runStartedAt,
             userTurnCount,

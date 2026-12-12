@@ -21,6 +21,7 @@ import {
   type ProviderId,
 } from "../config";
 import { flushTodoPersistence, useTodosStore } from "./todoStore";
+import { admitMission, type MissionIntent } from "../lib/missionIdentity";
 import { usePlanStore } from "./planStore";
 import type { AgentUsage } from "../lib/agent";
 import {
@@ -244,6 +245,7 @@ type StoreState = {
       checkoutRoot?: string;
       mutationMode?: "read-only" | "shared-write" | "isolated-worktree";
       workspaceEnvironment?: WorkspaceEnv;
+      missionIntent?: MissionIntent;
     },
   ) => { ok: true } | { ok: false; reason: string };
   startRunBatch: (id: string) => { isLogicalContinuation: boolean };
@@ -724,6 +726,14 @@ export const useChatStore = create<StoreState>((set, get) => ({
     if (isModelSelectionLocked(id, get())) {
       return { ok: false, reason: "This chat is already running." };
     }
+    const now = Math.max(Date.now(), (session.run?.startedAt ?? 0) + 1);
+    let admission: ReturnType<typeof admitMission>;
+    try {
+      admission = admitMission(session.mission, session.missionHistory ?? [],
+        options?.missionIntent ?? { kind: "new" }, now);
+    } catch (error) {
+      return { ok: false, reason: String(error) };
+    }
     const profile =
       session.profile ??
       createConversationProfile({
@@ -793,17 +803,20 @@ export const useChatStore = create<StoreState>((set, get) => ({
     if (transportIdentity.providerEvidence)
       capturedProviderModelEvidence.set(id, structuredClone(transportIdentity.providerEvidence));
     else capturedProviderModelEvidence.delete(id);
-    const now = Date.now();
     capturedAgentPersonas.set(id, { agentId, startedAt: now, name: agent.name, instructions: agent.instructions });
     const previous = get().sessions;
     const next = previous.map((session) =>
       session.id === id
         ? {
             ...session,
+            ...admission,
             profileVersion: 1,
             profile,
             run: {
               state: "running" as const,
+              missionId: admission.mission.id,
+              missionRevision: admission.mission.revision,
+              executionGeneration: admission.mission.generation,
               agentId,
               modelId,
               providerId: transportIdentity.providerId,
@@ -868,11 +881,13 @@ export const useChatStore = create<StoreState>((set, get) => ({
     const ready = Promise.resolve(saveSessionsList(next, previous)).then(async () => {
       const ownerCurrent = () => {
         const run = get().sessions.find((item) => item.id === id)?.run;
-        return run?.state === "running" && run.startedAt === now;
+        return run?.state === "running" && run.startedAt === now &&
+          run.missionId === admission.mission.id &&
+          run.executionGeneration === admission.mission.generation;
       };
       if (!ownerCurrent()) throw new Error("Run owner changed before preparation.");
-      useTodosStore.getState().prepareRun(id);
       await flushTodoPersistence();
+      await useTodosStore.getState().prepareMission(id, admission.mission.id, ownerCurrent);
       if (!ownerCurrent()) throw new Error("Run owner changed during preparation.");
     });
     runAdmissions.set(id, { startedAt: now, ready });
@@ -1190,6 +1205,9 @@ export const useChatStore = create<StoreState>((set, get) => ({
     // Only the native process owner can distinguish an interrupted previous
     // process from a live run in another renderer.
     const sessions = profiled.sessions;
+    useTodosStore.getState().restoreMissionScopes(Object.fromEntries(
+      sessions.map((session) => [session.id, session.mission?.id]),
+    ));
     await Promise.all(
       sessions.filter((session) => session.run?.state === "interrupted")
         .map((session) => useTodosStore.getState().hydrate(session.id)),
@@ -1390,7 +1408,10 @@ export const useChatStore = create<StoreState>((set, get) => ({
     const cleanup = async () => {
       await deleteSessionData(id);
       clearChatPermissions(id);
-      await useTodosStore.getState().clearSession(id);
+      const deleted = previous.find((session) => session.id === id);
+      const missionIds = [...(deleted?.missionHistory ?? []), ...(deleted?.mission ? [deleted.mission] : [])]
+        .map((mission) => mission.id);
+      await useTodosStore.getState().clearSession(id, missionIds);
     };
 
     set((state) => {

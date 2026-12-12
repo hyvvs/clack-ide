@@ -9,15 +9,15 @@ const persistence = vi.hoisted(() => ({
 
 vi.mock("./todos", async (original) => ({
   ...(await original<typeof import("./todos")>()),
-  loadTodos: vi.fn(async (id: string) => structuredClone(persistence.disk.get(id) ?? [])),
-  saveTodos: vi.fn(async (id: string, value: unknown) => {
+  loadTodos: vi.fn(async (id: string, mission?: string) => structuredClone(persistence.disk.get(mission ? `${id}:${mission}` : id) ?? [])),
+  saveTodos: vi.fn(async (id: string, value: unknown, mission?: string) => {
     persistence.writes++;
     await persistence.pending;
     if (persistence.fail) throw new Error("injected disk publication failure");
-    persistence.disk.set(id, structuredClone(value));
+    persistence.disk.set(mission ? `${id}:${mission}` : id, structuredClone(value));
   }),
-  deleteTodos: vi.fn(async (id: string) => {
-    persistence.disk.delete(id);
+  deleteTodos: vi.fn(async (id: string, mission?: string) => {
+    persistence.disk.delete(mission ? `${id}:${mission}` : id);
   }),
 }));
 
@@ -45,10 +45,33 @@ beforeEach(async () => {
   await flushTodoPersistence();
   persistence.disk.clear();
   persistence.writes = 0;
-  useTodosStore.setState({ bySession: {}, hydrated: new Set() });
+  useTodosStore.setState({ bySession: {}, missionBySession: {}, hydrated: new Set() });
 });
 
 describe("AR0/AR1 accepted Todo mission durability", () => {
+  it("preserves prior obligations across a new objective and restores the exact mission after restart", async () => {
+    const store = useTodosStore.getState();
+    persistence.disk.set(sessionId, [plan("legacy")]);
+    await store.prepareMission(sessionId, "mission-a", () => true);
+    expect(await store.reconcilePlan(sessionId, [plan("first")], () => true, "mission-a")).toBeNull();
+    await store.prepareMission(sessionId, "mission-a", () => true);
+    expect(useTodosStore.getState().bySession[sessionId]).toEqual([plan("first")]);
+    expect(await store.reconcilePlan(sessionId, [plan("follow-up")], () => true, "mission-a")).toBeNull();
+    const accepted = [plan("follow-up"), plan("first")];
+    await store.prepareMission(sessionId, "mission-b", () => true);
+    expect(useTodosStore.getState().bySession[sessionId]).toEqual([]);
+    expect(await store.reconcilePlan(sessionId, [plan("foreign")], () => true, "mission-a"))
+      .toBe("todo-mission-owner-stale");
+    expect(await store.reconcilePlan(sessionId, [plan("second")], () => true, "mission-b")).toBeNull();
+    expect(persistence.disk.get(`${sessionId}:mission-a`)).toEqual(accepted);
+    expect(persistence.disk.get(sessionId)).toEqual([plan("legacy")]);
+    useTodosStore.setState({ bySession: {}, missionBySession: {}, hydrated: new Set() });
+    store.restoreMissionScopes({ [sessionId]: "mission-b" });
+    await store.hydrate(sessionId);
+    expect(useTodosStore.getState().bySession[sessionId]).toEqual([plan("second")]);
+    expect(persistence.disk.get(`${sessionId}:mission-a`)).toEqual(accepted);
+  });
+
   it("acknowledges a plan only after the existing persistent store has committed it", async () => {
     const owner = { run: 44, session: sessionId, workspace: "local:/a", agent: "builtin:coder" };
     let publish = () => {};
@@ -104,6 +127,10 @@ describe("AR0/AR1 accepted Todo mission durability", () => {
       beforeRevision: "hash-a", afterRevision: "hash-a", qualification: "native-source" };
     const valid = [{ ...original, nativeChecks: [receipt] }];
     expect(validStoredTodos(valid, sessionId)).toBe(true);
+    const scoped = [{ ...original, nativeChecks: [{ ...receipt, missionId: "mission-a", executionGeneration: 1 }] }];
+    expect(validStoredTodos(scoped, sessionId, "mission-a")).toBe(true);
+    expect(validStoredTodos(scoped, sessionId, "mission-b")).toBe(false);
+    expect(validStoredTodos(valid, sessionId, "mission-a")).toBe(false);
     for (const candidate of [
       { ...original, status: "verified-and-complete" },
       { ...original, supersedesIds: ["other", "other"] },
