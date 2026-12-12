@@ -222,6 +222,25 @@ async function interrupt() {
 describe("D3 actual Chat, transport, run store and persistence boundary", () => {
   const accepted: Todo[] = [{ id: "accepted", title: "Preserve the accepted obligation", status: "pending" }];
 
+  it("durably advances canonical execution generation without revising the accepted instruction", async () => {
+    const mission = { id: "11111111-1111-4111-8111-111111111111", revision: 1, generation: 1, runStarts: [1] };
+    useChatStore.setState(s => ({ sessions: s.sessions.map(session => ({ ...session,
+      mission, missionHistory: [], run: { ...session.run!, missionId: mission.id,
+        missionRevision: 1, executionGeneration: 1 },
+    })) }));
+    await interrupt();
+    expect(await retryInterruptedRun(id)).toBe(true);
+    await awaitSessionWrites(id);
+    expect(run()).toMatchObject({ startedAt: 1, missionId: mission.id, missionRevision: 1,
+      executionGeneration: 2, recoveryAttempts: 1 });
+    expect(useChatStore.getState().sessions[0].mission).toEqual({ ...mission, generation: 2, recoveryStarts: [1] });
+    const recovered = invoke.mock.calls.find(([command, args]) => command === "conversation_source_set" &&
+      args.key === "sessions" && args.value[0].run?.recoveryAttempts === 1 && args.value[0].run?.state === "running");
+    expect(recovered?.[1].expected[0].mission).toEqual(mission);
+    expect(recovered?.[1].value[0].mission).toEqual({ ...mission, generation: 2, recoveryStarts: [1] });
+    expect(calls).toBe(2);
+  });
+
   it("terminalizing an unhydrated run cannot overwrite the durable plan with an empty snapshot", async () => {
     vi.mocked(loadTodos).mockResolvedValue(accepted);
     await interrupt();

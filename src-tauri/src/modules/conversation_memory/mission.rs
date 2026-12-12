@@ -15,6 +15,8 @@ struct Mission {
     revision: u64,
     generation: u64,
     run_starts: Vec<u64>,
+    #[serde(default)]
+    recovery_starts: Vec<u64>,
 }
 
 pub(super) fn uuid_identity(id: &str) -> bool {
@@ -59,6 +61,15 @@ fn lineage(meta: &Value) -> Result<Option<(Mission, Vec<Mission>)>> {
             || record.run_starts.is_empty()
             || record.run_starts.len() > LIMIT
             || record.revision != record.run_starts.len() as u64
+            || record.recovery_starts.len() > record.run_starts.len()
+            || record
+                .recovery_starts
+                .windows(2)
+                .any(|pair| pair[0] >= pair[1])
+            || record
+                .recovery_starts
+                .iter()
+                .any(|start| !record.run_starts.contains(start))
         {
             return Err("mission_lineage_invalid".into());
         }
@@ -68,7 +79,7 @@ fn lineage(meta: &Value) -> Result<Option<(Mission, Vec<Mission>)>> {
             }
             previous_start = Some(started);
             generation = generation
-                .checked_add(1)
+                .checked_add(1 + u64::from(record.recovery_starts.contains(&started)))
                 .ok_or("mission_generation_exhausted")?;
         }
         if record.generation != generation {
@@ -80,6 +91,8 @@ fn lineage(meta: &Value) -> Result<Option<(Mission, Vec<Mission>)>> {
         || run["missionRevision"].as_u64() != Some(mission.revision)
         || run["executionGeneration"].as_u64() != Some(mission.generation)
         || run["startedAt"].as_u64() != previous_start
+        || (mission.recovery_starts.last() == previous_start.as_ref()
+            && run["recoveryAttempts"].as_u64() != Some(1))
     {
         return Err("mission_run_owner_invalid".into());
     }
@@ -128,14 +141,13 @@ pub(super) fn guard_updates(old: &[Value], next: &[Value]) -> Result<()> {
             }
         }
         if let Some((previous_mission, previous_history)) = previous {
+            let prior_run = &prior.ok_or("mission_prior_missing")?["run"];
+            let next_run = &entry["run"];
+            let old_attempts = prior_run["recoveryAttempts"].as_u64().unwrap_or(0);
+            let next_attempts = next_run["recoveryAttempts"].as_u64().unwrap_or(0);
             if mission == previous_mission && history == previous_history {
-                if entry["run"]["state"] == "running"
-                    && prior.is_some_and(|prior| {
-                        !matches!(
-                            prior["run"]["state"].as_str(),
-                            Some("running" | "interrupted")
-                        )
-                    })
+                if (next_run["state"] == "running" && prior_run["state"] != "running")
+                    || old_attempts != next_attempts
                 {
                     return Err("mission_execution_settled".into());
                 }
@@ -147,23 +159,75 @@ pub(super) fn guard_updates(old: &[Value], next: &[Value]) -> Result<()> {
             {
                 return Err("mission_admission_stale".into());
             }
+            // An explicit recovery is another execution of the same accepted
+            // instruction. Preserve its logical run and requirement revision,
+            // but never revive the previous generation's write authority.
+            if mission.id == previous_mission.id && mission.revision == previous_mission.revision {
+                let mut expected = previous_mission.clone();
+                expected.generation += 1;
+                expected.recovery_starts.push(
+                    *expected
+                        .run_starts
+                        .last()
+                        .ok_or("mission_run_owner_invalid")?,
+                );
+                if history != previous_history
+                    || mission != expected
+                    || !matches!(prior_run["state"].as_str(), Some("interrupted" | "failed"))
+                    || old_attempts != 0
+                    || next_attempts != 1
+                    || [
+                        "agentId",
+                        "modelId",
+                        "workspaceId",
+                        "workspaceRoot",
+                        "checkoutId",
+                        "checkoutRoot",
+                        "peerTaskId",
+                        "providerId",
+                        "transportModelId",
+                        "customEndpointId",
+                        "selfHosted",
+                        "workspaceEnvironment",
+                        "mutationMode",
+                        "agentPermissionAuthority",
+                        "reasoning",
+                        "customTools",
+                        "commandName",
+                    ]
+                    .iter()
+                    .any(|key| prior_run[*key] != next_run[*key])
+                {
+                    return Err("mission_recovery_lineage_invalid".into());
+                }
+                continue;
+            }
+            if next_attempts != 0 {
+                return Err("mission_admission_stale".into());
+            }
             if mission.id == previous_mission.id {
                 if history != previous_history
                     || mission.revision != previous_mission.revision + 1
                     || mission.run_starts.len() != previous_mission.run_starts.len() + 1
                     || !mission.run_starts.starts_with(&previous_mission.run_starts)
+                    || mission.recovery_starts != previous_mission.recovery_starts
                 {
                     return Err("mission_follow_up_lineage_invalid".into());
                 }
             } else {
                 let mut expected = previous_history;
                 expected.push(previous_mission);
-                if history != expected || mission.revision != 1 {
+                if history != expected
+                    || mission.revision != 1
+                    || !mission.recovery_starts.is_empty()
+                {
                     return Err("mission_new_lineage_invalid".into());
                 }
             }
         } else if !history.is_empty()
             || mission.revision != 1
+            || !mission.recovery_starts.is_empty()
+            || entry["run"]["recoveryAttempts"].as_u64().unwrap_or(0) != 0
             || entry["run"]["state"] != "running"
             || prior.is_some_and(|prior| {
                 prior["run"]["state"] == "running"
@@ -203,17 +267,17 @@ mod tests {
     #[test]
     fn mission_follow_up_preserves_identity_and_new_objective_preserves_history() {
         let first = session("chat", A, &[10], 1, json!([]), "running");
-        guard_updates(&[], &[first.clone()]).unwrap();
+        guard_updates(&[], std::slice::from_ref(&first)).unwrap();
         let mut ended = first.clone();
         ended["run"]["state"] = "interrupted".into();
-        guard_updates(&[first], &[ended.clone()]).unwrap();
+        guard_updates(&[first], std::slice::from_ref(&ended)).unwrap();
         let follow = session("chat", A, &[10, 20], 2, json!([]), "running");
-        guard_updates(&[ended], &[follow.clone()]).unwrap();
+        guard_updates(&[ended], std::slice::from_ref(&follow)).unwrap();
         let mut settled = follow.clone();
         settled["run"]["state"] = "completed".into();
         let next = session("chat", B, &[30], 3, json!([settled["mission"]]), "running");
-        assert!(guard_updates(&[follow], &[next.clone()]).is_err());
-        guard_updates(&[settled.clone()], &[next.clone()]).unwrap();
+        assert!(guard_updates(&[follow], std::slice::from_ref(&next)).is_err());
+        guard_updates(std::slice::from_ref(&settled), std::slice::from_ref(&next)).unwrap();
         let mut forged = next.clone();
         forged["missionHistory"][0]["runStarts"][0] = 9.into();
         assert!(guard_updates(&[settled], &[forged]).is_err());
@@ -226,9 +290,9 @@ mod tests {
     fn canonical_identity_cannot_disappear_or_move_to_another_session() {
         let first = session("chat", A, &[10], 1, json!([]), "running");
         let legacy = json!({"id":"chat","run":{"state":"running","startedAt":10}});
-        assert!(guard_updates(&[first.clone()], &[legacy]).is_err());
+        assert!(guard_updates(std::slice::from_ref(&first), &[legacy]).is_err());
         let duplicate = session("other", A, &[20], 1, json!([]), "running");
-        assert!(guard_updates(&[first.clone()], &[first, duplicate]).is_err());
+        assert!(guard_updates(std::slice::from_ref(&first), &[first.clone(), duplicate]).is_err());
     }
 
     #[test]
@@ -244,10 +308,36 @@ mod tests {
         for state in ["cancelled", "completed", "failed"] {
             let mut settled = first.clone();
             settled["run"]["state"] = state.into();
-            assert!(guard_updates(&[settled], &[first.clone()]).is_err());
+            assert!(guard_updates(&[settled], std::slice::from_ref(&first)).is_err());
         }
         let mut interrupted = first.clone();
         interrupted["run"]["state"] = "interrupted".into();
-        guard_updates(&[interrupted], &[first]).unwrap();
+        assert!(guard_updates(&[interrupted], &[first]).is_err());
+    }
+
+    #[test]
+    fn explicit_recovery_advances_generation_without_revising_requirements() {
+        let first = session("chat", A, &[10], 1, json!([]), "running");
+        for state in ["interrupted", "failed"] {
+            let mut settled = first.clone();
+            settled["run"]["state"] = state.into();
+            let mut retry = session("chat", A, &[10], 2, json!([]), "running");
+            retry["mission"]["recoveryStarts"] = json!([10]);
+            retry["run"]["recoveryAttempts"] = 1.into();
+            guard_updates(&[settled], std::slice::from_ref(&retry)).unwrap();
+            let mut stopped = retry.clone();
+            stopped["run"]["state"] = "interrupted".into();
+            let mut duplicate = retry.clone();
+            duplicate["mission"]["generation"] = 3.into();
+            duplicate["mission"]["recoveryStarts"] = json!([10, 10]);
+            duplicate["run"]["executionGeneration"] = 3.into();
+            duplicate["run"]["recoveryAttempts"] = 2.into();
+            assert!(guard_updates(std::slice::from_ref(&stopped), &[duplicate]).is_err());
+            let mut follow = session("chat", A, &[10, 20], 3, json!([]), "running");
+            follow["mission"]["recoveryStarts"] = json!([10]);
+            guard_updates(std::slice::from_ref(&stopped), &[follow]).unwrap();
+            let next = session("chat", B, &[20], 3, json!([stopped["mission"]]), "running");
+            guard_updates(&[stopped], &[next]).unwrap();
+        }
     }
 }

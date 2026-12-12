@@ -342,6 +342,24 @@ describe("durable Agent cancellation initiator", () => {
     });
     expect(useChatStore.getState().sessions[0].run?.stop?.source).toBe("parent-signal");
   });
+  it("does not attach an old parent signal to a recovered generation of the same logical run", () => {
+    seed(100);
+    const missionId = "11111111-1111-4111-8111-111111111111";
+    useChatStore.setState(s => ({ sessions: s.sessions.map(session => ({ ...session,
+      run: { ...session.run!, missionId, missionRevision: 1, executionGeneration: 1 },
+    })) }));
+    const old = inferenceScopeForSession(SESSION_ID);
+    useChatStore.setState(s => ({ sessions: s.sessions.map(session => ({ ...session,
+      run: { ...session.run!, executionGeneration: 2, recoveryAttempts: 1 },
+    })) }));
+    expect(old?.isCurrent()).toBe(false);
+    old?.onStop?.({ source: "parent-signal", reason: "parent-abort" });
+    expect(useChatStore.getState().sessions[0].run?.stop).toBeUndefined();
+    const current = inferenceScopeForSession(SESSION_ID);
+    expect(current?.isCurrent()).toBe(true);
+    current?.onStop?.({ source: "explicit-user", reason: "user-stop" });
+    expect(useChatStore.getState().sessions[0].run?.stop?.source).toBe("explicit-user");
+  });
   it("marks beforeunload-origin abort distinctly, through the production registry", () => {
     const scope = seed();
     const abort = vi.fn();

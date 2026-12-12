@@ -21,7 +21,7 @@ import {
   type ProviderId,
 } from "../config";
 import { flushTodoPersistence, useTodosStore } from "./todoStore";
-import { admitMission, type MissionIntent } from "../lib/missionIdentity";
+import { admitMission, sameExecution, type MissionIntent } from "../lib/missionIdentity";
 import { usePlanStore } from "./planStore";
 import type { AgentUsage } from "../lib/agent";
 import {
@@ -337,11 +337,12 @@ export function inferenceScopeForSession(sessionId: string) {
         .sessions.find((s) => s.id === sessionId)?.run;
       return (
         latest?.state === "running" &&
-        latest.startedAt === run.startedAt &&
-        latest.recoveryAttempts === run.recoveryAttempts
+        sameExecution(latest, run)
       );
     },
     onStop: (cause: RunStopCause) => {
+      const latest = useChatStore.getState().sessions.find((s) => s.id === sessionId)?.run;
+      if (!sameExecution(latest, run)) return;
       useChatStore.getState().recordRunStop(sessionId, cause, run.startedAt);
     },
   };

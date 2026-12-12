@@ -17,6 +17,7 @@ import {
 import { contextDigest } from "@/modules/ai/lib/targetContext";
 import { agentPermissionAuthoritySnapshot } from "@/modules/ai/lib/permissions";
 import { saveSessionsList } from "@/modules/ai/lib/sessions";
+import { recoverMission, sameExecution } from "@/modules/ai/lib/missionIdentity";
 import { waitForRecovery } from "@/modules/ai/lib/providerRetry";
 import { beginInference } from "@/modules/ai/lib/inferenceLifecycle";
 import { InferenceTransportError } from "@/modules/ai/lib/inferenceErrors";
@@ -168,7 +169,7 @@ export async function sendPeerCommunicationToSession(
     const admitted = continuation.find((item) => item.id === sessionId)?.run;
     if (admitted) await awaitRunAdmission(sessionId, admitted.startedAt);
     const current = useChatStore.getState().sessions.find((item) => item.id === sessionId)?.run;
-    if (!admitted || current?.state !== "running" || current.startedAt !== admitted.startedAt)
+    if (current?.state !== "running" || !sameExecution(current, admitted))
       throw new Error("The communication recipient changed before dispatch.");
     await chat.sendMessage({ role: "user", parts: [{ type: "text", text }] });
     if (chat.error) throw chat.error;
@@ -301,10 +302,12 @@ function makeChat(sessionId: string): Chat<UIMessage> {
         throw new Error("No active conversation run for context preparation.");
       await awaitRunAdmission(sessionId, run.startedAt);
       await awaitSessionWrites(sessionId);
-      if (owner()?.run?.state !== "running" || owner()?.run?.startedAt !== run.startedAt)
+      if (owner()?.run?.state !== "running" || !sameExecution(owner()?.run, run))
         throw new Error("Conversation run changed before context preparation.");
       const originals = JSON.parse(JSON.stringify(messages)) as UIMessage[];
       await captureSessionTools(sessionId, toolContext);
+      if (owner()?.run?.state !== "running" || !sameExecution(owner()?.run, run))
+        throw new Error("Conversation execution changed during tool capture.");
       await persistCompactionSource(sessionId, originals);
       return {
         hasTargetContext: !!session.targetContext,
@@ -314,7 +317,7 @@ function makeChat(sessionId: string): Chat<UIMessage> {
         prepareCheckpoint: async () => {
           const matches = () => {
             const current = owner()?.run;
-            return current?.state === "running" && current.startedAt === run.startedAt && current.workspaceId === run.workspaceId && current.modelId === run.modelId && current.agentId === run.agentId;
+            return current?.state === "running" && sameExecution(current, run) && current.workspaceId === run.workspaceId && current.modelId === run.modelId && current.agentId === run.agentId;
           };
           if (!matches()) return null;
           await persistCompactionSource(sessionId, chats.get(sessionId)?.messages ?? originals);
@@ -327,7 +330,7 @@ function makeChat(sessionId: string): Chat<UIMessage> {
         confirmWriteSources: async (candidates) => {
           const check = () => {
             const current = owner()?.run;
-            if (current?.state !== "running" || current.startedAt !== run.startedAt || current.workspaceId !== run.workspaceId || current.modelId !== run.modelId || current.agentId !== run.agentId)
+            if (current?.state !== "running" || !sameExecution(current, run) || current.workspaceId !== run.workspaceId || current.modelId !== run.modelId || current.agentId !== run.agentId)
               throw new Error("The captured conversation changed during write-source confirmation.");
           };
           return confirmWriteSources({
@@ -350,7 +353,7 @@ function makeChat(sessionId: string): Chat<UIMessage> {
         remainingCalls: () => {
           const current = owner()?.run;
           return current?.state === "running" &&
-            current.startedAt === run.startedAt &&
+            sameExecution(current, run) &&
             current.budget
             ? Math.max(
                 0,
@@ -358,7 +361,10 @@ function makeChat(sessionId: string): Chat<UIMessage> {
               )
             : 0;
         },
-        chargeCall: () => chargeCompactionCall(sessionId, run.startedAt),
+        chargeCall: () => {
+          if (!sameExecution(owner()?.run, run)) throw new Error("Conversation execution changed before charging preparation.");
+          return chargeCompactionCall(sessionId, run.startedAt);
+        },
       };
     },
     onOptimized: (optimized) => {
@@ -1138,8 +1144,11 @@ export async function retryInterruptedRun(sessionId: string): Promise<boolean> {
     state.pendingApprovalsBySession[sessionId]?.length
   )
     return false;
+  let recoveredMission: ReturnType<typeof recoverMission>;
+  try { recoveredMission = recoverMission(session.mission, run); } catch { return false; }
   const resumed = {
     ...run,
+    ...(recoveredMission ? { executionGeneration: recoveredMission.generation } : {}),
     state: "running" as const,
     endedAt: undefined,
     error: undefined,
@@ -1167,7 +1176,7 @@ export async function retryInterruptedRun(sessionId: string): Promise<boolean> {
     : undefined;
   chat.clearError();
   const resumedSessions = state.sessions.map((item) =>
-      item.id === sessionId ? { ...item, run: resumed } : item,
+      item.id === sessionId ? { ...item, ...(recoveredMission ? { mission: recoveredMission } : {}), run: resumed } : item,
     );
   useChatStore.setState({ sessions: resumedSessions });
   state.patchAgentMeta(sessionId, {
