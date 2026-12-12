@@ -40,6 +40,13 @@ export async function targetContextFixture(
       (args as { key?: string }).key?.startsWith("transcript:"))
     return { revision: 0, messages: null };
   if (command === "conversation_session_get" &&
+      (args as { key?: string }).key?.startsWith("mission-restoration:")) {
+    const id = (args as { key: string }).key.slice("mission-restoration:".length);
+    const session = acknowledgedSessions.find(item => item.id === id);
+    return { sessionId: id, mission: session?.mission, missionHistory: session?.missionHistory,
+      execution: transcriptExecution(session?.run), revision: 0, messages: structuredClone(acknowledgedTranscripts.get(id)) };
+  }
+  if (command === "conversation_session_get" &&
       (args as { key?: string }).key?.startsWith("mission-context:")) {
     const id = (args as { key: string }).key.slice("mission-context:".length);
     const session = acknowledgedSessions.find(item => item.id === id);

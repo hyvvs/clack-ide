@@ -1,6 +1,6 @@
 import type { UIMessage } from "ai";
 import { describe, expect, it } from "vitest";
-import { compileMissionContext } from "./missionContext";
+import { compileMissionContext, restoreMissingInstructions } from "./missionContext";
 import { transcriptExecution, type SessionMeta } from "./sessions";
 
 const id = "11111111-1111-4111-8111-111111111111";
@@ -22,6 +22,22 @@ const snapshot = () => ({
 });
 
 describe("deterministic mission context", () => {
+  it("restores only missing protected originals into an exact durable prefix, with a retained SDK tail", () => {
+    const middle: UIMessage = { id: "middle", role: "assistant", parts: [{ type: "text", text: "Earlier result" }] };
+    const tail: UIMessage = { id: "tail", role: "assistant", parts: [] };
+    const durable = [originals[0], middle, originals[1]];
+    const captured = [middle, originals[1], tail];
+    expect(restoreMissingInstructions(captured, durable, ["one", "two"])).toEqual([...durable, tail]);
+    expect(captured).toEqual([middle, originals[1], tail]);
+    for (const contradictory of [
+      [originals[1], middle, tail],
+      [originals[1], tail],
+      [middle, { ...originals[1], parts: [] }, tail],
+      [middle, originals[1], originals[1], tail],
+      [middle],
+    ]) expect(() => restoreMissingInstructions(contradictory, durable, ["one", "two"])).toThrow(/safely restore/);
+    expect(() => restoreMissingInstructions(captured, [middle, originals[1]], ["one", "two"])).toThrow(/safely restore/);
+  });
   it("retains scoped obligations and exact original references without elevating user text", () => {
     const source = snapshot();
     const packet = compileMissionContext(source, session, originals);

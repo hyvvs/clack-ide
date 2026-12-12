@@ -1360,6 +1360,9 @@ pub async fn conversation_session_get(app: tauri::AppHandle, key: String) -> Res
         if let Some(id) = key.strip_prefix("mission-context:") {
             return mission_context::read(&app, id).map(Some);
         }
+        if let Some(id) = key.strip_prefix("mission-restoration:") {
+            return mission_context::read_restoration(&app, id).map(Some);
+        }
         app.state::<MemoryState>()
             .sessions
             .get(&session_path(&app)?, &key)

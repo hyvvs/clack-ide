@@ -18,6 +18,32 @@ type Snapshot = {
   unattributedToolEffects: unknown[];
 };
 
+/** Only reinsert omitted protected originals into an otherwise exact durable
+ * prefix. No guessed placement, edited originals, arbitrary history restore,
+ * or replacement of the SDK's already captured final message. */
+export function restoreMissingInstructions(originals: UIMessage[], durable: UIMessage[], ids: readonly string[]): UIMessage[] {
+  const invalid = () => new Error("Cannot safely restore the accepted instruction into contradictory or incomplete conversation history.");
+  const protectedIds = new Set(ids);
+  const present = new Set(originals.map(message => message.id));
+  const durableIds = new Set(durable.map(message => message.id));
+  if (present.size !== originals.length || durableIds.size !== durable.length ||
+      protectedIds.size !== ids.length ||
+      canonicalJson(durable.filter(message => protectedIds.has(message.id)).map(message => message.id)) !== canonicalJson(ids) ||
+      durable.some(message => protectedIds.has(message.id) && message.role !== "user"))
+    throw invalid();
+  const retained = durable.filter(message => present.has(message.id) || !protectedIds.has(message.id));
+  if (retained.length > originals.length ||
+      retained.some((message, index) => canonicalJson(message) !== canonicalJson(originals[index])))
+    throw invalid();
+  const tail = originals.slice(retained.length);
+  if (tail.some(message => durableIds.has(message.id) || protectedIds.has(message.id)))
+    throw invalid();
+  const restored = [...durable, ...tail];
+  if (!originals.length || canonicalJson(restored[restored.length - 1]) !== canonicalJson(originals[originals.length - 1]))
+    throw invalid();
+  return restored;
+}
+
 /** Compile authoritative native state as data. User instructions remain in
  * their original protected transcript roles, not duplicated as system text. */
 export function compileMissionContext(snapshot: Snapshot, session: SessionMeta, originals: readonly UIMessage[], allowPeerText = false): string {

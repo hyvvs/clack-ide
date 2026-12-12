@@ -32,6 +32,7 @@ import {
   savedProviderModelSelectionId,
 } from "@/modules/ai/lib/savedProviderModels";
 import type { SessionMeta, SessionRunState } from "@/modules/ai/lib/sessions";
+import { saveMessages } from "@/modules/ai/lib/sessions";
 import { getOrCreateChat, sendMessageToSession } from "./chatRuntime";
 import {
   cancelRun,
@@ -211,6 +212,53 @@ afterEach(() => {
 });
 
 describe("model switching in an existing chat", () => {
+  it.each(["restore", "stale", "concurrent", "cancelled"] as const)("handles %s of a lost accepted original before persisting and dispatching a follow-up", async (policy) => {
+    const chat = getOrCreateChat("chat-a");
+    await sendMessageToSession("chat-a", { text: "ORIGINAL_RESTORATION_MARKER" });
+    expect(chat.error).toBeUndefined();
+    useChatStore.getState().finishRun("chat-a", "completed");
+    const previous = structuredClone(chat.messages);
+    const original = previous[0];
+    const mission = useChatStore.getState().sessions[0].mission;
+    if (!mission) throw new Error("Missing test admission");
+    await saveMessages("chat-a", previous);
+    const save = vi.mocked(saveMessages).getMockImplementation();
+    if (!save) throw new Error("Missing test persistence");
+    vi.mocked(saveMessages).mockImplementation(async (id, messages, execution) => {
+      if (!messages.some(message => message.id === original.id))
+        throw new Error("mission_instruction_missing");
+      await save(id, messages, execution);
+    });
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      const source = await targetContextFixture(command, args);
+      if (command === "conversation_session_get" && (args as { key?: string }).key?.startsWith("mission-restoration:") && source && typeof source === "object") {
+        if (policy === "stale") return { ...source, revision: 1 };
+        if (policy === "concurrent") chat.messages = [...chat.messages, { id: "concurrent-tail", role: "assistant", parts: [] }];
+        if (policy === "cancelled") {
+          useChatStore.getState().finishRun("chat-a", "cancelled");
+          await chat.stop();
+        }
+      }
+      return source;
+    });
+    chat.messages = chat.messages.filter(message => message.id !== original.id);
+    await sendMessageToSession("chat-a", { text: "Follow-up after context loss" }, {
+      missionIntent: { kind: "follow-up", id: mission.id, revision: mission.revision },
+    });
+    if (policy !== "restore") {
+      expect(requests).toHaveLength(1);
+      expect(chat.messages.some(message => message.id === original.id)).toBe(false);
+      if (policy === "concurrent") expect(chat.messages.some(message => message.id === "concurrent-tail")).toBe(true);
+      if (policy === "cancelled") expect(useChatStore.getState().sessions[0].run?.state).toBe("cancelled");
+      return;
+    }
+    expect(chat.error).toBeUndefined();
+    expect(requests).toHaveLength(2);
+    expect(requests[1].messages).toEqual(expect.arrayContaining([
+      expect.objectContaining({ role: "user", content: expect.stringContaining("ORIGINAL_RESTORATION_MARKER") }),
+    ]));
+    expect(chat.messages[0]).toEqual(original);
+  });
   it("requires acknowledged mission context before an actual provider request", async () => {
     vi.mocked(invoke).mockImplementation(async (command, args) => {
       if (command === "conversation_session_get" && (args as { key?: string }).key?.startsWith("mission-context:")) return null;

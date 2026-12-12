@@ -1,5 +1,6 @@
 import type { UIMessage } from "@ai-sdk/react";
 import { boundInstructionIds, type MissionIdentity } from "./missionIdentity";
+import { canonicalJson } from "./canonicalJson";
 import { invoke } from "@tauri-apps/api/core";
 import type { NormalizedAiError } from "@/modules/ai/lib/errors";
 import type { RunBudgetState } from "@/modules/ai/lib/runBudget";
@@ -126,6 +127,34 @@ export function adoptTranscriptSource(id: string, messages: UIMessage[] | undefi
   if (transcriptWriters.get(id)?.tail)
     throw new Error("Previous transcript publication is still pending.");
   transcriptWriters.set(id, { base: (messages && transcriptSources.get(messages)) ?? { revision: 0 } });
+}
+
+/** Observe an independently reread native source only at our already owned
+ * revision. Never promote a newer observation to the writer's predecessor. */
+export async function loadOwnedRestorationSource(session: SessionMeta): Promise<{
+  messages: UIMessage[];
+  assertCurrent: () => void;
+}> {
+  const writer = transcriptWriters.get(session.id);
+  if (!writer || writer.tail || writer.failure || session.run?.state !== "running" || !session.mission)
+    throw new Error("No acknowledged owned transcript for instruction restoration.");
+  const base = writer.base;
+  const assertCurrent = () => {
+    if (transcriptWriters.get(session.id) !== writer || writer.base !== base || writer.tail || writer.failure)
+      throw new Error("Instruction restoration source changed or belongs to another execution.");
+  };
+  const snapshot = await invoke<{
+    sessionId: string; mission: SessionMeta["mission"]; missionHistory: SessionMeta["missionHistory"];
+    execution: TranscriptExecution; revision: number; messages: UIMessage[];
+  }>("conversation_session_get", { key: `mission-restoration:${session.id}` });
+  assertCurrent();
+  if (snapshot?.sessionId !== session.id || snapshot.revision !== base.revision ||
+      canonicalJson(snapshot.mission) !== canonicalJson(session.mission) ||
+      canonicalJson(snapshot.missionHistory ?? []) !== canonicalJson(session.missionHistory ?? []) ||
+      canonicalJson(snapshot.execution) !== canonicalJson(transcriptExecution(session.run)) ||
+      !Array.isArray(snapshot.messages))
+    throw new Error("Instruction restoration source changed or belongs to another execution.");
+  return { messages: snapshot.messages, assertCurrent };
 }
 
 function commitTranscript(

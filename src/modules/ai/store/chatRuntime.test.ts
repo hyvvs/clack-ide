@@ -130,6 +130,28 @@ describe("durable compaction runtime boundary", () => {
     flushPersist(SESSION_ID);
     expect(saveMessages).toHaveBeenCalledExactlyOnceWith(SESSION_ID, chat.messages);
   });
+  it("does not enqueue incomplete or reordered accepted history through the debounce", () => {
+    const first: UIMessage = { id: "first", role: "user", parts: [] };
+    const second: UIMessage = { id: "second", role: "user", parts: [] };
+    const chat = { messages: [second] } as Chat<UIMessage>;
+    chats.set(SESSION_ID, chat);
+    useChatStore.setState({ sessions: [{
+      id: SESSION_ID, title: "Mission", createdAt: 1, updatedAt: 2,
+      missionHistory: [{ id: "previous", revision: 1, generation: 1, runStarts: [1], instructionIds: ["first"] }],
+      mission: { id: "current", revision: 1, generation: 2, runStarts: [2], instructionIds: ["second"] },
+    }] });
+    vi.mocked(saveMessages).mockClear();
+    for (const messages of [[second], [second, first], [first, first, second]]) {
+      chat.messages = messages;
+      useChatStore.getState().persistMessages(SESSION_ID, messages);
+      flushPersist(SESSION_ID);
+    }
+    expect(saveMessages).not.toHaveBeenCalled();
+    chat.messages = [first, second];
+    useChatStore.getState().persistMessages(SESSION_ID, chat.messages);
+    flushPersist(SESSION_ID);
+    expect(saveMessages).toHaveBeenCalledExactlyOnceWith(SESSION_ID, chat.messages);
+  });
   it("flushes the latest source and removes a stale debounce without modifying messages", async () => {
     const latest: UIMessage[] = [
       {

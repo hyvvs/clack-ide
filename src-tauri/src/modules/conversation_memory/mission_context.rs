@@ -8,6 +8,55 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use tauri::Manager;
 
+/// An observational snapshot for restoring an omitted protected original.
+/// The renderer must still own the exact transcript revision and use normal
+/// transcript CAS; this read never grants write or execution authority.
+pub(super) fn read_restoration(app: &tauri::AppHandle, id: &str) -> Result<Value> {
+    super::valid_id(id)?;
+    let state = app.state::<MemoryState>();
+    let _metadata = state.metadata.lock().map_err(|e| e.to_string())?;
+    reconcile_session_startup(app, &state)?;
+    let lock = state.owner(id)?;
+    let _owner = lock.lock().map_err(|e| e.to_string())?;
+    let path = session_path(app)?;
+    let (root, _) = super::paths(app)?;
+    if super::read_manifest(&root, id)?.is_some_and(|manifest| manifest.deleted) {
+        return Err("memory_session_deleted".into());
+    }
+    let sessions = state
+        .sessions
+        .get(&path, "sessions")?
+        .ok_or("mission_context_sessions_missing")?;
+    let sessions = sessions.as_array().ok_or("memory_invalid_sessions")?;
+    validate_session_entries(sessions)?;
+    let meta = sessions
+        .iter()
+        .find(|meta| meta["id"].as_str() == Some(id))
+        .ok_or("mission_context_session_missing")?;
+    let mut verified = state
+        .sessions
+        .verified_transcripts(&path, &BTreeSet::from([id]))?;
+    let transcript = verified
+        .remove(id)
+        .ok_or("mission_context_source_not_durable")?;
+    restoration_projection(meta, &transcript)
+}
+
+fn restoration_projection(meta: &Value, transcript: &Value) -> Result<Value> {
+    mission::execution_identity(meta)?.ok_or("mission_context_identity_missing")?;
+    if meta["run"]["state"] != "running" {
+        return Err("mission_context_run_inactive".into());
+    }
+    mission::guard_transcript(meta, &transcript["messages"], &transcript["messages"])?;
+    let run = &meta["run"];
+    Ok(json!({
+        "sessionId": meta["id"], "mission": meta["mission"], "missionHistory": meta["missionHistory"],
+        "execution": { "missionId": run["missionId"], "missionRevision": run["missionRevision"],
+            "executionGeneration": run["executionGeneration"], "startedAt": run["startedAt"] },
+        "revision": transcript["revision"], "messages": transcript["messages"]
+    }))
+}
+
 pub(super) fn read(app: &tauri::AppHandle, id: &str) -> Result<Value> {
     let state = app.state::<MemoryState>();
     let _metadata = state.metadata.lock().map_err(|e| e.to_string())?;
@@ -402,6 +451,24 @@ mod tests {
     fn transcript() -> Value {
         json!({"revision":8,"messages":[{"id":"one","role":"user","parts":[{"type":"text","text":"Keep first requirement"}]},
             {"id":"old","role":"assistant"},{"id":"two","role":"user","parts":[{"type":"text","text":"Add second requirement"}]}]})
+    }
+    #[test]
+    fn restoration_projection_requires_the_current_execution_and_all_protected_originals() {
+        let current = meta();
+        let original = transcript();
+        let restored = restoration_projection(&current, &original).unwrap();
+        assert_eq!(restored["messages"], original["messages"]);
+        assert_eq!(restored["revision"], 8);
+        assert_eq!(restored["execution"]["executionGeneration"], 3);
+        let mut missing = original.clone();
+        missing["messages"].as_array_mut().unwrap().remove(0);
+        assert!(restoration_projection(&current, &missing).is_err());
+        let mut stale = current.clone();
+        stale["run"]["executionGeneration"] = json!(2);
+        assert!(restoration_projection(&stale, &original).is_err());
+        let mut ended = current.clone();
+        ended["run"]["state"] = json!("completed");
+        assert!(restoration_projection(&ended, &original).is_err());
     }
     #[test]
     fn source_projection_reconstructs_both_admissions_and_exact_nested_edges() {

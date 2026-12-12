@@ -21,7 +21,8 @@ import {
   type ProviderId,
 } from "../config";
 import { flushTodoPersistence, useTodosStore } from "./todoStore";
-import { admitMission, sameExecution, type MissionIntent } from "../lib/missionIdentity";
+import { admitMission, boundInstructionIds, sameExecution, type MissionIntent } from "../lib/missionIdentity";
+import { restoreMissingInstructions } from "../lib/missionContext";
 import { usePlanStore } from "./planStore";
 import type { AgentUsage } from "../lib/agent";
 import {
@@ -35,6 +36,7 @@ import {
   deriveTitle,
   loadAll,
   loadMessages,
+  loadOwnedRestorationSource,
   migrateSessionProfiles,
   newSessionId,
   saveActiveId,
@@ -454,10 +456,17 @@ function flushPersistEntry(id: string) {
 }
 
 function hasCurrentInstruction(id: string, messages: UIMessage[]): boolean {
-  const mission = useChatStore.getState().sessions.find((session) => session.id === id)?.mission;
-  const ids = mission?.instructionIds;
-  const instruction = ids?.[ids.length - 1];
-  return !instruction || messages.some((message) => message.id === instruction);
+  const session = useChatStore.getState().sessions.find((item) => item.id === id);
+  const ids = boundInstructionIds(session?.mission, session?.missionHistory);
+  if (!ids.length) return true;
+  const protectedIds = new Set(ids);
+  // Avoid poisoning the owned write fence with a renderer projection missing
+  // any historical admission. Native CAS still verifies exact original bytes.
+  let index = 0;
+  for (const message of messages) {
+    if (protectedIds.has(message.id) && (message.id !== ids[index++] || message.role !== "user")) return false;
+  }
+  return index === ids.length;
 }
 
 export function flushPersist(id?: string): void {
@@ -485,6 +494,44 @@ export async function persistCompactionSource(
   }
   // Synchronize at preparation and stop boundaries; the React bridge may be gone.
   await saveOwnedMessages(id, messages, sourceExecution(id));
+}
+
+/** Restore only against the existing Chat's owned revision. Publish by the
+ * normal CAS before changing the SDK transcript, and fence both awaits. */
+export async function prepareOriginalCompactionSource(session: SessionMeta, originals: UIMessage[]): Promise<UIMessage[]> {
+  const id = session.id;
+  const ids = boundInstructionIds(session.mission, session.missionHistory);
+  const present = new Set(originals.map(message => message.id));
+  if (ids.every(instruction => present.has(instruction))) {
+    if (!hasCurrentInstruction(id, originals)) throw new Error("Accepted instruction history is contradictory.");
+    await persistCompactionSource(id, originals);
+    return originals;
+  }
+  const chat = chats.get(id);
+  const run = session.run;
+  if (!chat || run?.state !== "running") throw new Error("No owned active conversation for instruction restoration.");
+  const check = () => {
+    const current = useChatStore.getState().sessions.find(item => item.id === id);
+    if (chats.get(id) !== chat || isObservedRun(id) || current?.run?.state !== "running" ||
+        !sameExecution(current.run, run) || JSON.stringify(chat.messages) !== JSON.stringify(originals))
+      throw new Error("Conversation changed during instruction restoration.");
+  };
+  check();
+  await awaitRunAdmission(id, run.startedAt);
+  check();
+  const durable = await loadOwnedRestorationSource(session);
+  check();
+  const restored = restoreMissingInstructions(originals, durable.messages, ids);
+  durable.assertCurrent();
+  const entry = pendingPersist.get(id);
+  if (entry) {
+    clearTimeout(entry.timer);
+    pendingPersist.delete(id);
+  }
+  await saveOwnedMessages(id, restored, transcriptExecution(run));
+  check();
+  chat.messages = structuredClone(restored);
+  return restored;
 }
 
 export async function chargeCompactionCall(

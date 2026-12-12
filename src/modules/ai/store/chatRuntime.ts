@@ -79,6 +79,7 @@ import {
   touchChat,
   useChatStore,
   persistCompactionSource,
+  prepareOriginalCompactionSource,
   chargeCompactionCall,
   awaitRunAdmission,
   isObservedRun,
@@ -321,11 +322,11 @@ function makeChat(sessionId: string): Chat<UIMessage> {
       await awaitSessionWrites(sessionId);
       if (owner()?.run?.state !== "running" || !sameExecution(owner()?.run, run))
         throw new Error("Conversation run changed before context preparation.");
-      const originals = JSON.parse(JSON.stringify(messages)) as UIMessage[];
+      const capturedOriginals = JSON.parse(JSON.stringify(messages)) as UIMessage[];
       await captureSessionTools(sessionId, toolContext);
       if (owner()?.run?.state !== "running" || !sameExecution(owner()?.run, run))
         throw new Error("Conversation execution changed during tool capture.");
-      await persistCompactionSource(sessionId, originals);
+      const originals = await prepareOriginalCompactionSource(session, capturedOriginals);
       return {
         hasTargetContext: !!session.targetContext,
         owner: { sessionId, workspaceId: session.profile?.workspaceId ?? null },
