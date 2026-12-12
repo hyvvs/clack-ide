@@ -2594,9 +2594,28 @@ mod tests {
             loop {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
-                        let mut buf = [0u8; 2048];
-                        let _ = stream.read(&mut buf);
+                        // TCP reads are not HTTP message boundaries. Closing
+                        // with unread request bytes can reset the response.
+                        // Accepted sockets may inherit the listener's mode.
+                        if stream.set_nonblocking(false).is_err() {
+                            return;
+                        }
+                        let deadline = Instant::now() + Duration::from_secs(2);
+                        let mut request = Vec::new();
+                        let mut buf = [0u8; 1024];
+                        while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                            let remaining = deadline.saturating_duration_since(Instant::now());
+                            if remaining.is_zero() || request.len() >= 16 * 1024 {
+                                return;
+                            }
+                            if stream.set_read_timeout(Some(remaining)).is_err() {
+                                return;
+                            }
+                            match stream.read(&mut buf) {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => request.extend_from_slice(&buf[..n]),
+                            }
+                        }
                         thread::sleep(delay);
                         let _ = stream.write_all(response);
                         let _ = stream.flush();
@@ -2614,6 +2633,34 @@ mod tests {
         });
         (url, handle)
     }
+    #[test]
+    fn loopback_fixture_waits_for_complete_fragmented_request_headers() {
+        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let (url, server) = serve(response, Duration::ZERO);
+        let url = Url::parse(&url).unwrap();
+        let mut client = std::net::TcpStream::connect(("127.0.0.1", url.port().unwrap())).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        client
+            .write_all(b"HEAD /fixture HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+            .unwrap();
+        let mut byte = [0u8; 1];
+        let premature = client.read(&mut byte);
+        assert!(
+            matches!(premature, Err(ref e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)),
+            "premature fixture response: {premature:?}"
+        );
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        client.write_all(b"Connection: close\r\n\r\n").unwrap();
+        let mut actual = Vec::new();
+        client.read_to_end(&mut actual).unwrap();
+        server.join().unwrap();
+        assert_eq!(actual, response);
+    }
+
     #[test]
     fn normalization_rejects_userinfo_schemes_secret_queries_and_local_names() {
         for raw in [
