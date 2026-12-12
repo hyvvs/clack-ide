@@ -1,11 +1,11 @@
 import { native } from "@/modules/ai/lib/native";
 import {
   createConversationProfile,
-  saveSessionsList,
   awaitSessionWrites,
   loadMessages,
   type SessionMeta,
 } from "@/modules/ai/lib/sessions";
+import { saveSessionFixture as saveSessionsList } from "@/test/sessionFixture";
 import { loadConversationMemory } from "@/modules/ai/lib/conversationMemory";
 import {
   chats,

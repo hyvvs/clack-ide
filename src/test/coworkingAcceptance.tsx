@@ -4,11 +4,11 @@ import { AgentRunBridge } from "@/modules/ai/components/AgentRunBridge";
 import { PeerTaskQueueBridge } from "@/modules/ai/components/PeerTaskQueueBridge";
 import {
   createConversationProfile,
-  saveSessionsList,
   awaitSessionWrites,
   loadMessages,
   saveMessages,
 } from "@/modules/ai/lib/sessions";
+import { saveSessionFixture as saveSessionsList } from "@/test/sessionFixture";
 import {
   addSelfHostedEndpoint,
   createSelfHostedEndpoint,

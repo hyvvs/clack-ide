@@ -22,7 +22,8 @@ import { updateSelfHostedProfiles, setAgentPermissionProfiles } from "@/modules/
 import { useChatStore, chats } from "@/modules/ai/store/chatStore";
 import { useAgentsStore } from "@/modules/ai/store/agentsStore";
 import { prepareSessionChat, sendMessageToSession } from "@/modules/ai/store/chatRuntime";
-import { createConversationProfile, saveSessionsList, type SessionMeta } from "@/modules/ai/lib/sessions";
+import { createConversationProfile, type SessionMeta } from "@/modules/ai/lib/sessions";
+import { saveSessionFixture as saveSessionsList } from "@/test/sessionFixture";
 import { native } from "@/modules/ai/lib/native";
 
 type Config = { mode: string; runId: string; workspace: string; server: string; model: string; digest: string; report: string };

@@ -42,8 +42,9 @@ import {
   persistCompactionSource,
   flushPersist,
   chargeCompactionCall,
+  awaitRunAdmission,
 } from "./chatStore";
-import { saveMessages } from "../lib/sessions";
+import { saveMessages, saveSessionsList } from "../lib/sessions";
 import { createRunBudget } from "../lib/runBudget";
 import {
   continueActiveRun,
@@ -954,7 +955,7 @@ describe("active todo lifecycle", () => {
     expect(useChatStore.getState().sessions[0].run?.state).toBe(terminalState);
   });
 
-  it("starts a fresh todo list instead of resurrecting terminal work", () => {
+  it("starts a fresh todo list only after acknowledging the new run", async () => {
     useChatStore.setState({
       activeSessionId: SESSION_ID,
       sessions: [
@@ -976,8 +977,17 @@ describe("active todo lifecycle", () => {
       .getState()
       .setTodos(SESSION_ID, [{ id: "old", title: "Old", status: "completed" }]);
 
+    let acknowledge!: () => void;
+    vi.mocked(saveSessionsList).mockReturnValueOnce(new Promise<void>((resolve) => {
+      acknowledge = resolve;
+    }));
     useChatStore.getState().beginRun(SESSION_ID, "builtin:coder");
-
+    const startedAt = useChatStore.getState().sessions[0].run!.startedAt;
+    expect(useTodosStore.getState().bySession[SESSION_ID]).toEqual([
+      { id: "old", title: "Old", status: "completed" },
+    ]);
+    acknowledge();
+    await awaitRunAdmission(SESSION_ID, startedAt);
     expect(useTodosStore.getState().bySession[SESSION_ID]).toEqual([]);
     useTodosStore
       .getState()
@@ -987,6 +997,20 @@ describe("active todo lifecycle", () => {
     expect(useTodosStore.getState().bySession[SESSION_ID]).toEqual([
       { id: "new", title: "New", status: "in_progress" },
     ]);
+  });
+
+  it("retains accepted todos if a stale renderer cannot commit its new run", async () => {
+    useChatStore.setState({
+      activeSessionId: SESSION_ID,
+      sessions: [{ id: SESSION_ID, title: "Run", createdAt: 1, updatedAt: 1 }],
+    });
+    const accepted = [{ id: "obligation", title: "Unresolved", status: "in_progress" as const }];
+    useTodosStore.getState().setTodos(SESSION_ID, accepted);
+    vi.mocked(saveSessionsList).mockRejectedValueOnce(new Error("stale_session_source"));
+    expect(useChatStore.getState().beginRun(SESSION_ID, "builtin:coder").ok).toBe(true);
+    await expect(awaitRunAdmission(SESSION_ID, useChatStore.getState().sessions[0].run!.startedAt))
+      .rejects.toThrow("stale_session_source");
+    expect(useTodosStore.getState().bySession[SESSION_ID]).toEqual(accepted);
   });
 });
 

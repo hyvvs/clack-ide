@@ -115,6 +115,8 @@ describe("conversation-owned profiles", () => {
     expect(committed[1].profile?.modelId).toBe("claude-sonnet-4-6");
     expect(vi.mocked(saveSessionsList)).toHaveBeenCalledWith(expect.arrayContaining([
       expect.objectContaining({ id: "chat-a", profile: expect.objectContaining({ modelId: selection }) }),
+    ]), expect.arrayContaining([
+      expect.objectContaining({ id: "chat-a", profile: expect.objectContaining({ modelId: "gpt-5.4-mini" }) }),
     ]));
     const reloaded = structuredClone(committed);
     reloaded[0].title = "New chat"; // real hydration reuses the persisted placeholder

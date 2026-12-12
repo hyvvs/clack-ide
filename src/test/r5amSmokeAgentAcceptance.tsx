@@ -30,8 +30,8 @@ import {
   loadMessages,
   type SessionMeta,
   saveMessages,
-  saveSessionsList,
 } from "@/modules/ai/lib/sessions";
+import { saveSessionFixture as saveSessionsList } from "@/test/sessionFixture";
 import { loadTodos } from "@/modules/ai/lib/todos";
 import { useAgentsStore } from "@/modules/ai/store/agentsStore";
 import {

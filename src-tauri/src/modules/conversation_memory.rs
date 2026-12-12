@@ -506,30 +506,42 @@ fn check_owner(originals: &Originals, owner: &Owner) -> Result<()> {
 }
 
 fn agent_step_ranges(message: &Value) -> Option<Vec<(usize, usize)>> {
-    if message["role"] != "assistant" { return None; }
+    if message["role"] != "assistant" {
+        return None;
+    }
     let id = message["id"].as_str()?;
     // Reserve the suffix for the deterministic synthetic unit identity.
-    if id.len() > 225 || id.is_empty() || id.chars().any(char::is_control) { return None; }
+    if id.len() > 225 || id.is_empty() || id.chars().any(char::is_control) {
+        return None;
+    }
     let parts = message["parts"].as_array()?;
-    if parts.is_empty() || parts[0]["type"] != "step-start" { return None; }
+    if parts.is_empty() || parts[0]["type"] != "step-start" {
+        return None;
+    }
     let mut result = vec![];
     let mut start = 0;
     for (index, part) in parts.iter().enumerate().skip(1) {
         if part["type"] == "step-start" {
-            result.push((start,index));
+            result.push((start, index));
             start = index;
         }
     }
-    result.push((start,parts.len()));
+    result.push((start, parts.len()));
     Some(result)
 }
 
 fn agent_step_value(message: &Value, step_index: usize) -> Result<Value> {
     let ranges = agent_step_ranges(message).ok_or("memory_invalid_agent_steps")?;
-    let (start,end) = *ranges.get(step_index).ok_or("memory_missing_agent_step")?;
-    let id = message["id"].as_str().ok_or("memory_missing_message_identity")?;
-    let parts = message["parts"].as_array().ok_or("memory_invalid_agent_steps")?;
-    Ok(json!({"id": format!("agent-step:{id}:{step_index}"), "role": "assistant", "parts": &parts[start..end]}))
+    let (start, end) = *ranges.get(step_index).ok_or("memory_missing_agent_step")?;
+    let id = message["id"]
+        .as_str()
+        .ok_or("memory_missing_message_identity")?;
+    let parts = message["parts"]
+        .as_array()
+        .ok_or("memory_invalid_agent_steps")?;
+    Ok(
+        json!({"id": format!("agent-step:{id}:{step_index}"), "role": "assistant", "parts": &parts[start..end]}),
+    )
 }
 
 /// Canonical virtual source projection. Only the opt-in memory revision uses
@@ -541,22 +553,28 @@ fn coverage_units(messages: &[Value], mode: Option<&str>) -> Result<Vec<Value>> 
             let mut result = vec![];
             for message in messages {
                 if let Some(ranges) = agent_step_ranges(message) {
-                    for i in 0..ranges.len() { result.push(agent_step_value(message,i)?); }
-                } else { result.push(message.clone()); }
+                    for i in 0..ranges.len() {
+                        result.push(agent_step_value(message, i)?);
+                    }
+                } else {
+                    result.push(message.clone());
+                }
             }
             // Synthetic identities must not shadow another durable message or
             // another virtual unit. Both the frontend grouping and the native
             // commit/reload contract reject collisions independently.
             let mut ids = BTreeSet::new();
             for source in &result {
-                let id = source["id"].as_str().ok_or("memory_missing_message_identity")?;
+                let id = source["id"]
+                    .as_str()
+                    .ok_or("memory_missing_message_identity")?;
                 valid_id(id)?;
                 if !ids.insert(id) {
                     return Err("memory_duplicate_message_identity".into());
                 }
             }
             Ok(result)
-        },
+        }
         _ => Err("memory_unknown_coverage_mode".into()),
     }
 }
@@ -567,7 +585,9 @@ fn source_value(
     locator: &SourceLocator,
 ) -> Result<(Value, Vec<String>)> {
     match locator {
-        SourceLocator::Message { message_id } | SourceLocator::Part { message_id, .. } | SourceLocator::AgentStep { message_id, .. } => {
+        SourceLocator::Message { message_id }
+        | SourceLocator::Part { message_id, .. }
+        | SourceLocator::AgentStep { message_id, .. } => {
             let message = originals
                 .messages
                 .iter()
@@ -579,8 +599,11 @@ fn source_value(
                     .and_then(|parts| parts.get(*part_index))
                     .ok_or("memory_missing_part")?,
                 SourceLocator::AgentStep { step_index, .. } => {
-                    return Ok((agent_step_value(message, *step_index)?, vec![owner.session_id.clone()]));
-                },
+                    return Ok((
+                        agent_step_value(message, *step_index)?,
+                        vec![owner.session_id.clone()],
+                    ));
+                }
                 _ => message,
             };
             Ok((value.clone(), vec![owner.session_id.clone()]))
@@ -931,7 +954,8 @@ fn prepare_revision(
     }
     let source_units = coverage_units(&originals.messages, candidate.unit_mode.as_deref())?;
     if (candidate.unit_mode.as_deref() == Some(AGENT_STEP_UNITS))
-        != (candidate.policy_version == "c1b-extraction-agent-steps-v1") {
+        != (candidate.policy_version == "c1b-extraction-agent-steps-v1")
+    {
         return Err("memory_coverage_policy_mismatch".into());
     }
     if candidate.start >= candidate.end
@@ -1530,6 +1554,7 @@ pub async fn conversation_source_set(
     state: tauri::State<'_, MemoryState>,
     key: String,
     value: Value,
+    expected: Option<Value>,
 ) -> Result<()> {
     let state = state.inner().clone();
     blocking(move || {
@@ -1541,8 +1566,13 @@ pub async fn conversation_source_set(
         let path = session_path(&app)?;
         let ids: BTreeSet<String> = if key == "sessions" {
             let old = state.sessions.get(&path, "sessions")?.unwrap_or(json!([]));
+            if expected.as_ref() != Some(&old) {
+                return Err("session_source_stale: reload before changing session metadata".into());
+            }
             let old = old.as_array().ok_or("memory_invalid_sessions")?;
             let next = value.as_array().ok_or("memory_invalid_sessions")?;
+            validate_session_entries(old)?;
+            validate_session_entries(next)?;
             target_context::guard_session_updates(old, next)?;
             old.iter()
                 .chain(next)
@@ -1555,6 +1585,9 @@ pub async fn conversation_source_set(
                 })
                 .collect::<std::result::Result<_, _>>()?
         } else if let Some(id) = key.strip_prefix("messages:") {
+            if expected.is_some() {
+                return Err("memory_invalid_session_key".into());
+            }
             BTreeSet::from([id.into()])
         } else {
             return Err("memory_invalid_session_key".into());
@@ -1582,7 +1615,15 @@ pub async fn conversation_source_set(
                 return Err("memory_session_deleted".into());
             }
         }
-        state.sessions.set(&path, &key, Some(value))?;
+        if key == "sessions" {
+            state.sessions.compare_sessions(
+                &path,
+                expected.as_ref().ok_or("session_source_expected_missing")?,
+                value,
+            )?;
+        } else {
+            state.sessions.set(&path, &key, Some(value))?;
+        }
         for id in ids {
             if let Ok(originals) = originals(&app, &id) {
                 // A damaged derived store must not block saving the original chat.
@@ -1597,6 +1638,18 @@ pub async fn conversation_source_set(
     .await
 }
 
+fn validate_session_entries(entries: &[Value]) -> Result<()> {
+    let mut ids = BTreeSet::new();
+    for entry in entries {
+        let id = entry["id"].as_str().ok_or("memory_invalid_session")?;
+        valid_id(id)?;
+        if !ids.insert(id) {
+            return Err("memory_duplicate_session".into());
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn conversation_source_delete(
     app: tauri::AppHandle,
@@ -1605,16 +1658,25 @@ pub async fn conversation_source_delete(
 ) -> Result<()> {
     let state = state.inner().clone();
     blocking(move || {
+        let _metadata = state.metadata.lock().map_err(|e| e.to_string())?;
         let lock = state.owner(&session_id)?;
         let _owner = lock.lock().map_err(|e| e.to_string())?;
+        let path = session_path(&app)?;
+        let sessions = state.sessions.get(&path, "sessions")?.unwrap_or(json!([]));
+        let sessions = sessions.as_array().ok_or("memory_invalid_sessions")?;
+        validate_session_entries(sessions)?;
+        if sessions
+            .iter()
+            .any(|entry| entry["id"].as_str() == Some(session_id.as_str()))
+        {
+            return Err("session_source_delete_requires_committed_removal".into());
+        }
         let _collection = CONTENT_COLLECTION.write().map_err(|e| e.to_string())?;
         let (root, _) = paths(&app)?;
         tombstone(&root, &session_id)?;
-        state.sessions.set(
-            &session_path(&app)?,
-            &format!("messages:{session_id}"),
-            None,
-        )?;
+        state
+            .sessions
+            .set(&path, &format!("messages:{session_id}"), None)?;
         let _ = app.emit("clack:conversation-memory", &session_id);
         Ok(())
     })

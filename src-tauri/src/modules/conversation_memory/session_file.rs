@@ -70,12 +70,7 @@ impl SessionFile {
     ) -> Result<T> {
         let mut cache = self.0.lock().map_err(|e| e.to_string())?;
         if cache.is_none() {
-            *cache = Some(match fs::read(path) {
-                Ok(bytes) => serde_json::from_slice(&bytes)
-                    .map_err(|e| format!("session_store_corrupt: {e}"))?,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Map::new(),
-                Err(error) => return Err(format!("session_store_unavailable: {error}")),
-            });
+            *cache = Some(Self::read_file(path)?);
         }
         work(cache.as_mut().ok_or("session_store_unavailable")?)
     }
@@ -95,6 +90,57 @@ impl SessionFile {
 
     pub(super) fn set(&self, path: &Path, key: &str, value: Option<Value>) -> Result<()> {
         self.update(path, key, value, atomic_write)
+    }
+
+    /// The caller must supply the snapshot it actually mutated. A native
+    /// read immediately before an unconditional replacement is not a CAS.
+    pub(super) fn compare_sessions(
+        &self,
+        path: &Path,
+        expected: &Value,
+        next: Value,
+    ) -> Result<()> {
+        self.compare_sessions_with(path, expected, next, atomic_write)
+    }
+
+    fn compare_sessions_with(
+        &self,
+        path: &Path,
+        expected: &Value,
+        next: Value,
+        persist: impl FnOnce(&Path, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let mut cache = self.0.lock().map_err(|e| e.to_string())?;
+        if cache.is_none() {
+            *cache = Some(Self::read_file(path)?);
+        }
+        let current = cache.as_ref().ok_or("session_store_unavailable")?;
+        let empty = serde_json::json!([]);
+        if current.get("sessions").unwrap_or(&empty) != expected {
+            return Err("session_source_stale: reload before changing session metadata".into());
+        }
+        let mut candidate = current.clone();
+        candidate.insert("sessions".into(), next);
+        let bytes = serde_json::to_vec(&candidate).map_err(|e| e.to_string())?;
+        if let Err(error) = persist(path, &bytes) {
+            // Replacement may have succeeded before the durability barrier
+            // failed. Never acknowledge it, or retain an optimistic candidate.
+            // If disk cannot be read, force a fresh load before further use.
+            *cache = Self::read_file(path).ok();
+            return Err(error);
+        }
+        *cache = Some(candidate);
+        Ok(())
+    }
+
+    fn read_file(path: &Path) -> Result<Map<String, Value>> {
+        match fs::read(path) {
+            Ok(bytes) => {
+                serde_json::from_slice(&bytes).map_err(|e| format!("session_store_corrupt: {e}"))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Map::new()),
+            Err(error) => Err(format!("session_store_unavailable: {error}")),
+        }
     }
 
     pub(super) fn update(
@@ -148,6 +194,90 @@ impl SessionFile {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn session_source_competing_windows_cannot_replace_each_others_run() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sessions.json");
+        let store = SessionFile::default();
+        let base = json!([{"id":"a","run":{"state":"running","startedAt":1}}]);
+        store
+            .compare_sessions(&path, &json!([]), base.clone())
+            .unwrap();
+        let first = json!([{"id":"a","run":{"state":"completed","startedAt":1}}]);
+        let second = json!([{"id":"a","run":{"state":"running","startedAt":2}}]);
+        std::thread::scope(|scope| {
+            let a = scope.spawn(|| store.compare_sessions(&path, &base, first.clone()));
+            let b = scope.spawn(|| store.compare_sessions(&path, &base, second.clone()));
+            let results = [a.join().unwrap(), b.join().unwrap()];
+            assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+            assert_eq!(
+                results
+                    .iter()
+                    .filter(|result| result
+                        .as_ref()
+                        .is_err_and(|e| e.contains("session_source_stale")))
+                    .count(),
+                1
+            );
+        });
+        let reopened = SessionFile::default();
+        let winner = reopened.get(&path, "sessions").unwrap().unwrap();
+        assert!(winner == first || winner == second);
+        // Even a no-op source assertion must validate the exact old owner.
+        assert!(reopened
+            .compare_sessions(&path, &base, base.clone())
+            .is_err());
+        assert_eq!(reopened.get(&path, "sessions").unwrap(), Some(winner));
+    }
+
+    #[test]
+    fn session_source_failed_write_and_post_replace_error_are_not_acknowledged() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sessions.json");
+        let store = SessionFile::default();
+        let base = json!([{"id":"a","run":{"state":"running","startedAt":1}}]);
+        let next = json!([{"id":"a","run":{"state":"interrupted","startedAt":1}}]);
+        store
+            .compare_sessions(&path, &json!([]), base.clone())
+            .unwrap();
+        assert!(store
+            .compare_sessions_with(&path, &base, next.clone(), |_, _| Err("disk full".into()))
+            .is_err());
+        assert_eq!(store.get(&path, "sessions").unwrap(), Some(base.clone()));
+        assert_eq!(
+            SessionFile::default().get(&path, "sessions").unwrap(),
+            Some(base.clone())
+        );
+        assert!(store
+            .compare_sessions_with(&path, &base, next.clone(), |path, bytes| {
+                atomic_write(path, bytes)?;
+                Err("injected post-replace failure".into())
+            })
+            .is_err());
+        assert!(store.compare_sessions(&path, &base, base.clone()).is_err());
+        assert_eq!(
+            SessionFile::default().get(&path, "sessions").unwrap(),
+            Some(next)
+        );
+    }
+
+    #[test]
+    fn native_session_write_invalidates_the_renderer_snapshot() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sessions.json");
+        let store = SessionFile::default();
+        let base = json!([{"id":"a","modelRevision":0,"profile":{"modelId":"old"}}]);
+        store
+            .compare_sessions(&path, &json!([]), base.clone())
+            .unwrap();
+        let native = json!([{"id":"a","modelRevision":1,"profile":{"modelId":"new"}}]);
+        store.set(&path, "sessions", Some(native.clone())).unwrap();
+        assert!(store
+            .compare_sessions(&path, &base, json!([{"id":"a","title":"stale rename"}]))
+            .is_err());
+        assert_eq!(store.get(&path, "sessions").unwrap(), Some(native));
+    }
 
     #[test]
     fn peer_ledger_migrates_existing_file_without_losing_legacy_metadata() {

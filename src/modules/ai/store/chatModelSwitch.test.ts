@@ -20,6 +20,7 @@ vi.mock("@/modules/ai/lib/todos", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/modules/ai/lib/todos")>()),
   loadTodos: vi.fn().mockResolvedValue([]),
   saveTodos: vi.fn(),
+  deleteTodos: vi.fn().mockResolvedValue(undefined),
 }));
 
 vi.mock("@/modules/ai/tools/tools", () => ({ buildTools: () => ({}) }));

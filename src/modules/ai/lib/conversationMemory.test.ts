@@ -11,6 +11,7 @@ import {
   type MemoryPreparation,
 } from "@/modules/ai/lib/conversationMemory";
 import {
+  awaitSessionWrites,
   deleteSessionData,
   loadAll,
   loadMessages,
@@ -196,11 +197,44 @@ describe("existing session persistence integration", () => {
     const sessions = [
       { id: "chat-a", title: "Renamed", createdAt: 1, updatedAt: 2 },
     ];
-    await saveSessionsList(sessions);
+    const previous = [{ ...sessions[0], title: "Original", updatedAt: 1 }];
+    await saveSessionsList(sessions, previous);
     expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith(
       "conversation_source_set",
-      { key: "sessions", value: sessions },
+      { key: "sessions", value: sessions, expected: previous },
     );
+  });
+
+  it("keeps rejected metadata acknowledgement observable after the write settles", async () => {
+    const previous = [{ id: "chat-a", title: "Original", createdAt: 1, updatedAt: 1 }];
+    const next = [{ ...previous[0], title: "Changed", updatedAt: 2 }];
+    mocks.invoke.mockRejectedValueOnce("session_source_stale");
+    await expect(saveSessionsList(next, previous)).rejects.toBe("session_source_stale");
+    await expect(awaitSessionWrites("chat-a")).rejects.toThrow("session_source_stale");
+    await saveSessionsList(next, previous);
+    await expect(awaitSessionWrites("chat-a")).resolves.toBeUndefined();
+  });
+
+  it("captures each metadata predecessor at enqueue time", async () => {
+    let release!: () => void;
+    mocks.invoke.mockImplementationOnce(() => new Promise<void>((resolve) => {
+      release = resolve;
+    }));
+    const base = [{ id: "chat-a", title: "Original", createdAt: 1, updatedAt: 1 }];
+    const first = [{ ...base[0], title: "First" }];
+    const second = [{ ...base[0], title: "Second" }];
+    const one = saveSessionsList(first, base);
+    const two = saveSessionsList(second, first);
+    first[0].title = "Mutated";
+    second[0].title = "Mutated again";
+    await vi.waitFor(() => expect(mocks.invoke).toHaveBeenCalledTimes(1));
+    release();
+    await Promise.all([one, two]);
+    expect(mocks.invoke).toHaveBeenNthCalledWith(2, "conversation_source_set", {
+      key: "sessions",
+      expected: [{ ...base[0], title: "First" }],
+      value: [{ ...base[0], title: "Second" }],
+    });
   });
 
   it("keeps same-chat write order while unrelated chats persist independently", async () => {

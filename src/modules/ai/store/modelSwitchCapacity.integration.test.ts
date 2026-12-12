@@ -65,6 +65,7 @@ vi.mock("@/modules/ai/lib/todos", async (original) => ({
   ...(await original<typeof import("@/modules/ai/lib/todos")>()),
   loadTodos: vi.fn().mockResolvedValue([]),
   saveTodos: vi.fn(),
+  deleteTodos: vi.fn().mockResolvedValue(undefined),
 }));
 
 const preferences = usePreferencesStore.getState();

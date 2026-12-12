@@ -91,10 +91,20 @@ const KEY_ACTIVE = "activeId";
 const messagesKey = (id: string) => `messages:${id}`;
 
 const sourceWrites = new Map<string, Promise<void>>();
+let metadataWriteFailure: Error | undefined;
 
 export async function awaitSessionWrites(id: string): Promise<void> {
-  await sourceWrites.get(KEY_SESSIONS);
-  await sourceWrites.get(messagesKey(id));
+  // Drain writes appended while a previous IPC is settling. A settled rejected
+  // metadata write must not become an apparently successful admission fence.
+  for (;;) {
+    const metadata = sourceWrites.get(KEY_SESSIONS);
+    const messages = sourceWrites.get(messagesKey(id));
+    await metadata;
+    await messages;
+    if ((!sourceWrites.has(KEY_SESSIONS) || sourceWrites.get(KEY_SESSIONS) === metadata) &&
+        (!sourceWrites.has(messagesKey(id)) || sourceWrites.get(messagesKey(id)) === messages)) break;
+  }
+  if (metadataWriteFailure) throw metadataWriteFailure;
 }
 
 function writeSource(key: string, write: () => Promise<void>): Promise<void> {
@@ -297,10 +307,20 @@ export async function loadMessages(id: string): Promise<UIMessage[] | null> {
   return recoverAnswerMessages(migrated.messages);
 }
 
-export async function saveSessionsList(sessions: SessionMeta[]): Promise<void> {
-  await writeSource(KEY_SESSIONS, () =>
-    invoke("conversation_source_set", { key: KEY_SESSIONS, value: sessions }),
-  );
+export function saveSessionsList(sessions: SessionMeta[], expected: SessionMeta[]): Promise<void> {
+  // Capture the caller's actual pre-mutation source, not a later observation
+  // of native state. Both values are frozen at enqueue, not dispatch time.
+  const value = structuredClone(sessions);
+  const base = structuredClone(expected);
+  return writeSource(KEY_SESSIONS, async () => {
+    try {
+      await invoke("conversation_source_set", { key: KEY_SESSIONS, value, expected: base });
+      metadataWriteFailure = undefined;
+    } catch (error) {
+      metadataWriteFailure = new Error(`Session metadata was not acknowledged: ${String(error)}`);
+      throw error;
+    }
+  });
 }
 
 export async function saveActiveId(id: string | null): Promise<void> {

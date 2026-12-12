@@ -75,6 +75,7 @@ import {
   useChatStore,
   persistCompactionSource,
   chargeCompactionCall,
+  awaitRunAdmission,
 } from "./chatStore";
 
 import {
@@ -136,8 +137,8 @@ export async function sendPeerCommunicationToSession(
     });
     if (!started.ok) throw new Error(started.reason);
   }
-  useChatStore.setState((current) => ({
-    sessions: current.sessions.map((item) =>
+  const continuationBase = useChatStore.getState().sessions;
+  const continuation = continuationBase.map((item) =>
       item.id === sessionId && item.run
         ? {
             ...item,
@@ -145,18 +146,24 @@ export async function sendPeerCommunicationToSession(
               ...item.run,
               budget: {
                 ...budget,
-                phase: "running",
+                phase: "running" as const,
                 continuationCount: budget.continuationCount + 1,
                 continuationPromptPending: false,
               },
             },
           }
         : item,
-    ),
-  }));
+    );
+  useChatStore.setState({ sessions: continuation });
+  const continuationCommit = saveSessionsList(continuation, continuationBase);
   if (replyOnly) peerReplySessions.add(sessionId);
   peerWaitingSessions.delete(sessionId);
   try {
+    await continuationCommit;
+    const admitted = continuation.find((item) => item.id === sessionId)?.run;
+    const current = useChatStore.getState().sessions.find((item) => item.id === sessionId)?.run;
+    if (!admitted || current?.state !== "running" || current.startedAt !== admitted.startedAt)
+      throw new Error("The communication recipient changed before dispatch.");
     await chat.sendMessage({ role: "user", parts: [{ type: "text", text }] });
     if (chat.error) throw chat.error;
   } finally {
@@ -285,6 +292,10 @@ function makeChat(sessionId: string): Chat<UIMessage> {
       const run = session?.run;
       if (!session || !run || run.state !== "running")
         throw new Error("No active conversation run for context preparation.");
+      await awaitRunAdmission(sessionId, run.startedAt);
+      await awaitSessionWrites(sessionId);
+      if (owner()?.run?.state !== "running" || owner()?.run?.startedAt !== run.startedAt)
+        throw new Error("Conversation run changed before context preparation.");
       const originals = JSON.parse(JSON.stringify(messages)) as UIMessage[];
       await captureSessionTools(sessionId, toolContext);
       await persistCompactionSource(sessionId, originals);
@@ -592,7 +603,7 @@ function beginAgentRequestFailureRecovery(
       } }
     : item);
   useChatStore.setState({ sessions: next });
-  void saveSessionsList(next);
+  void saveSessionsList(next, state.sessions);
   state.patchAgentMeta(sessionId, {
     status: "retrying",
     step: "Checking the existing Agent mission before one fresh provider segment...",
@@ -692,14 +703,15 @@ async function resumeAgentAfterProviderFailure(
     const stored = await wait(loadExactStoredMessages(sessionId));
     if (!stored || await wait(contextDigest(stored)) !== checkpoint.transcriptDigest)
       throw new Error("Persisted mission transcript or immutable tool receipts changed.");
-    const updated = useChatStore.getState().sessions.map(item => item.id === sessionId && item.run?.agentRequestRecovery?.phase === "preparing"
+    const updatedBase = useChatStore.getState().sessions;
+    const updated = updatedBase.map(item => item.id === sessionId && item.run?.agentRequestRecovery?.phase === "preparing"
       ? { ...item, run: { ...item.run, agentRequestRecovery: {
           ...item.run.agentRequestRecovery, phase: "checkpointed" as const,
           checkpoint,
         } } }
       : item);
     useChatStore.setState({ sessions: updated });
-    await wait(saveSessionsList(updated));
+    await wait(saveSessionsList(updated, updatedBase));
     check("checkpointed");
     // Revalidate both durable owners and workspace effects immediately before
     // dispatch. Never mistake a stale file or a changed permission for consent.
@@ -722,13 +734,14 @@ async function resumeAgentAfterProviderFailure(
     if (!freshWorkspaceWitness.revision || freshWorkspaceWitness.revision !== checkpoint.workspaceRevision)
       throw new Error("Workspace tree revision changed before recovery dispatch.");
     check("checkpointed");
-    const dispatched = useChatStore.getState().sessions.map(item => item.id === sessionId && item.run?.agentRequestRecovery?.phase === "checkpointed"
+    const dispatchedBase = useChatStore.getState().sessions;
+    const dispatched = dispatchedBase.map(item => item.id === sessionId && item.run?.agentRequestRecovery?.phase === "checkpointed"
       ? { ...item, run: { ...item.run, agentRequestRecovery: {
           ...item.run.agentRequestRecovery, phase: "dispatched" as const,
         } } }
       : item);
     useChatStore.setState({ sessions: dispatched });
-    await wait(saveSessionsList(dispatched));
+    await wait(saveSessionsList(dispatched, dispatchedBase));
     const finalEnvironment = environment();
     if (await wait(contextDigest(finalEnvironment.permissions)) !== checkpoint.permissionsDigest ||
         await wait(contextDigest(finalEnvironment.todos)) !== checkpoint.todoDigest ||
@@ -808,13 +821,14 @@ async function resumeAgentAfterProviderFailure(
     const recovered = afterSegment?.agentRequestRecovery;
     if (String(chat.status) === "ready" && afterSegment?.state === "running" &&
         afterSegment.startedAt === startedAt && recovered?.phase === "dispatched") {
-      const settled = useChatStore.getState().sessions.map(item => item.id === sessionId && item.run
+      const settledBase = useChatStore.getState().sessions;
+      const settled = settledBase.map(item => item.id === sessionId && item.run
         ? { ...item, run: { ...item.run, agentRequestRecovery: {
             ...recovered, phase: "finished" as const,
           } } }
         : item);
       useChatStore.setState({ sessions: settled });
-      await saveSessionsList(settled);
+      await saveSessionsList(settled, settledBase);
     }
   } catch (error) {
     const latest = current()?.run;
@@ -846,7 +860,7 @@ function recordTerminalAiFailure(
         } } }
       : session);
     useChatStore.setState({ sessions: next });
-    void saveSessionsList(next);
+    void saveSessionsList(next, state.sessions);
   }
   const runState = state.sessions.find((session) => session.id === sessionId)
     ?.run?.state;
@@ -1145,11 +1159,10 @@ export async function retryInterruptedRun(sessionId: string): Promise<boolean> {
     ? JSON.stringify(getTodos(sessionId))
     : undefined;
   chat.clearError();
-  useChatStore.setState((current) => ({
-    sessions: current.sessions.map((item) =>
+  const resumedSessions = state.sessions.map((item) =>
       item.id === sessionId ? { ...item, run: resumed } : item,
-    ),
-  }));
+    );
+  useChatStore.setState({ sessions: resumedSessions });
   state.patchAgentMeta(sessionId, {
     status: "thinking",
     step: "Checking interrupted run...",
@@ -1215,6 +1228,13 @@ export async function retryInterruptedRun(sessionId: string): Promise<boolean> {
       : null;
     if (initialWorkspaceRevision && (!initialWorkspaceRevision.revision || initialWorkspaceRevision.qualification === "unavailable"))
       throw new Error("Interrupted-run recovery workspace revision is unavailable.");
+    checkOwner();
+    checkTranscript();
+    // The original workspace witness must predate the durable admission,
+    // including changes that occur while that write is settling.
+    await waitForRecovery(saveSessionsList(resumedSessions, state.sessions), preparation.signal);
+    checkOwner();
+    checkTranscript();
     const records = await waitForRecovery(
       executionHistory(sessionId),
       preparation.signal,
@@ -1231,7 +1251,7 @@ export async function retryInterruptedRun(sessionId: string): Promise<boolean> {
     );
     if (!current()) return false;
     await waitForRecovery(
-      saveSessionsList(useChatStore.getState().sessions),
+      saveSessionsList(useChatStore.getState().sessions, useChatStore.getState().sessions),
       preparation.signal,
     );
     if (!current()) return false;

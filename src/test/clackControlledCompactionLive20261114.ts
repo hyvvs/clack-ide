@@ -11,7 +11,8 @@ import { loadConversationMemory } from "@/modules/ai/lib/conversationMemory";
 import { createOllamaModel } from "@/modules/ai/lib/ollamaModel";
 import { createProxyFetch } from "@/modules/ai/lib/proxyFetch";
 import { observePreparationSignal, installPreparationObserver } from "@/modules/ai/lib/preparationLifecycle";
-import { saveSessionsList, saveMessages, type SessionMeta } from "@/modules/ai/lib/sessions";
+import { saveMessages, type SessionMeta } from "@/modules/ai/lib/sessions";
+import { saveSessionFixture as saveSessionsList } from "@/test/sessionFixture";
 import { createRunBudget } from "@/modules/ai/lib/runBudget";
 import { controlledHistory } from "@/test/clackControlledCompactionHistory20261114";
 

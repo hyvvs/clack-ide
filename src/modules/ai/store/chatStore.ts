@@ -20,7 +20,7 @@ import {
   providerNeedsKey,
   type ProviderId,
 } from "../config";
-import { useTodosStore } from "./todoStore";
+import { flushTodoPersistence, useTodosStore } from "./todoStore";
 import { usePlanStore } from "./planStore";
 import type { AgentUsage } from "../lib/agent";
 import {
@@ -391,6 +391,12 @@ export function touchChat(id: string, c: Chat<UIMessage>) {
 // when the matching Chat is constructed.
 export const seedMessages = new Map<string, UIMessage[]>();
 const runLoopTrackers = new Map<string, RunLoopTracker>();
+const runAdmissions = new Map<string, { startedAt: number; ready: Promise<void> }>();
+
+export async function awaitRunAdmission(id: string, startedAt: number): Promise<void> {
+  const admission = runAdmissions.get(id);
+  if (admission?.startedAt === startedAt) await admission.ready;
+}
 const chargedBatchSteps = new Map<string, { startedAt: number; steps: number }>();
 
 function permissionModeForAgent(agentId: string) {
@@ -473,7 +479,7 @@ export async function chargeCompactionCall(
       : session,
   );
   useChatStore.setState({ sessions: next });
-  await saveSessionsList(next);
+  await saveSessionsList(next, state.sessions);
 }
 
 export const useChatStore = create<StoreState>((set, get) => ({
@@ -545,7 +551,7 @@ export const useChatStore = create<StoreState>((set, get) => ({
         )
       : state.sessions;
     set({ selectedModelId: id, sessions: next });
-    if (active) void saveSessionsList(next);
+    if (active) void saveSessionsList(next, state.sessions);
     if (persistSelection) recordSelectedModelUse(id);
   },
   setSessionModelId: (sessionId, modelId, persistSelection = true) => {
@@ -575,7 +581,7 @@ export const useChatStore = create<StoreState>((set, get) => ({
         ? { selectedModelId: modelId }
         : {}),
     });
-    void saveSessionsList(next);
+    void saveSessionsList(next, state.sessions);
     if (persistSelection) recordSelectedModelUse(modelId);
     return true;
   },
@@ -778,7 +784,8 @@ export const useChatStore = create<StoreState>((set, get) => ({
     else capturedProviderModelEvidence.delete(id);
     const now = Date.now();
     capturedAgentPersonas.set(id, { agentId, startedAt: now, name: agent.name, instructions: agent.instructions });
-    const next = get().sessions.map((session) =>
+    const previous = get().sessions;
+    const next = previous.map((session) =>
       session.id === id
         ? {
             ...session,
@@ -846,9 +853,19 @@ export const useChatStore = create<StoreState>((set, get) => ({
         },
       },
     }));
-    useTodosStore.getState().prepareRun(id);
     runLoopTrackers.set(id, createRunLoopTracker());
-    void saveSessionsList(next);
+    const ready = Promise.resolve(saveSessionsList(next, previous)).then(async () => {
+      const ownerCurrent = () => {
+        const run = get().sessions.find((item) => item.id === id)?.run;
+        return run?.state === "running" && run.startedAt === now;
+      };
+      if (!ownerCurrent()) throw new Error("Run owner changed before preparation.");
+      useTodosStore.getState().prepareRun(id);
+      await flushTodoPersistence();
+      if (!ownerCurrent()) throw new Error("Run owner changed during preparation.");
+    });
+    runAdmissions.set(id, { startedAt: now, ready });
+    void ready.catch(() => undefined);
     return { ok: true };
   },
 
@@ -861,7 +878,8 @@ export const useChatStore = create<StoreState>((set, get) => ({
     const mode = permissionModeForAgent(run.agentId ?? "builtin:coder");
     const started = startBudgetBatch(normalizeRunBudget(run.budget, mode));
     chargedBatchSteps.set(id, { startedAt: run.startedAt, steps: 0 });
-    const next = get().sessions.map((item) =>
+    const previous = get().sessions;
+    const next = previous.map((item) =>
       item.id === id && item.run
         ? { ...item, run: { ...item.run, budget: started.budget,
             ...(run.agentRequestRecovery?.attempts
@@ -884,7 +902,7 @@ export const useChatStore = create<StoreState>((set, get) => ({
           }
         : state.runtimeBySession,
     }));
-    void saveSessionsList(next);
+    void saveSessionsList(next, previous);
     return { isLogicalContinuation: started.isLogicalContinuation };
   },
 
@@ -901,17 +919,19 @@ export const useChatStore = create<StoreState>((set, get) => ({
     if (run?.state !== "running" || !run.budget || !batch || batch.startedAt !== run.startedAt) return;
     const budget = run.budget;
     batch.steps++;
-    const next = get().sessions.map(item => item.id === id && item.run?.startedAt === run.startedAt
+    const previous = get().sessions;
+    const next = previous.map(item => item.id === id && item.run?.startedAt === run.startedAt
       ? { ...item, run: { ...item.run, budget: { ...budget, totalSteps: budget.totalSteps + 1 } } }
       : item);
     set({ sessions: next });
     // A completed step is charged even when the *next* provider request fails
     // and SDK onFinish never runs. The existing serialized session store owns it.
-    void saveSessionsList(next);
+    void saveSessionsList(next, previous);
   },
 
   recordPeerTaskStart: (id) => {
-    const next = get().sessions.map((session) =>
+    const previous = get().sessions;
+    const next = previous.map((session) =>
       session.id === id &&
       session.run?.state === "running" &&
       session.run.budget
@@ -928,7 +948,7 @@ export const useChatStore = create<StoreState>((set, get) => ({
         : session,
     );
     set({ sessions: next });
-    void saveSessionsList(next);
+    void saveSessionsList(next, previous);
   },
 
   recordRunBatch: (id, result) => {
@@ -953,7 +973,8 @@ export const useChatStore = create<StoreState>((set, get) => ({
       { ...result, steps: Math.max(0, result.steps - alreadyCharged), repeatedFailureDetected: tracker.detected },
       mode,
     );
-    const next = get().sessions.map((item) =>
+    const previous = get().sessions;
+    const next = previous.map((item) =>
       item.id === id && item.run
         ? { ...item, run: { ...item.run, budget }, updatedAt: Date.now() }
         : item,
@@ -972,7 +993,7 @@ export const useChatStore = create<StoreState>((set, get) => ({
         },
       },
     }));
-    void saveSessionsList(next);
+    void saveSessionsList(next, previous);
   },
 
   consumeAutoContinuation: (id) => {
@@ -986,18 +1007,20 @@ export const useChatStore = create<StoreState>((set, get) => ({
         autoContinue: false,
         phase: "soft-limit" as const,
       };
-      const next = get().sessions.map((item) =>
+      const previous = get().sessions;
+      const next = previous.map((item) =>
         item.id === id && item.run
           ? { ...item, run: { ...item.run, budget } }
           : item,
       );
       set({ sessions: next });
-      void saveSessionsList(next);
+      void saveSessionsList(next, previous);
       return false;
     }
     const budget = consumeBudgetAutoContinuation(run.budget);
     if (!budget) return false;
-    const next = get().sessions.map((item) =>
+    const previous = get().sessions;
+    const next = previous.map((item) =>
       item.id === id && item.run
         ? { ...item, run: { ...item.run, budget }, updatedAt: Date.now() }
         : item,
@@ -1014,7 +1037,7 @@ export const useChatStore = create<StoreState>((set, get) => ({
         },
       },
     }));
-    void saveSessionsList(next);
+    void saveSessionsList(next, previous);
     return true;
   },
 
@@ -1027,7 +1050,8 @@ export const useChatStore = create<StoreState>((set, get) => ({
     if (allowHardLimit) {
       runLoopTrackers.set(id, createRunLoopTracker());
     }
-    const next = get().sessions.map((item) =>
+    const previous = get().sessions;
+    const next = previous.map((item) =>
       item.id === id && item.run
         ? { ...item, run: { ...item.run, budget }, updatedAt: Date.now() }
         : item,
@@ -1044,7 +1068,7 @@ export const useChatStore = create<StoreState>((set, get) => ({
         },
       },
     }));
-    void saveSessionsList(next);
+    void saveSessionsList(next, previous);
     return true;
   },
 
@@ -1061,7 +1085,8 @@ export const useChatStore = create<StoreState>((set, get) => ({
       state === "failed" || state === "interrupted"
         ? (error ?? get().runtimeBySession[id]?.error ?? currentRun.error)
         : undefined;
-    const next = get().sessions.map((session) =>
+    const previous = get().sessions;
+    const next = previous.map((session) =>
       session.id === id
         ? {
             ...session,
@@ -1104,10 +1129,11 @@ export const useChatStore = create<StoreState>((set, get) => ({
       : state === "completed" ? "agent-run-completed"
       : state === "cancelled" ? "agent-run-cancelled"
       : "agent-run-interrupted");
-    void saveSessionsList(next);
+    void saveSessionsList(next, previous);
     // Run termination changes the run, not the accepted Todo ledger. A
     // renderer that has not hydrated Todos must never save an empty plan.
     runLoopTrackers.delete(id);
+    runAdmissions.delete(id);
     chargedBatchSteps.delete(id);
     releaseWorkspaceWriteLeasesForSession(id);
   },
@@ -1118,11 +1144,12 @@ export const useChatStore = create<StoreState>((set, get) => ({
     if (run?.state !== "running" || run.stop ||
         (expectedStartedAt !== undefined && run.startedAt !== expectedStartedAt)) return;
     const at = Date.now();
-    const next = get().sessions.map(s => s.id === id
+    const previous = get().sessions;
+    const next = previous.map(s => s.id === id
       ? { ...s, run: { ...run, stop: { ...safe, at } }, updatedAt: at }
       : s);
     set({ sessions: next });
-    void saveSessionsList(next);
+    void saveSessionsList(next, previous);
   },
 
   sessionsHydrated: false,
@@ -1148,7 +1175,7 @@ export const useChatStore = create<StoreState>((set, get) => ({
           useTodosStore.getState().hydrate(id),
         ),
       );
-      await saveSessionsList(sessions);
+      await saveSessionsList(sessions, loaded.sessions);
     }
 
     // Reuse the most recent untitled "New chat" session if one exists from
@@ -1185,7 +1212,7 @@ export const useChatStore = create<StoreState>((set, get) => ({
         }),
       };
       nextSessions = [fresh, ...sessions];
-      void saveSessionsList(nextSessions);
+      void saveSessionsList(nextSessions, sessions);
     }
     void saveActiveId(freshId);
 
@@ -1225,14 +1252,15 @@ export const useChatStore = create<StoreState>((set, get) => ({
         workspaceRoot: get().live.getWorkspaceRoot(),
       }),
     };
-    const next = [meta, ...get().sessions];
+    const previous = get().sessions;
+    const next = [meta, ...previous];
     set({
       sessions: next,
       activeSessionId: id,
       selectedModelId: meta.profile?.modelId ?? get().selectedModelId,
       runtimeBySession: { ...get().runtimeBySession, [id]: IDLE_META },
     });
-    void saveSessionsList(next);
+    void saveSessionsList(next, previous);
     void saveActiveId(id);
     return id;
   },
@@ -1277,7 +1305,8 @@ export const useChatStore = create<StoreState>((set, get) => ({
   setSessionAgentId: (id, agentId) => {
     const session = get().sessions.find((item) => item.id === id);
     if (!session || session.run?.state === "running") return false;
-    const next = get().sessions.map((item) =>
+    const previous = get().sessions;
+    const next = previous.map((item) =>
       item.id === id
         ? {
             ...item,
@@ -1295,7 +1324,7 @@ export const useChatStore = create<StoreState>((set, get) => ({
         : item,
     );
     set({ sessions: next });
-    void saveSessionsList(next);
+    void saveSessionsList(next, previous);
     return true;
   },
 
@@ -1310,21 +1339,24 @@ export const useChatStore = create<StoreState>((set, get) => ({
       modelId: session.profile?.modelId ?? get().selectedModelId,
       workspaceRoot,
     });
-    const next = get().sessions.map((item) =>
+    const previous = get().sessions;
+    const next = previous.map((item) =>
       item.id === id ? { ...item, profile, updatedAt: Date.now() } : item,
     );
     set({ sessions: next });
-    void saveSessionsList(next);
+    void saveSessionsList(next, previous);
     return true;
   },
 
   deleteSession: (id) => {
     void cancelSessionInference(id, { source: "chat-disposal", reason: "session-deleted" });
-    const remaining = get().sessions.filter((s) => s.id !== id);
+    const previous = get().sessions;
+    const remaining = previous.filter((s) => s.id !== id);
     chats.get(id)?.stop();
     chats.delete(id);
     seedMessages.delete(id);
     runLoopTrackers.delete(id);
+    runAdmissions.delete(id);
     capturedSelfHostedRuns.delete(id);
     capturedProviderModelEvidence.delete(id);
     capturedAgentPersonas.delete(id);
@@ -1334,9 +1366,11 @@ export const useChatStore = create<StoreState>((set, get) => ({
       clearTimeout(pend.timer);
       pendingPersist.delete(id);
     }
-    void deleteSessionData(id);
-    clearChatPermissions(id);
-    void useTodosStore.getState().clearSession(id);
+    const cleanup = async () => {
+      await deleteSessionData(id);
+      clearChatPermissions(id);
+      await useTodosStore.getState().clearSession(id);
+    };
 
     set((state) => {
       const pendingApprovalsBySession = {
@@ -1377,7 +1411,7 @@ export const useChatStore = create<StoreState>((set, get) => ({
           [fresh.id]: IDLE_META,
         },
       }));
-      void saveSessionsList([fresh]);
+      void Promise.resolve(saveSessionsList([fresh], previous)).then(cleanup).catch(console.error);
       void saveActiveId(fresh.id);
       return;
     }
@@ -1393,16 +1427,17 @@ export const useChatStore = create<StoreState>((set, get) => ({
       activeSessionId: nextActive,
       selectedModelId: nextModel,
     });
-    void saveSessionsList(remaining);
+    void Promise.resolve(saveSessionsList(remaining, previous)).then(cleanup).catch(console.error);
     if (wasActive) void saveActiveId(nextActive);
   },
 
   renameSession: (id, title) => {
-    const next = get().sessions.map((s) =>
+    const previous = get().sessions;
+    const next = previous.map((s) =>
       s.id === id ? { ...s, title, updatedAt: Date.now() } : s,
     );
     set({ sessions: next });
-    void saveSessionsList(next);
+    void saveSessionsList(next, previous);
   },
 
   persistMessages: (id, messages) => {
@@ -1435,7 +1470,7 @@ export const useChatStore = create<StoreState>((set, get) => ({
       s.id === id ? { ...s, title: nextTitle, updatedAt: Date.now() } : s,
     );
     set({ sessions: next });
-    void saveSessionsList(next);
+    void saveSessionsList(next, sessions);
   },
 }));
 
