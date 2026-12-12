@@ -127,6 +127,96 @@ fn connection_assignment_workspace_and_peertask_never_transfer_authority() {
     .is_err());
 }
 #[test]
+fn lifecycle_and_credential_assignment_is_native_scoped_even_when_not_enabled() {
+    let registry = ready();
+    let connection = &registry.connections[0];
+    let id = connection.id.clone();
+    assert!(assigned_to(connection, &owner()).is_ok());
+
+    // Both actions use this same check before touching the connection: an
+    // unassigned agent or conversation may not disconnect a shared runtime or
+    // request credential changes, even when it knows the connection ID.
+    for foreign in [
+        Access {
+            workspace: "local:/other".into(),
+            ..owner()
+        },
+        Access {
+            agent: "builtin:reviewer".into(),
+            ..owner()
+        },
+        Access {
+            session: "other-chat".into(),
+            ..owner()
+        },
+        Access {
+            agent: "builtin:reviewer".into(),
+            run: Some(1),
+            ..owner()
+        },
+        Access {
+            session: "peer-task-chat".into(),
+            run: Some(1),
+            ..owner()
+        },
+    ] {
+        assert!(assigned_to(connection, &foreign).is_err());
+    }
+
+    // A rightful owner can still disconnect/rotate a previously authorized
+    // connection after its runtime is disabled/revoked. This is management,
+    // NOT permission to dispatch an MCP tool or restart its native runtime.
+    let disabled = apply_connection(
+        &registry,
+        &owner(),
+        registry.revision,
+        ConnectionChange::Disable { id: id.clone() },
+    )
+    .unwrap();
+    assert!(assigned_to(&disabled.connections[0], &owner()).is_ok());
+    assert!(allowed(&disabled.connections[0], &owner()).is_err());
+
+    let revoked = apply_connection(
+        &disabled,
+        &owner(),
+        disabled.revision,
+        ConnectionChange::Revoke { id },
+    )
+    .unwrap();
+    assert!(assigned_to(&revoked.connections[0], &owner()).is_ok());
+    assert!(allowed(&revoked.connections[0], &owner()).is_err());
+
+    // Agent-scoped connections may be shared across conversations belonging
+    // to the assigned agent, never across agents or workspaces.
+    let mut scoped = config();
+    scoped.scope = "agent".into();
+    scoped.conversations.clear();
+    let agent_registry = apply_connection(
+        &Registry::default(),
+        &owner(),
+        0,
+        ConnectionChange::Create { config: scoped },
+    )
+    .unwrap();
+    let agent_connection = &agent_registry.connections[0];
+    assert!(assigned_to(
+        agent_connection,
+        &Access {
+            session: "another-chat".into(),
+            ..owner()
+        }
+    )
+    .is_ok());
+    assert!(assigned_to(
+        agent_connection,
+        &Access {
+            agent: "builtin:reviewer".into(),
+            ..owner()
+        }
+    )
+    .is_err());
+}
+#[test]
 fn explicit_authorize_enable_disable_revoke_and_stale_cas() {
     let registry = create();
     let id = registry.connections[0].id.clone();

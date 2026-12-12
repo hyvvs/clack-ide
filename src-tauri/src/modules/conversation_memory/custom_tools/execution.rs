@@ -154,7 +154,10 @@ pub(super) fn runtime_supported(entry: &Entry, access: &Access) -> bool {
             .is_none_or(|reference| io::credential_account(&entry.id, reference).is_ok())
 }
 fn prunable(record: &Record, owner: Result<Access>) -> bool {
-    if record.tool.id == "tf.browser_operation.v1"
+    // Unknown remote effects must not vanish just because the process epoch or
+    // conversation owner changed. MCP calls share this existing T2 ledger and
+    // are not replayable to reconstruct business-effect certainty.
+    if (record.tool.id == "tf.browser_operation.v1" || record.mcp.is_some())
         && matches!(record.effect.as_str(), "possible" | "unknown")
     {
         return false;

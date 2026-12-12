@@ -148,12 +148,70 @@ fn mcp_restart_interrupted_effects_are_unknown_and_never_replayed() {
     let interrupted = &loaded.records[0];
     assert_eq!(interrupted.state, "interrupted");
     assert_eq!(interrupted.effect, "unknown");
+    // Unknown remote effects must survive ledger pressure as evidence; an old
+    // epoch or missing conversation cannot make this effect safe to prune.
+    assert!(!prunable(interrupted, Err("owner-unavailable".into())));
+    assert!(!prunable(
+        interrupted,
+        Ok(Access {
+            session: "chat".into(),
+            workspace: "local:/work".into(),
+            agent: "builtin:coder".into(),
+            run: Some(2),
+        })
+    ));
     assert_eq!(interrupted.mcp, captured.mcp);
     assert!(!consume(&mut interrupted.clone(), interrupted, "replay".into()).unwrap());
     assert_eq!(
         read_ledger(&store, &path).unwrap().records[0].state,
         "interrupted"
     );
+}
+
+#[test]
+fn mcp_unknown_effects_block_capacity_eviction_but_verified_terminal_rows_can_expire() {
+    let mut ledger = Ledger {
+        version: 1,
+        records: Vec::new(),
+    };
+    for index in 0..MAX_RECORDS {
+        let mut row = mcp_record();
+        row.id = format!("mcp-uncertain-{index}");
+        let captured = row.clone();
+        consume(&mut row, &captured, format!("lease-{index}")).unwrap();
+        approve(&mut row, &captured, true).unwrap();
+        row.effect = "possible".into();
+        row.epoch = "previous-process".into();
+        ledger.records.push(row);
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("tools.json");
+    let store = session_file::SessionFile::default();
+    write_ledger(&store, &path, &ledger).unwrap();
+    // Load through the real durable T2 reader, not merely an in-memory
+    // projection, so the existing schema, recovery and atomic persistence all
+    // have to agree about every unique uncertain MCP invocation.
+    let ledger = read_ledger(&session_file::SessionFile::default(), &path).unwrap();
+    assert!(ledger.records.iter().all(|row| {
+        row.state == "interrupted"
+            && row.effect == "unknown"
+            && row.error.as_deref() == Some("interrupted-no-replay")
+            && !prunable(row, Err("owner-unavailable".into()))
+    }));
+    // custom_tool_prepare's normal capacity path must find no evictable row.
+    assert!(ledger
+        .records
+        .iter()
+        .position(|row| prunable(row, Err("owner-unavailable".into())))
+        .is_none());
+
+    // A definitive terminal record can still be cleaned up on old-epoch
+    // rollover; do not make all MCP history immutable in a bounded ledger.
+    let mut finished = mcp_record();
+    finished.state = "succeeded".into();
+    finished.effect = "reported".into();
+    finished.epoch = "previous-process".into();
+    assert!(prunable(&finished, Err("owner-unavailable".into())));
 }
 
 #[test]

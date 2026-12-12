@@ -282,15 +282,25 @@ fn owned<'a>(registry: &'a Registry, access: &Access, id: &str) -> Result<&'a Co
         .find(|c| c.id == id && c.workspace_id == access.workspace)
         .ok_or_else(|| "mcp-unavailable".into())
 }
-fn allowed(connection: &Connection, access: &Access) -> Result<()> {
+/// Existing native connection assignment, independent of whether it is
+/// currently enabled. Lifecycle cleanup and credential rotation must remain
+/// possible after disable/revoke, but a different agent or conversation in the
+/// same workspace must not disconnect or change another owner's connection.
+fn assigned_to(connection: &Connection, access: &Access) -> Result<()> {
     let version = current(connection);
     if connection.workspace_id != access.workspace
-        || !version.authorized
-        || !version.enabled
         || !version.config.agents.contains(&access.agent)
         || (version.config.scope == "conversation"
             && !version.config.conversations.contains(&access.session))
     {
+        return Err("mcp-not-authorized".into());
+    }
+    Ok(())
+}
+fn allowed(connection: &Connection, access: &Access) -> Result<()> {
+    assigned_to(connection, access)?;
+    let version = current(connection);
+    if !version.authorized || !version.enabled {
         return Err("mcp-not-authorized".into());
     }
     if version.config.transport != "remote-http" {
@@ -941,6 +951,7 @@ pub async fn mcp_connection_disconnect(
         let _guard = lock.lock().map_err(|_| "mcp-unavailable")?;
         let registry = load(&app)?;
         let connection = owned(&registry, &captured, &id)?;
+        assigned_to(connection, &captured)?;
         let live = if let Ok(runtime) = runtime(&app, &id) {
             let live = runtime.live.lock().map_err(|_| "mcp-unavailable")?.take();
             runtime.stop("disconnected");
@@ -980,6 +991,7 @@ pub async fn mcp_connection_credential(
         let captured = access(&consent_app, &session_id)?;
         let registry = load(&consent_app)?;
         let connection = owned(&registry, &captured, &id)?;
+        assigned_to(connection, &captured)?;
         if registry.revision != expected_revision {
             return Err("tool_stale_revision: reload and review again".into());
         }
