@@ -161,11 +161,11 @@ export function compactResolvedToolFailures(
   };
 }
 
-function currentPlanSteps(messages: ModelMessage[]): ModelMessage[] {
+function currentPlanSteps(messages: ModelMessage[], sealedIds: ReadonlySet<string>): ModelMessage[] {
   type Located = { part: Part; index: number; boundary: number; role: ModelMessage["role"] };
   const calls = new Map<string, Located>();
   const results = new Map<string, Located>();
-  const sealed = new Set<string>();
+  const sealed = new Set(sealedIds);
   let boundary = 0;
   for (const [index, message] of messages.entries()) {
     if (message.role === "user" || message.role === "system") boundary++;
@@ -192,6 +192,7 @@ function currentPlanSteps(messages: ModelMessage[]): ModelMessage[] {
       todos.some(todo => !todo || typeof todo.id !== "string" || !todo.id || todo.id.length > 128 ||
         typeof todo.title !== "string" || !todo.title.trim() || todo.title.length > 160 ||
         !["pending", "in_progress", "completed", "blocked"].includes(todo.status)) ||
+      new Set(todos.map(todo => todo.id)).size !== todos.length ||
       output?.type !== "json" || output.value?.ok !== true || output.value.count !== todos.length || failedOutput(output)) return [];
     return [{ id, call, result, todos: todos as Array<{
       id: string; title: string; description?: string; status: string; supersedesIds?: string[];
@@ -240,7 +241,6 @@ export function groupCompactionUnits(
   const calls = new Map<string, number>();
   const results = new Map<string, number>();
   const protectedUnits = new Set<number>();
-  let latestPlan: { id: string; index: number } | undefined;
   for (const [index, unit] of units.entries()) {
     if (unit.role !== "assistant" || unit.hasContentReferences)
       protectedUnits.add(index);
@@ -267,18 +267,16 @@ export function groupCompactionUnits(
         if (part.type === "tool-result" && part.toolName === "todo_write" &&
           (part.output as { type?: string; value?: { ok?: boolean } })?.type === "json" &&
           (part.output as { value?: { ok?: boolean } }).value?.ok === true && !failedOutput(part.output))
-          latestPlan = { id: part.toolCallId, index };
+          // A later plan is not a full ledger replacement. Native memory
+          // coverage alone cannot prove that earlier accepted obligations
+          // or their progress/correction history have been reconstructed.
+          protectedUnits.add(index);
         if (part.type === "tool-result" && failedOutput(part.output, part.toolName))
           protectedUnits.add(index);
       }
     }
   }
   const ends = units.map((_, index) => index + 1);
-  if (latestPlan) {
-    protectedUnits.add(latestPlan.index);
-    const start = calls.get(latestPlan.id);
-    if (start !== undefined) protectedUnits.add(start);
-  }
   for (const [id, end] of results) {
     const start = calls.get(id);
     if (start === undefined || start > end)
@@ -336,7 +334,12 @@ export function planCompaction(options: {
         parts(message).some((part) => pinned.has(part.toolCallId ?? ""))))
       ? { ...group, protected: true }
       : group);
-  const projected = compactResolvedToolFailures([...originals.map(unit => unit.messages), currentPlanSteps(options.extra ?? [])], options.verbatimToolCallIds);
+  // An ID already present in durable originals cannot prove an independent
+  // replacement within extra steps. Respect explicit exact-source requests.
+  const sealedPlanIds = new Set(pinned);
+  for (const unit of originals) for (const message of unit.messages)
+    for (const part of parts(message)) if (part.toolCallId) sealedPlanIds.add(part.toolCallId);
+  const projected = compactResolvedToolFailures([...originals.map(unit => unit.messages), currentPlanSteps(options.extra ?? [], sealedPlanIds)], options.verbatimToolCallIds);
   const verified = compactVerifiedWriteBlocks(projected.blocks, options.verifiedWriteSources ?? [], options.verbatimToolCallIds);
   const units = originals.map((unit, index) => ({ ...unit, messages: verified.blocks[index] }));
   const extra = verified.blocks[originals.length];

@@ -107,6 +107,20 @@ function plan(
 }
 
 describe("compaction source/tool boundaries", () => {
+  it("retains every accepted plan pair across existing durable memory coverage", () => {
+    const accepted = (id: string, todoId: string): CompactionUnit[] => [
+      { ...unit(`call-${id}`), messages: [{ role: "assistant", content: [{ type: "tool-call", toolCallId: id, toolName: "todo_write", input: { todos: [{ id: todoId, title: todoId, status: "pending" }] } }] }] },
+      { ...unit(`result-${id}`), messages: [{ role: "tool", content: [{ type: "tool-result", toolCallId: id, toolName: "todo_write", output: { type: "json", value: { ok: true, count: 1 } } }] }] },
+    ];
+    const originals = [unit("mission", "user", "Finish the mission"), ...accepted("first", "omitted-obligation"), ...accepted("second", "later-obligation")];
+    const before = JSON.stringify(originals);
+    const projected = plan(originals, { memory: { end: originals.length, claims: [] } });
+    expect(projected.messages).toContainEqual(originals[1].messages[0]);
+    expect(projected.messages).toContainEqual(originals[2].messages[0]);
+    expect(projected.messages).toContainEqual(originals[3].messages[0]);
+    expect(projected.messages).toContainEqual(originals[4].messages[0]);
+    expect(JSON.stringify(originals)).toBe(before);
+  });
   it("retains previous acknowledged Todo requirements omitted from a later durable plan update", () => {
     const makePlan = (callId: string, todoId: string): ModelMessage[] => [
       { role: "assistant", content: [{ type: "tool-call", toolCallId: callId, toolName: "todo_write",
@@ -127,6 +141,10 @@ describe("compaction source/tool boundaries", () => {
       limits: { deployed: 65536, outputReserve: 1024 }, system: [], tools: [] });
     expect(JSON.stringify(updated.messages)).toContain("must-retain");
     expect(JSON.stringify(updated.messages)).not.toContain("accepted-one");
+    const pinned = planCompaction({ units: [original], extra: [...first, ...carried], verbatimToolCallIds: ["accepted-one"],
+      limits: { deployed: 65536, outputReserve: 1024 }, system: [], tools: [] });
+    expect(pinned.messages).toContainEqual(first[0]);
+    expect(pinned.messages).toContainEqual(first[1]);
 
     const changed = [
       { role: "assistant" as const, content: [{ type: "tool-call" as const, toolCallId: "accepted-two",
