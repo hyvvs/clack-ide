@@ -60,6 +60,51 @@ describe("deterministic mission context", () => {
     source.instructions[0].original = declaration;
     expect(() => compileMissionContext(source, session, [declaration, originals[1]])).toThrow(/criteri/i);
   });
+  it("reconstructs the complete prior criterion contract and validates its native confirmation sources", () => {
+    const first = { clackAcceptance: 2, requirements: [{ id: "deliver", title: "Deliver", criteria: [
+      { id: "exists", condition: { kind: "artifact-exists", path: "report.txt" } },
+      { id: "exact", condition: { kind: "artifact-text-equals", path: "report.txt", text: "report" } },
+    ] }] };
+    const second = { clackDecision: 1, id: "choice", content: "Use both criteria", requirementIds: ["deliver"],
+      verificationCriterionIds: ["exists", "exact"] };
+    const messages = [first, second].map((body, index): UIMessage => ({
+      id: originals[index].id, role: "user", parts: [{ type: "text", text: JSON.stringify(body) }],
+    }));
+    const initial = { missionId: id, missionRevision: 1, executionGeneration: 1, startedAt: 10 };
+    const later = { missionId: id, missionRevision: 2, executionGeneration: 3, startedAt: 20 };
+    const requirement = { ...first.requirements[0], description: null, supersedesIds: [],
+      criteria: first.requirements[0].criteria.map(criterion => ({ ...criterion, requiredTaskIds: [], taskAssociationStatus: "resolved" })),
+      instructionId: "one", execution: initial, workspaceId: null, sourceDigest: "a".repeat(64),
+      authority: "admitted-user-role", acceptance: "not-attested", state: "active", materialization: "todo-unrecorded" };
+    const confirmation = { kind: "native-decision-contract-confirmation-v2", sessionId: session.id,
+      decisionId: "choice", instructionId: "two", sourceDigest: "b".repeat(64), confirmationExecution: later,
+      confirmedAt: 21, contractSources: [{ instructionId: "one", sourceDigest: requirement.sourceDigest }] };
+    const decision = { id: second.id, content: second.content, requirementIds: second.requirementIds,
+      verificationCriterionIds: second.verificationCriterionIds, instructionId: "two", execution: later,
+      sourceDigest: confirmation.sourceDigest, authority: "admitted-user-role", acceptance: "native-user-confirmed",
+      confirmation, state: "active", associationStatus: "resolved", taskIds: [], supersedes: [], contradicts: [] };
+    const source = snapshot();
+    const linked = { ...source, instructions: messages.map((original, index) => ({ original, revision: index + 1 })),
+      requirements: { ...source.requirements, criteria: [requirement] }, decisions: [decision] };
+    const packet = compileMissionContext(linked, session, messages);
+    expect(packet).toContain('"verificationCriterionIds":["exists","exact"]');
+    expect(packet).toContain('"acceptance":"native-user-confirmed"');
+    expect(packet).not.toContain(second.content);
+    for (const change of [
+      { contractSources: [] }, { contractSources: [{ instructionId: "one", sourceDigest: "c".repeat(64) }] },
+      { kind: "native-decision-confirmation-v1", contractSources: undefined },
+    ]) expect(() => compileMissionContext({ ...linked, decisions: [{ ...decision, confirmation: { ...confirmation, ...change } }] },
+      session, messages)).toThrow(/decision/i);
+    for (const verificationCriterionIds of [["exists"], ["exists", "unknown"], ["exists", "exact", "extra"]]) {
+      const altered = [messages[0], { ...messages[1], parts: [{ type: "text" as const,
+        text: JSON.stringify({ ...second, verificationCriterionIds }) }] }];
+      expect(() => compileMissionContext({ ...linked,
+        instructions: altered.map((original, index) => ({ original, revision: index + 1 })),
+        decisions: [{ ...decision, verificationCriterionIds }] }, session, altered)).toThrow(/decision/i);
+    }
+    expect(() => compileMissionContext({ ...linked, requirements: { ...linked.requirements,
+      criteria: [{ ...requirement, sourceDigest: "d".repeat(64) }] } }, session, messages)).toThrow(/decision/i);
+  });
   it("rejects a native snapshot that omits an explicitly declared decision", () => {
     const source = snapshot();
     const decision: UIMessage = { id: "one", role: "user", parts: [{ type: "text", text: JSON.stringify({ clackDecision: 1, id: "storage", content: "Use existing ledger" }) }] };

@@ -510,12 +510,12 @@ fn project(
         })
         .collect();
     super::mission_decisions::apply_attestations(meta, transcript, &mut decisions)?;
-    super::mission_decisions::associate(meta, todos, &task_refs, &mut decisions)?;
     super::mission_criteria::associate(meta, &todos["todos"], &task_refs, &mut criteria)?;
     let mut requirements = todos.clone();
     if !criteria.is_empty() {
         requirements["criteria"] = json!(criteria);
     }
+    super::mission_decisions::associate(meta, &requirements, &task_refs, &mut decisions)?;
     let run = &meta["run"];
     Ok(
         json!({"sessionId": id, "mission": meta["mission"], "execution": {
@@ -638,6 +638,269 @@ mod tests {
         let substituted = json!({"revision":1,"todos":[{"id":"deliver","title":"Deliver report","status":"completed","superseded":true},
             {"id":"fake","title":"Easier task","status":"completed","supersedesIds":["deliver"]}]});
         assert!(project(&meta(), &source, &substituted, &peers, &[meta()]).is_err());
+    }
+
+    #[test]
+    fn confirmed_decision_contract_requires_current_independent_criteria() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = crate::modules::workspace::WorkspaceRegistry::default();
+        registry.authorize(dir.path()).unwrap();
+        let root = crate::modules::fs::to_canon(dir.path());
+        let workspace_id = format!(
+            "local:{}",
+            if cfg!(windows) {
+                root.to_lowercase()
+            } else {
+                root.clone()
+            }
+        );
+        std::fs::write(dir.path().join("report.txt"), "report").unwrap();
+        let mut ended = meta();
+        ended["profile"] =
+            json!({"workspaceId":workspace_id,"workspaceRoot":root,"agentId":"coder"});
+        ended["run"]["workspaceId"] = json!(workspace_id);
+        ended["run"]["workspaceRoot"] = json!(root);
+        ended["run"]["state"] = json!("completed");
+        ended["run"]["endedAt"] = json!(30);
+        ended["run"]["budget"] = json!({"phase":"complete"});
+        let mut source = transcript();
+        source["messages"][0]["parts"][0]["text"] = json!(json!({
+            "clackAcceptance":2,"workspaceId":workspace_id,
+            "requirements":[{"id":"deliver","title":"Deliver report","criteria":[
+                {"id":"exists","condition":{"kind":"artifact-exists","path":"report.txt"}},
+                {"id":"exact","condition":{"kind":"artifact-text-equals","path":"report.txt","text":"report"}}
+            ]}]
+        }).to_string());
+        source["messages"][2]["parts"][0]["text"] = json!(
+            r#"{"clackDecision":1,"id":"deliver-choice","content":"Use both report criteria as my fulfillment contract","requirementIds":["deliver"],"verificationCriterionIds":["exists","exact"]}"#
+        );
+        let digest = super::super::hash(&source["messages"][2]).unwrap();
+        let capture =
+            super::super::mission_decisions::capture(&ended, &source, A, "deliver-choice", &digest)
+                .unwrap();
+        assert_eq!(
+            capture.verification_originals,
+            vec![source["messages"][0].clone()]
+        );
+        assert!(capture.superseded_originals.is_empty());
+        let review = |source: &Value| {
+            let mut packet = project(
+                &ended,
+                source,
+                &json!({"revision":0,"todos":[]}),
+                &json!({"revision":0,"tasks":[]}),
+                &[ended.clone()],
+            )
+            .unwrap();
+            packet["toolEffects"] = json!([]);
+            packet["unattributedToolEffects"] = json!([]);
+            super::super::mission_completion::assess_with_registry(
+                &ended,
+                &packet,
+                source,
+                Some(&registry),
+            )
+            .unwrap()
+        };
+        assert_ne!(review(&source)["outcome"], "verified");
+        source["decisionAttestations"] =
+            json!([super::super::mission_decisions::confirmed_receipt(
+                &capture, 31
+            )]);
+        assert_eq!(
+            source["decisionAttestations"][0]["kind"],
+            "native-decision-contract-confirmation-v2"
+        );
+        assert_eq!(
+            source["decisionAttestations"][0]["contractSources"],
+            json!([
+                {"instructionId":"one","sourceDigest":super::super::hash(&source["messages"][0]).unwrap()}
+            ])
+        );
+        let verified = review(&source);
+        assert_eq!(verified["outcome"], "verified", "{verified}");
+        assert!(verified["obligations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["kind"] == "decision" && row["state"] == "verified-complete"));
+        let project_valid = |source: &Value| {
+            project(
+                &ended,
+                source,
+                &json!({"revision":0,"todos":[]}),
+                &json!({"revision":0,"tasks":[]}),
+                &[ended.clone()],
+            )
+            .is_ok()
+        };
+        for forged in [
+            json!([]),
+            json!([{"instructionId":"one","sourceDigest":"a".repeat(64)}]),
+            json!([{"instructionId":"two","sourceDigest":digest}]),
+        ] {
+            let mut altered = source.clone();
+            altered["decisionAttestations"][0]["contractSources"] = forged;
+            assert!(!project_valid(&altered));
+        }
+        let mut legacy = source.clone();
+        legacy["decisionAttestations"][0]["kind"] = json!("native-decision-confirmation-v1");
+        legacy["decisionAttestations"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("contractSources");
+        assert!(!project_valid(&legacy));
+        let mut weakened = source.clone();
+        weakened["messages"][0]["parts"][0]["text"] = json!(json!({
+            "clackAcceptance":2,"workspaceId":workspace_id,
+            "requirements":[{"id":"deliver","title":"Deliver report","criteria":[
+                {"id":"exists","condition":{"kind":"artifact-exists","path":"report.txt"}},
+                {"id":"exact","condition":{"kind":"artifact-exists","path":"report.txt"}}
+            ]}]
+        })
+        .to_string());
+        assert!(!project_valid(&weakened));
+        std::fs::write(dir.path().join("report.txt"), "wrong").unwrap();
+        assert_eq!(review(&source)["outcome"], "failed");
+        std::fs::remove_file(dir.path().join("report.txt")).unwrap();
+        assert_eq!(review(&source)["outcome"], "blocked");
+        let mut invalid = source.clone();
+        invalid
+            .as_object_mut()
+            .unwrap()
+            .remove("decisionAttestations");
+        invalid["messages"][2]["parts"][0]["text"] = json!(
+            r#"{"clackDecision":1,"id":"deliver-choice","content":"Not a valid contract","requirementIds":["deliver"],"verificationCriterionIds":["unknown"]}"#
+        );
+        assert!(project(
+            &ended,
+            &invalid,
+            &json!({"revision":0,"todos":[]}),
+            &json!({"revision":0,"tasks":[]}),
+            &[ended.clone()]
+        )
+        .is_err());
+        invalid["messages"][2]["parts"][0]["text"] = json!(
+            r#"{"clackDecision":1,"id":"deliver-choice","content":"Partial contract","requirementIds":["deliver"],"verificationCriterionIds":["exists"]}"#
+        );
+        assert!(!project_valid(&invalid));
+    }
+
+    #[test]
+    fn confirmed_replacement_binds_all_retired_decision_originals() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = crate::modules::workspace::WorkspaceRegistry::default();
+        registry.authorize(dir.path()).unwrap();
+        let root = crate::modules::fs::to_canon(dir.path());
+        let workspace_id = format!(
+            "local:{}",
+            if cfg!(windows) {
+                root.to_lowercase()
+            } else {
+                root.clone()
+            }
+        );
+        std::fs::write(dir.path().join("report.txt"), "report").unwrap();
+        let mut ended = meta();
+        ended["mission"] = json!({"id":A,"revision":4,"generation":5,"runStarts":[10,20,30,40],
+            "instructionIds":["one","two","three","four"],"recoveryStarts":[10]});
+        ended["profile"] =
+            json!({"workspaceId":workspace_id,"workspaceRoot":root,"agentId":"coder"});
+        ended["run"] = json!({"state":"completed","missionId":A,"missionRevision":4,"executionGeneration":5,
+            "startedAt":40,"endedAt":50,"workspaceId":workspace_id,"workspaceRoot":root,"budget":{"phase":"complete"}});
+        let mut source = transcript();
+        source["messages"][0]["parts"][0]["text"] = json!(json!({
+            "clackAcceptance":2,"workspaceId":workspace_id,
+            "requirements":[{"id":"deliver","title":"Deliver report","criteria":[
+                {"id":"exact","condition":{"kind":"artifact-text-equals","path":"report.txt","text":"report"}}
+            ]}]
+        }).to_string());
+        source["messages"][2]["parts"][0]["text"] =
+            json!(r#"{"clackDecision":1,"id":"original","content":"Use initial policy"}"#);
+        source["messages"].as_array_mut().unwrap().extend([
+            json!({"id":"three","role":"user","parts":[{"type":"text","text":r#"{"clackDecision":1,"id":"intermediate","content":"Use interim policy","supersedes":["original"]}"#}]}),
+            json!({"id":"four","role":"user","parts":[{"type":"text","text":r#"{"clackDecision":1,"id":"replacement","content":"Use exact report contract","supersedes":["intermediate"],"requirementIds":["deliver"],"verificationCriterionIds":["exact"]}"#}]}),
+        ]);
+        let digest = super::super::hash(&source["messages"][4]).unwrap();
+        let capture =
+            super::super::mission_decisions::capture(&ended, &source, A, "replacement", &digest)
+                .unwrap();
+        assert_eq!(capture.superseded_originals.len(), 2);
+        assert!(capture
+            .superseded_originals
+            .contains(&source["messages"][2]));
+        assert!(capture
+            .superseded_originals
+            .contains(&source["messages"][3]));
+        let review = |meta: &Value, source: &Value| -> Result<Value> {
+            let mut packet = project(
+                meta,
+                source,
+                &json!({"revision":0,"todos":[]}),
+                &json!({"revision":0,"tasks":[]}),
+                std::slice::from_ref(meta),
+            )?;
+            packet["toolEffects"] = json!([]);
+            packet["unattributedToolEffects"] = json!([]);
+            super::super::mission_completion::assess_with_registry(
+                meta,
+                &packet,
+                source,
+                Some(&registry),
+            )
+        };
+        assert_ne!(review(&ended, &source).unwrap()["outcome"], "verified");
+        source["decisionAttestations"] =
+            json!([super::super::mission_decisions::confirmed_receipt(
+                &capture, 51
+            )]);
+        assert_eq!(
+            source["decisionAttestations"][0]["contractSources"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(review(&ended, &source).unwrap()["outcome"], "verified");
+        let mut omitted = source.clone();
+        omitted["decisionAttestations"][0]["contractSources"]
+            .as_array_mut()
+            .unwrap()
+            .remove(1);
+        assert!(review(&ended, &omitted).is_err());
+        let mut substituted = source.clone();
+        substituted["messages"][2]["parts"][0]["text"] =
+            json!(r#"{"clackDecision":1,"id":"original","content":"Different initial policy"}"#);
+        assert!(review(&ended, &substituted).is_err());
+        // A later criterion replacement does not rewrite the confirmed contract.
+        // Retain consent as historical provenance, but do not discharge it.
+        ended["mission"]["revision"] = json!(5);
+        ended["mission"]["generation"] = json!(6);
+        ended["mission"]["runStarts"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(60));
+        ended["mission"]["instructionIds"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("five"));
+        ended["run"]["missionRevision"] = json!(5);
+        ended["run"]["executionGeneration"] = json!(6);
+        ended["run"]["startedAt"] = json!(60);
+        ended["run"]["endedAt"] = json!(70);
+        source["messages"].as_array_mut().unwrap().push(json!({
+            "id":"five","role":"user","parts":[{"type":"text","text":json!({
+                "clackAcceptance":2,"workspaceId":workspace_id,"requirements":[{"id":"new-deliver","title":"New report",
+                    "supersedesIds":["deliver"],"criteria":[{"id":"new-exact","condition":{"kind":"artifact-exists","path":"report.txt"}}]}]
+            }).to_string()}]
+        }));
+        let revised = review(&ended, &source).unwrap();
+        assert_eq!(revised["outcome"], "blocked");
+        assert_eq!(
+            revised["decisions"][2]["acceptance"],
+            "native-user-confirmed"
+        );
+        assert_eq!(revised["decisions"][2]["associationStatus"], "unresolved");
     }
 
     #[test]

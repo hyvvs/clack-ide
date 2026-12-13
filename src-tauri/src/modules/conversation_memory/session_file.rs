@@ -906,6 +906,108 @@ mod tests {
     }
 
     #[test]
+    fn explicit_decision_contract_confirmation_uses_the_same_atomic_native_store() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sessions.json");
+        let store = SessionFile::default();
+        let base = json!([{"id":"a"}]);
+        store
+            .compare_sessions(&path, &json!([]), base.clone())
+            .unwrap();
+        let first = instruction(
+            "one",
+            r#"{"clackAcceptance":2,"requirements":[{"id":"deliver","title":"Deliver","criteria":[{"id":"exists","condition":{"kind":"artifact-exists","path":"report.txt"}},{"id":"exact","condition":{"kind":"artifact-text-equals","path":"report.txt","text":"report"}}]}]}"#,
+        );
+        let admitted = bound_mission(10, "one");
+        store
+            .admit_session(&path, &base, admitted.clone(), &first)
+            .unwrap();
+        let mut ended = admitted.clone();
+        ended[0]["run"]["state"] = json!("completed");
+        ended[0]["run"]["endedAt"] = json!(15);
+        store
+            .compare_sessions(&path, &admitted, ended.clone())
+            .unwrap();
+        let mut next = ended.clone();
+        next[0]["mission"]["revision"] = json!(2);
+        next[0]["mission"]["generation"] = json!(2);
+        next[0]["mission"]["runStarts"] = json!([10, 20]);
+        next[0]["mission"]["instructionIds"] = json!(["one", "two"]);
+        next[0]["run"] = json!({"state":"running","startedAt":20,"missionId":next[0]["mission"]["id"],
+            "missionRevision":2,"executionGeneration":2});
+        let mut partial = instruction(
+            "two",
+            r#"{"clackDecision":1,"id":"choice","content":"Partial","requirementIds":["deliver"],"verificationCriterionIds":["exists"]}"#,
+        );
+        partial.expected_transcript_revision = 1;
+        assert!(store
+            .admit_session(&path, &ended, next.clone(), &partial)
+            .is_err());
+        assert_eq!(
+            SessionFile::default().get(&path, "sessions").unwrap(),
+            Some(ended.clone())
+        );
+        let mut decision = instruction(
+            "two",
+            r#"{"clackDecision":1,"id":"choice","content":"Use complete contract","requirementIds":["deliver"],"verificationCriterionIds":["exists","exact"]}"#,
+        );
+        decision.expected_transcript_revision = 1;
+        store
+            .admit_session(&path, &ended, next.clone(), &decision)
+            .unwrap();
+        let mut next_ended = next.clone();
+        next_ended[0]["run"]["state"] = json!("completed");
+        next_ended[0]["run"]["endedAt"] = json!(25);
+        store
+            .compare_sessions(&path, &next, next_ended.clone())
+            .unwrap();
+        let digest = super::super::hash(&decision.message).unwrap();
+        let capture = store
+            .capture_decision_confirmation(
+                &path,
+                "a",
+                next[0]["mission"]["id"].as_str().unwrap(),
+                "choice",
+                &digest,
+            )
+            .unwrap();
+        assert_eq!(capture.verification_originals, vec![first.message.clone()]);
+        let reopened = || {
+            SessionFile::default()
+                .verified_transcripts(&path, &std::collections::BTreeSet::from(["a"]))
+                .unwrap()
+                .remove("a")
+                .unwrap()
+        };
+        assert!(store
+            .confirm_decision_with(
+                &path,
+                &capture,
+                26,
+                |_, _| Err("simulated disk full".into())
+            )
+            .is_err());
+        assert!(reopened().get("decisionAttestations").is_none());
+        assert!(store
+            .confirm_decision_with(&path, &capture, 26, |path, bytes| {
+                atomic_write(path, bytes)?;
+                Err("simulated post-replace failure".into())
+            })
+            .is_err());
+        let durable = reopened();
+        assert_eq!(
+            durable["decisionAttestations"],
+            json!([mission_decisions::confirmed_receipt(&capture, 26)])
+        );
+        let originals =
+            mission::reconstruction_instructions(&next_ended[0], &durable["messages"]).unwrap();
+        let mut records = mission_decisions::reconstruct(&next_ended[0], &originals).unwrap();
+        mission_decisions::apply_attestations(&next_ended[0], &durable, &mut records).unwrap();
+        assert_eq!(records[0]["acceptance"], "native-user-confirmed");
+        assert!(store.confirm_decision(&path, &capture, 27).is_err());
+    }
+
+    #[test]
     fn decision_admission_rejects_forward_or_foreign_supersession_before_persistence() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("sessions.json");

@@ -4,6 +4,15 @@ import type { SessionMeta, TranscriptExecution } from "./sessions";
 import type { Todo } from "./todos";
 
 type RecordValue = Record<string, unknown>;
+export type CompiledCriterionRequirement = {
+  id: string;
+  instructionId: string;
+  execution: TranscriptExecution;
+  sourceDigest: string;
+  supersedesIds: string[];
+  state: "active" | "superseded";
+  criteria: { id: string; kind: string; requiredTaskIds: string[]; taskAssociationStatus: string }[];
+};
 const object = (value: unknown): value is RecordValue => !!value && typeof value === "object" && !Array.isArray(value);
 const bounded = (value: unknown, max: number): value is string =>
   typeof value === "string" && !!value.trim() && value.length <= max;
@@ -63,7 +72,7 @@ export function compileDeclaredCriteria(
   instructions: { revision: number; original: UIMessage | null }[],
   todos: Todo[], nativeCriteria: unknown, tasks: unknown[], session: SessionMeta,
   mission: NonNullable<SessionMeta["mission"]>, checkedExecution: (value: unknown) => TranscriptExecution,
-) {
+): CompiledCriterionRequirement[] {
   const records = new Map<string, RecordValue>();
   const retired = new Set<string>();
   const criterionIds = new Set<string>();
@@ -135,6 +144,8 @@ export function compileDeclaredCriteria(
         canonicalJson(rest) !== canonicalJson({ ...record, state, materialization })) throw invalid();
     const { title: _title, description: _description, criteria, ...reference } = rest;
     if (!Array.isArray(criteria)) throw invalid();
-    return { ...reference, sourceDigest, criteria: criteria.map(({ condition, ...criterion }) => ({ ...criterion, kind: condition.kind })) };
+    return { ...reference, id: String(record.id), instructionId: String(record.instructionId),
+      execution: checkedExecution(record.execution), supersedesIds: record.supersedesIds as string[], state,
+      sourceDigest, criteria: criteria.map(({ condition, ...criterion }) => ({ ...criterion, kind: condition.kind })) };
   });
 }

@@ -2,7 +2,7 @@ import type { UIMessage } from "ai";
 import { invoke } from "@tauri-apps/api/core";
 import { canonicalJson } from "./canonicalJson";
 import { compileDeclaredCriteria, initialAdmissionExecution } from "./missionCriteria";
-import { decisionConfirmation } from "./missionDecisions";
+import { contractSourcesMatch, decisionConfirmation, type MissionDecisionReview } from "./missionDecisions";
 import { transcriptExecution, type SessionMeta } from "./sessions";
 import { validRequirementIds, validStoredTodos } from "./todos";
 
@@ -114,9 +114,9 @@ export function compileMissionContext(snapshot: Snapshot, session: SessionMeta, 
       beforeRevision: check.beforeRevision, afterRevision: check.afterRevision })),
   }));
   const admissionById = new Map(todos.map(todo => [todo.id, todo.admission]));
-  const decisions = compileDecisions(snapshot, mission, session.id, admissionById, checkedExecution);
   const criteria = compileDeclaredCriteria(snapshot.instructions, snapshot.requirements.todos,
     snapshot.requirements.criteria, snapshot.tasks, session, mission, checkedExecution);
+  const decisions = compileDecisions(snapshot, mission, session.id, admissionById, checkedExecution, criteria);
   const tasks = snapshot.tasks.map(task => {
     if (!task || typeof task !== "object" || Array.isArray(task))
       throw new Error("Native mission task reference is invalid.");
@@ -158,7 +158,8 @@ export function compileMissionContext(snapshot: Snapshot, session: SessionMeta, 
  * Content remains in its protected original, so the packet need not repeat it. */
 function compileDecisions(snapshot: Snapshot, mission: NonNullable<SessionMeta["mission"]>, sessionId: string,
     admissions: ReadonlyMap<string, { execution: NonNullable<ReturnType<typeof transcriptExecution>>; instructionId: unknown } | null>,
-    checkedExecution: (value: unknown) => NonNullable<ReturnType<typeof transcriptExecution>>) {
+    checkedExecution: (value: unknown) => NonNullable<ReturnType<typeof transcriptExecution>>,
+    criteria: ReturnType<typeof compileDeclaredCriteria>) {
   const invalid = () => new Error("Native decision history is missing or contradicts its admitted originals.");
   const records = new Map<string, Record<string, unknown>>();
   const retired = new Set<string>();
@@ -183,21 +184,39 @@ function compileDecisions(snapshot: Snapshot, mission: NonNullable<SessionMeta["
     if (chars > 8192 || body.clackDecision !== 1 || typeof id !== "string" ||
         !id.trim() || id.length > 128 || records.has(id) || records.size >= 32 ||
         typeof body.content !== "string" || !body.content.trim() || body.content.length > 512 ||
-        Object.keys(body).some(key => !["clackDecision", "id", "content", "requirementIds", "taskIds", "supersedes", "contradicts"].includes(key))) throw invalid();
+        Object.keys(body).some(key => !["clackDecision", "id", "content", "requirementIds", "taskIds", "supersedes", "contradicts", "verificationCriterionIds"].includes(key))) throw invalid();
     const requirementIds = boundedIds(body.requirementIds === undefined ? [] : body.requirementIds);
     const taskIds = boundedIds(body.taskIds === undefined ? [] : body.taskIds);
     const supersedes = boundedIds(body.supersedes === undefined ? [] : body.supersedes);
     const contradicts = boundedIds(body.contradicts === undefined ? [] : body.contradicts);
+    const verificationCriterionIds = boundedIds(body.verificationCriterionIds === undefined ? [] : body.verificationCriterionIds);
     if ([...supersedes, ...contradicts].some(ref => !records.has(ref) || retired.has(ref)) ||
         supersedes.some(ref => contradicts.includes(ref))) throw invalid();
     for (const ref of supersedes) retired.add(ref);
     for (const ref of contradicts) edges.push([id, ref]);
     const execution = initialAdmissionExecution(mission, revision);
     const { executionGeneration } = execution;
-    const linksResolved = requirementIds.every(ref => {
+    let requirementsResolved = requirementIds.every(ref => {
       const admission = admissions.get(ref);
       return admission && typeof admission.instructionId === "string" && admission.execution.executionGeneration < executionGeneration;
-    }) && taskIds.every(ref => snapshot.tasks.some(task => {
+    });
+    if (verificationCriterionIds.length) {
+      // The criterion compiler has already compared these records against
+      // every protected original. Only complete prior explicit contracts count.
+      const expected = new Set<string>();
+      requirementsResolved = true;
+      for (const ref of requirementIds) {
+        const requirement = criteria.find(record => record.id === ref);
+        if (!requirement || checkedExecution(requirement.execution).executionGeneration >= executionGeneration ||
+            criteria.some(record => record.supersedesIds.includes(ref) &&
+              checkedExecution(record.execution).executionGeneration < executionGeneration)) throw invalid();
+        for (const criterion of requirement.criteria) expected.add(criterion.id);
+        if (requirement.state !== "active") requirementsResolved = false;
+      }
+      if (!expected.size || expected.size !== verificationCriterionIds.length ||
+          verificationCriterionIds.some(ref => !expected.has(ref))) throw invalid();
+    }
+    const linksResolved = requirementsResolved && taskIds.every(ref => snapshot.tasks.some(task => {
       if (!task || typeof task !== "object") return false;
       const entry = task as { id?: unknown; sourceSessionId?: unknown; sourceExecution?: NonNullable<ReturnType<typeof transcriptExecution>> };
       if (entry.id !== ref || entry.sourceSessionId !== sessionId || entry.sourceExecution?.missionId !== mission.id) return false;
@@ -205,11 +224,15 @@ function compileDecisions(snapshot: Snapshot, mission: NonNullable<SessionMeta["
       return source.executionGeneration < executionGeneration && !!mission.instructionIds?.[source.missionRevision - 1];
     }));
     records.set(id, { id, content: body.content, instructionId: original.id, execution, authority: "admitted-user-role",
-      acceptance: "not-attested", requirementIds, taskIds, supersedes, contradicts, associationStatus: linksResolved ? "resolved" : "unresolved" });
+      acceptance: "not-attested", requirementIds, taskIds, supersedes, contradicts,
+      ...(verificationCriterionIds.length ? { verificationCriterionIds } : {}),
+      associationStatus: linksResolved ? "resolved" : "unresolved" });
   }
   const conflicted = new Set(edges.filter(([a,b]) => !retired.has(a) && !retired.has(b)).flat());
   const actual = snapshot.decisions === undefined ? [] : snapshot.decisions;
   if (!Array.isArray(actual) || actual.length !== records.size) throw invalid();
+  const requirementSources = new Map(criteria.map(record => [record.id, record]));
+  const decisionSources = new Map<string, MissionDecisionReview>();
   return [...records.values()].map((record, index) => {
     const entry = actual[index];
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) throw invalid();
@@ -218,13 +241,15 @@ function compileDecisions(snapshot: Snapshot, mission: NonNullable<SessionMeta["
     const state = retired.has(id) ? "superseded" : conflicted.has(id) ? "conflicted" : "active";
     if (typeof sourceDigest !== "string" || !/^[a-f0-9]{64}$/.test(sourceDigest) ||
         canonicalJson({ ...rest, acceptance: "not-attested" }) !== canonicalJson({ ...record, state })) throw invalid();
+    // At this point the entire record has matched its reconstructed original.
+    const source = { ...record, sourceDigest, state } as MissionDecisionReview;
+    decisionSources.set(id, source);
     let attestation: { confirmedAt: number; missionRevision: number; executionGeneration: number } | undefined;
     if (acceptance === "native-user-confirmed") {
       const current = checkedExecution(snapshot.execution);
-      const receipt = decisionConfirmation(confirmation, sessionId, {
-        id, instructionId: String(record.instructionId), sourceDigest, execution: checkedExecution(record.execution),
-      }, current);
-      if (!receipt) throw invalid();
+      const receipt = decisionConfirmation(confirmation, sessionId, source, current);
+      if (!receipt || (source.verificationCriterionIds?.length &&
+          !contractSourcesMatch(receipt, source, requirementSources, decisionSources))) throw invalid();
       const execution = checkedExecution(receipt.confirmationExecution);
       attestation = { confirmedAt: receipt.confirmedAt, missionRevision: execution.missionRevision,
         executionGeneration: execution.executionGeneration };

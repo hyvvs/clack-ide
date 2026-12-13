@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { SessionRun, TranscriptExecution } from "./sessions";
-import { decisionReviews, type MissionDecisionReview } from "./missionDecisions";
+import { contractSourcesMatch, decisionReviews, executionWithin, type MissionDecisionReview } from "./missionDecisions";
 
 export type CompletionOutcome = "verified" | "unverified" | "unfinished" | "failed" | "blocked" | "uncertain-external-outcome";
 export type CompletionObligationState = "not-attempted" | "in-progress" | "attempted-unverified" |
@@ -64,38 +64,40 @@ function verifiedCriteria(proof: Extract<NonNullable<MissionCompletionReview["ve
   const rows = new Set<string>();
   for (const row of report.obligations) {
     const key = JSON.stringify([row.kind, row.id]);
-    if (rows.has(key) || !["instruction", "requirement", "criterion"].includes(row.kind)) return false;
+    if (rows.has(key) || !["instruction", "requirement", "criterion", "decision"].includes(row.kind)) return false;
     rows.add(key);
   }
   const criteria = new Set<string>();
   const requirements = new Map<string, string>();
   const requirementRevisions = new Map<string, number>();
+  const requirementSources = new Map<string, { instructionId: string; sourceDigest: string; execution: TranscriptExecution }>();
   const originals = new Map<number, string>();
   const admissions = new Map<number, TranscriptExecution>();
   const instructionIds = new Map<string, number>();
   const paths = new Map<string, string>();
-  const registerSource = (item: RequirementSource): boolean => {
-    if (!item || !identity(item.requirementId) || !identity(item.instructionId) || !digest(item.instructionDigest)) return false;
+  const registerOriginal = (item: Omit<RequirementSource, "requirementId">): boolean => {
+    if (!item || typeof item.instructionId !== "string" || !item.instructionId.length ||
+        item.instructionId.length > 256 || !digest(item.instructionDigest)) return false;
     const admission = item.admission;
-    if (!admission || admission.missionId !== report.execution.missionId ||
-        !revision(admission.missionRevision) || admission.missionRevision < 1 ||
-        admission.missionRevision > report.execution.missionRevision ||
-        !revision(admission.executionGeneration) || admission.executionGeneration < admission.missionRevision ||
-        admission.executionGeneration > report.execution.executionGeneration ||
-        !revision(admission.startedAt) || admission.startedAt > report.execution.startedAt ||
-        (admission.missionRevision === report.execution.missionRevision && admission.startedAt !== report.execution.startedAt) ||
-        (admission.missionRevision < report.execution.missionRevision && (admission.startedAt >= report.execution.startedAt ||
-          admission.executionGeneration >= report.execution.executionGeneration))) return false;
+    if (!executionWithin(admission, report.execution)) return false;
     if (!rows.has(JSON.stringify(["instruction", admission.missionRevision]))) return false;
     const original = JSON.stringify([item.instructionId, item.instructionDigest, admission.executionGeneration, admission.startedAt]);
     if ((originals.has(admission.missionRevision) && originals.get(admission.missionRevision) !== original) ||
-        (instructionIds.has(item.instructionId) && instructionIds.get(item.instructionId) !== admission.missionRevision) ||
-        (requirements.has(item.requirementId) && requirements.get(item.requirementId) !== original)) return false;
+        (instructionIds.has(item.instructionId) && instructionIds.get(item.instructionId) !== admission.missionRevision)) return false;
     originals.set(admission.missionRevision, original);
     admissions.set(admission.missionRevision, admission);
     instructionIds.set(item.instructionId, admission.missionRevision);
+    return true;
+  };
+  const registerSource = (item: RequirementSource): boolean => {
+    if (!item || !identity(item.requirementId) || !registerOriginal(item)) return false;
+    const original = originals.get(item.admission.missionRevision);
+    if (original === undefined || (requirements.has(item.requirementId) &&
+        requirements.get(item.requirementId) !== original)) return false;
     requirements.set(item.requirementId, original);
-    requirementRevisions.set(item.requirementId, admission.missionRevision);
+    requirementRevisions.set(item.requirementId, item.admission.missionRevision);
+    requirementSources.set(item.requirementId, { instructionId: item.instructionId,
+      sourceDigest: item.instructionDigest, execution: item.admission });
     return true;
   };
   for (const item of proof.criteria) {
@@ -124,6 +126,49 @@ function verifiedCriteria(proof: Extract<NonNullable<MissionCompletionReview["ve
     // and ensure every retired requirement leads to an active replacement.
     if (replacement === undefined || replacement <= item.admission.missionRevision) return false;
   }
+  // Every decision has its own protected original, and retirement edges
+  // must be backward, unique and terminate at a verified active contract.
+  const decisions = new Map<string, MissionDecisionReview>();
+  const retired = new Map<string, string>();
+  let priorDecisionRevision = 0;
+  for (const decision of report.decisions ?? []) {
+    if (decision.execution.missionRevision <= priorDecisionRevision ||
+        originals.has(decision.execution.missionRevision) ||
+        !registerOriginal({ instructionId: decision.instructionId, instructionDigest: decision.sourceDigest,
+          admission: decision.execution }) ||
+        [...decision.supersedes, ...decision.contradicts].some(id => !decisions.has(id) || retired.has(id)) ||
+        decision.supersedes.some(id => decision.contradicts.includes(id))) return false;
+    priorDecisionRevision = decision.execution.missionRevision;
+    decisions.set(decision.id, decision);
+    for (const id of decision.supersedes) retired.set(id, decision.id);
+  }
+  const activeDecisions = new Set<string>();
+  for (const decision of decisions.values()) {
+    if (decision.confirmation && decision.verificationCriterionIds?.length &&
+        !contractSourcesMatch(decision.confirmation, decision, requirementSources, decisions)) return false;
+    if (retired.has(decision.id)) {
+      if (decision.state !== "superseded") return false;
+      continue;
+    }
+    if (decision.state !== "active" || decision.associationStatus !== "resolved" ||
+        decision.acceptance !== "native-user-confirmed" || !decision.confirmation ||
+        !decision.verificationCriterionIds?.length || !decision.requirementIds.length || decision.taskIds.length ||
+        decision.contradicts.some(id => !retired.has(id)) ||
+        !rows.has(JSON.stringify(["decision", decision.id]))) return false;
+    const expected = new Set<string>();
+    for (const id of decision.requirementIds) {
+      const sourceRevision = requirementRevisions.get(id);
+      if (!activeRequirements.has(id) || sourceRevision === undefined ||
+          sourceRevision >= decision.execution.missionRevision ||
+          (admissions.get(sourceRevision)?.executionGeneration ?? Infinity) >= decision.execution.executionGeneration) return false;
+      for (const criterion of proof.criteria) {
+        if (criterion.requirementId === id) expected.add(criterion.criterionId);
+      }
+    }
+    if (expected.size !== decision.verificationCriterionIds.length ||
+        decision.verificationCriterionIds.some(id => !expected.has(id))) return false;
+    activeDecisions.add(decision.id);
+  }
   const instructions = report.obligations.filter(row => row.kind === "instruction");
   let previous: TranscriptExecution | undefined;
   for (const admission of [...admissions.values()].sort((a, b) => a.missionRevision - b.missionRevision)) {
@@ -134,7 +179,8 @@ function verifiedCriteria(proof: Extract<NonNullable<MissionCompletionReview["ve
     instructions.every(row => typeof row.id === "number" && revision(row.id) && row.id >= 1 && row.id <= instructions.length && originals.has(row.id)) &&
     report.obligations.every(row =>
       (row.kind !== "criterion" || typeof row.id === "string" && criteria.has(row.id)) &&
-      (row.kind !== "requirement" || typeof row.id === "string" && activeRequirements.has(row.id)));
+      (row.kind !== "requirement" || typeof row.id === "string" && activeRequirements.has(row.id)) &&
+      (row.kind !== "decision" || typeof row.id === "string" && activeDecisions.has(row.id)));
 }
 
 /** A native review describes one exact acknowledged source snapshot, never
@@ -156,12 +202,12 @@ export function completionReviewForRun(value: unknown, sessionId: string, run: S
         !states.has(row.state) || typeof row.reason !== "string")) return null;
   if (report.decisions !== undefined && !decisionReviews(report.decisions, sessionId, report.execution)) return null;
   if (report.outcome === "verified") {
-    if (report.decisions?.some(record => record.state !== "superseded")) return null;
     const proof = report.verification;
     if (!proof || report.obligations.some(row => row.state !== "verified-complete")) return null;
     if (proof.kind === "artifact-criteria-v2") {
       return verifiedCriteria(proof, report, run) ? report : null;
     }
+    if (report.decisions?.length || report.obligations.some(row => row.kind === "decision")) return null;
     if (typeof proof.instructionId !== "string" || !digest(proof.instructionDigest)) return null;
     if (proof.kind === "exact-response-v1") {
       if (typeof proof.responseId !== "string" || !digest(proof.responseDigest)) return null;

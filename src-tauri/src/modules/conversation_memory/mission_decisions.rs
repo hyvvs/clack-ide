@@ -21,6 +21,8 @@ struct Confirmation {
     source_digest: String,
     confirmation_execution: Value,
     confirmed_at: u64,
+    #[serde(default)]
+    contract_sources: Option<Vec<Value>>,
 }
 
 /// Confirmation of a statement is distinct from authorization to execute it,
@@ -47,7 +49,14 @@ pub(super) fn apply_attestations(
     for receipt in receipts {
         let c: Confirmation = serde_json::from_value(receipt.clone())
             .map_err(|_| "mission_decision_confirmation_invalid")?;
-        if c.kind != "native-decision-confirmation-v1"
+        if receipt
+            .as_object()
+            .is_none_or(|object| object.len() != if c.contract_sources.is_some() { 8 } else { 7 })
+            || !matches!(
+                (c.kind.as_str(), &c.contract_sources),
+                ("native-decision-confirmation-v1", None)
+                    | ("native-decision-contract-confirmation-v2", Some(_))
+            )
             || meta["id"].as_str() != Some(&c.session_id)
             || !valid_ref(&c.decision_id)
             || super::valid_id(&c.instruction_id).is_err()
@@ -82,15 +91,58 @@ pub(super) fn apply_attestations(
         {
             return Err("mission_decision_confirmation_original_changed".into());
         }
+        let is_contract = declaration(original)?
+            .is_some_and(|(body, _)| !body.verification_criterion_ids.is_empty());
+        if is_contract != c.contract_sources.is_some() {
+            return Err("mission_decision_confirmation_contract_required".into());
+        }
+        if let Some(sources) = &c.contract_sources {
+            if sources.is_empty() || sources.len() > MAX_DECISIONS + 8 {
+                return Err("mission_decision_confirmation_contract_invalid".into());
+            }
+            let mut seen = BTreeSet::new();
+            for source in sources {
+                let id = source["instructionId"]
+                    .as_str()
+                    .ok_or("mission_decision_confirmation_contract_invalid")?;
+                let digest = source["sourceDigest"]
+                    .as_str()
+                    .ok_or("mission_decision_confirmation_contract_invalid")?;
+                if source.as_object().is_none_or(|object| object.len() != 2)
+                    || id == c.instruction_id
+                    || !seen.insert(id)
+                    || !super::valid_hash(digest)
+                    || !mission::instruction_admitted_at(meta, id, &c.confirmation_execution)?
+                    || messages
+                        .iter()
+                        .find(|message| message["id"] == id)
+                        .map(hash)
+                        .transpose()?
+                        .as_deref()
+                        != Some(digest)
+                {
+                    return Err("mission_decision_confirmation_contract_changed".into());
+                }
+            }
+        }
         // Historical confirmations remain durable but do not grant any current
         // mission authority or enter the current model context.
         if meta["mission"]["id"].as_str() != Some(mission_id) {
             continue;
         }
-        let record = records
-            .iter_mut()
-            .find(|record| record["instructionId"].as_str() == Some(&c.instruction_id))
+        let index = records
+            .iter()
+            .position(|record| record["instructionId"].as_str() == Some(&c.instruction_id))
             .ok_or("mission_decision_confirmation_original_missing")?;
+        if let Some(sources) = &c.contract_sources {
+            let instructions = mission::reconstruction_instructions(meta, &transcript["messages"])?;
+            let (verification, superseded) =
+                contract_originals(meta, &instructions, records, &records[index])?;
+            if *sources != source_references(&instructions, &verification, &superseded)? {
+                return Err("mission_decision_confirmation_contract_changed".into());
+            }
+        }
+        let record = &mut records[index];
         if record["id"].as_str() != Some(&c.decision_id)
             || record["sourceDigest"].as_str() != Some(&c.source_digest)
         {
@@ -108,6 +160,75 @@ pub(super) struct ConfirmationCapture {
     pub(super) transcript_revision: u64,
     pub(super) decision: Value,
     pub(super) original: Value,
+    pub(super) verification_originals: Vec<Value>,
+    pub(super) superseded_originals: Vec<Value>,
+    contract_sources: Option<Vec<Value>>,
+}
+
+/// Bind consent to both the exact fulfillment conditions and the exact
+/// predecessor statements being retired, including a transitive replacement.
+fn contract_originals(
+    meta: &Value,
+    instructions: &[Value],
+    records: &[Value],
+    decision: &Value,
+) -> Result<(Vec<Value>, Vec<Value>)> {
+    let original_for = |id: &Value| {
+        instructions
+            .iter()
+            .map(|instruction| &instruction["original"])
+            .find(|original| original["id"] == *id)
+            .cloned()
+            .ok_or_else(|| "mission_decision_contract_original_missing".to_owned())
+    };
+    let criteria = super::mission_criteria::reconstruct(meta, instructions)?;
+    let mut verification = Vec::new();
+    for requirement in contract_requirements(decision, &criteria)? {
+        let source = original_for(&requirement["instructionId"])?;
+        if !verification.contains(&source) {
+            verification.push(source);
+        }
+    }
+    let mut pending = decision["supersedes"]
+        .as_array()
+        .ok_or("mission_decision_contract_invalid")?
+        .clone();
+    let mut superseded = Vec::new();
+    let mut seen = BTreeSet::new();
+    while let Some(id) = pending.pop() {
+        let predecessor = records
+            .iter()
+            .find(|record| record["id"] == id)
+            .ok_or("mission_decision_contract_invalid")?;
+        if seen.insert(
+            id.as_str()
+                .ok_or("mission_decision_contract_invalid")?
+                .to_owned(),
+        ) {
+            superseded.push(original_for(&predecessor["instructionId"])?);
+            pending.extend(
+                predecessor["supersedes"]
+                    .as_array()
+                    .ok_or("mission_decision_contract_invalid")?
+                    .iter()
+                    .cloned(),
+            );
+        }
+    }
+    Ok((verification, superseded))
+}
+
+fn source_references(
+    instructions: &[Value],
+    verification: &[Value],
+    superseded: &[Value],
+) -> Result<Vec<Value>> {
+    instructions
+        .iter()
+        .map(|instruction| &instruction["original"])
+        .filter(|original| verification.contains(original) || superseded.contains(original))
+        .map(|original| Ok(json!({"instructionId":original["id"], "sourceDigest":hash(original)?})))
+        .collect()
 }
 
 pub(super) fn capture(
@@ -127,20 +248,36 @@ pub(super) fn capture(
     let mut records = reconstruct(meta, &instructions)?;
     apply_attestations(meta, transcript, &mut records)?;
     let decision = records
-        .into_iter()
+        .iter()
         .find(|record| {
             record["id"].as_str() == Some(decision_id)
                 && record["sourceDigest"].as_str() == Some(source_digest)
                 && record["state"] == "active"
                 && record["acceptance"] == "not-attested"
         })
-        .ok_or("mission_decision_confirmation_unavailable")?;
+        .ok_or("mission_decision_confirmation_unavailable")?
+        .clone();
     let original = instructions
         .iter()
         .map(|instruction| &instruction["original"])
         .find(|original| original["id"] == decision["instructionId"])
         .ok_or("mission_decision_confirmation_original_missing")?
         .clone();
+    let (verification_originals, superseded_originals, contract_sources) =
+        if decision.get("verificationCriterionIds").is_some() {
+            let criteria = super::mission_criteria::reconstruct(meta, &instructions)?;
+            for requirement in contract_requirements(&decision, &criteria)? {
+                if requirement["state"] != "active" {
+                    return Err("mission_decision_contract_retired".into());
+                }
+            }
+            let (verification, superseded) =
+                contract_originals(meta, &instructions, &records, &decision)?;
+            let sources = source_references(&instructions, &verification, &superseded)?;
+            (verification, superseded, Some(sources))
+        } else {
+            (vec![], vec![], None)
+        };
     Ok(ConfirmationCapture {
         meta: meta.clone(),
         transcript_revision: transcript["revision"]
@@ -148,16 +285,24 @@ pub(super) fn capture(
             .ok_or("mission_decision_confirmation_invalid")?,
         decision,
         original,
+        verification_originals,
+        superseded_originals,
+        contract_sources,
     })
 }
 
 pub(super) fn confirmed_receipt(capture: &ConfirmationCapture, confirmed_at: u64) -> Value {
     let run = &capture.meta["run"];
-    json!({"kind":"native-decision-confirmation-v1","sessionId":capture.meta["id"],
+    let mut receipt = json!({"kind":"native-decision-confirmation-v1","sessionId":capture.meta["id"],
         "decisionId":capture.decision["id"],"instructionId":capture.decision["instructionId"],
         "sourceDigest":capture.decision["sourceDigest"],"confirmedAt":confirmed_at,
         "confirmationExecution":{"missionId":run["missionId"],"missionRevision":run["missionRevision"],
-            "executionGeneration":run["executionGeneration"],"startedAt":run["startedAt"]}})
+            "executionGeneration":run["executionGeneration"],"startedAt":run["startedAt"]}});
+    if let Some(sources) = &capture.contract_sources {
+        receipt["kind"] = json!("native-decision-contract-confirmation-v2");
+        receipt["contractSources"] = json!(sources);
+    }
+    receipt
 }
 
 fn with_confirmation_source<T>(
@@ -201,8 +346,27 @@ pub async fn conversation_mission_confirm_decision(
         // Debug escaping keeps embedded controls in the source visibly quoted.
         let text = captured.original["parts"][0]["text"].as_str()
             .ok_or("mission_decision_confirmation_original_missing")?;
+        let mut contract = String::new();
+        if !captured.verification_originals.is_empty() {
+            contract.push_str("\n\nExplicit fulfillment contract (exact earlier admitted originals):");
+            for original in &captured.verification_originals {
+                let text = original["parts"][0]["text"].as_str()
+                    .ok_or("mission_decision_contract_original_missing")?;
+                contract.push_str(&format!("\n{text:?}"));
+            }
+            contract.push_str("\nConfirmation accepts the named criteria as the measurable fulfillment contract, not their current outcome.");
+        }
+        if !captured.superseded_originals.is_empty() {
+            contract.push_str("\n\nExact earlier decision originals to retire (including indirect predecessors):");
+            for original in &captured.superseded_originals {
+                let text = original["parts"][0]["text"].as_str()
+                    .ok_or("mission_decision_contract_original_missing")?;
+                contract.push_str(&format!("\n{text:?}"));
+            }
+            contract.push_str("\nConfirmation explicitly accepts retirement of these statements in favor of this replacement contract.");
+        }
         let confirmed = app.dialog().message(format!(
-            "Confirm this exact admitted decision?\nSession: {session_id:?}\nMission: {mission_id}\nAdmission revision: {}\n\n{text:?}\n\nThis records local user confirmation of the statement only. It does not grant tool permissions, confirm anyone's identity, resolve other decisions, or verify completed work.",
+            "Confirm this exact admitted decision?\nSession: {session_id:?}\nMission: {mission_id}\nAdmission revision: {}\n\n{text:?}{contract}\n\nThis records local user confirmation only. It does not grant tool permissions, confirm anyone's identity, resolve unrelated decisions, or verify completed work.",
             captured.decision["execution"]["missionRevision"]
         )).title("Clack mission decision confirmation")
             .buttons(MessageDialogButtons::OkCancel).blocking_show();
@@ -231,6 +395,8 @@ struct Declaration {
     supersedes: Vec<String>,
     #[serde(default)]
     contradicts: Vec<String>,
+    #[serde(default)]
+    verification_criterion_ids: Vec<String>,
 }
 
 fn valid_ref(id: &str) -> bool {
@@ -276,6 +442,7 @@ fn declaration(original: &Value) -> Result<Option<(Declaration, usize)>> {
             &body.task_ids,
             &body.supersedes,
             &body.contradicts,
+            &body.verification_criterion_ids,
         ]
         .iter()
         .any(|ids| !valid_refs(ids))
@@ -283,6 +450,57 @@ fn declaration(original: &Value) -> Result<Option<(Declaration, usize)>> {
         return Err("mission_decision_invalid".into());
     }
     Ok(Some((body, chars)))
+}
+
+/// An opt-in contract covers every criterion of each explicitly named prior
+/// requirement. IDs are mission-unique and cannot be rebound to new originals.
+fn contract_requirements<'a>(decision: &Value, criteria: &'a [Value]) -> Result<Vec<&'a Value>> {
+    let invalid = || "mission_decision_contract_invalid".to_owned();
+    let ids = decision["verificationCriterionIds"]
+        .as_array()
+        .ok_or_else(invalid)?;
+    let requirements = decision["requirementIds"].as_array().ok_or_else(invalid)?;
+    let generation = decision["execution"]["executionGeneration"]
+        .as_u64()
+        .ok_or_else(invalid)?;
+    let mut selected = Vec::new();
+    let mut expected = BTreeSet::new();
+    for id in requirements {
+        let record = criteria
+            .iter()
+            .find(|record| {
+                record["id"] == *id
+                    && record["execution"]["missionId"] == decision["execution"]["missionId"]
+                    && record["execution"]["executionGeneration"]
+                        .as_u64()
+                        .is_some_and(|first| first < generation)
+            })
+            .ok_or_else(invalid)?;
+        // A later retirement cannot invalidate the historical declaration, but
+        // a requirement already retired when the decision was made is invalid.
+        if criteria.iter().any(|replacement| {
+            replacement["execution"]["executionGeneration"]
+                .as_u64()
+                .is_some_and(|first| first < generation)
+                && replacement["supersedesIds"]
+                    .as_array()
+                    .is_some_and(|refs| refs.contains(id))
+        }) {
+            return Err(invalid());
+        }
+        for criterion in record["criteria"].as_array().ok_or_else(invalid)? {
+            expected.insert(criterion["id"].as_str().ok_or_else(invalid)?);
+        }
+        selected.push(record);
+    }
+    let actual = ids
+        .iter()
+        .map(|id| id.as_str().ok_or_else(invalid))
+        .collect::<Result<BTreeSet<_>>>()?;
+    if expected.is_empty() || actual != expected {
+        return Err(invalid());
+    }
+    Ok(selected)
 }
 
 /// Every relationship points backward within this mission. Contradictions
@@ -326,10 +544,14 @@ pub(super) fn reconstruct(meta: &Value, instructions: &[Value]) -> Result<Vec<Va
                 .map(|id| (body.id.clone(), id.clone())),
         );
         known.insert(body.id.clone());
-        records.push(json!({"id":body.id,"content":body.content,"instructionId":original["id"],
+        let mut record = json!({"id":body.id,"content":body.content,"instructionId":original["id"],
             "execution":execution,"sourceDigest":hash(original)?,"authority":"admitted-user-role",
             "acceptance":"not-attested","requirementIds":body.requirement_ids,"taskIds":body.task_ids,
-            "supersedes":body.supersedes,"contradicts":body.contradicts}));
+            "supersedes":body.supersedes,"contradicts":body.contradicts});
+        if !body.verification_criterion_ids.is_empty() {
+            record["verificationCriterionIds"] = json!(body.verification_criterion_ids);
+        }
+        records.push(record);
     }
     let conflicted: BTreeSet<_> = edges
         .iter()
@@ -345,6 +567,18 @@ pub(super) fn reconstruct(meta: &Value, instructions: &[Value]) -> Result<Vec<Va
         } else {
             "active"
         });
+    }
+    if records
+        .iter()
+        .any(|record| record.get("verificationCriterionIds").is_some())
+    {
+        let criteria = super::mission_criteria::reconstruct(meta, instructions)?;
+        for record in records
+            .iter()
+            .filter(|record| record.get("verificationCriterionIds").is_some())
+        {
+            contract_requirements(record, &criteria)?;
+        }
     }
     Ok(records)
 }
@@ -368,14 +602,25 @@ pub(super) fn associate(
                     .as_u64()
                     .is_some_and(|first| first < generation)
         };
-        let requirements_known = record["requirementIds"].as_array().is_some_and(|ids| {
-            ids.iter().all(|id| {
-                id.as_str().is_some_and(|id| {
-                    let admission = &requirements["admissions"][id];
-                    admission["instructionId"].is_string() && prior(&admission["execution"])
+        let requirements_known = if record.get("verificationCriterionIds").is_some() {
+            contract_requirements(
+                record,
+                requirements["criteria"]
+                    .as_array()
+                    .ok_or("mission_decision_contract_invalid")?,
+            )?
+            .iter()
+            .all(|requirement| requirement["state"] == "active")
+        } else {
+            record["requirementIds"].as_array().is_some_and(|ids| {
+                ids.iter().all(|id| {
+                    id.as_str().is_some_and(|id| {
+                        let admission = &requirements["admissions"][id];
+                        admission["instructionId"].is_string() && prior(&admission["execution"])
+                    })
                 })
             })
-        });
+        };
         let mut tasks_known = true;
         for id in record["taskIds"]
             .as_array()

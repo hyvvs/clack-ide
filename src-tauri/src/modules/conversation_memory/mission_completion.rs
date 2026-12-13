@@ -521,6 +521,56 @@ pub(super) fn assess_with_registry(
     let contract = exact_response(meta, projection, messages)
         .or_else(|| exact_artifact(meta, projection, messages, registry));
     let criteria_review = review_criteria(meta, projection, transcript, registry)?;
+    let tasks = array(projection, "tasks")?;
+    let decision_originals = mission::reconstruction_instructions(meta, &transcript["messages"])?;
+    let mut decisions = super::mission_decisions::reconstruct(meta, &decision_originals)?;
+    super::mission_decisions::apply_attestations(meta, transcript, &mut decisions)?;
+    super::mission_decisions::associate(meta, &projection["requirements"], tasks, &mut decisions)?;
+    if (!decisions.is_empty() || projection.get("decisions").is_some())
+        && json!(decisions) != projection["decisions"]
+    {
+        return Err("mission_completion_decision_projection_mismatch".into());
+    }
+    let mut decision_states = BTreeMap::new();
+    // Review newest first: only an independently verified, explicitly
+    // confirmed replacement can discharge a retired decision instruction.
+    for decision in decisions.iter().rev() {
+        let state = match decision["state"].as_str() {
+            Some("superseded") => decisions
+                .iter()
+                .find(|replacement| {
+                    replacement["supersedes"]
+                        .as_array()
+                        .is_some_and(|ids| ids.contains(&decision["id"]))
+                })
+                .and_then(|replacement| decision_states.get(replacement["id"].as_str()?).copied())
+                .unwrap_or(State::Unverified),
+            Some("conflicted") => State::Blocked,
+            Some("active") if decision["associationStatus"] != "resolved" => State::Blocked,
+            Some("active")
+                if decision["acceptance"] == "native-user-confirmed"
+                    && array(decision, "taskIds")?.is_empty()
+                    && decision.get("verificationCriterionIds").is_some() =>
+            {
+                let mut state = State::Verified;
+                for id in array(decision, "verificationCriterionIds")? {
+                    let proof = criteria_review
+                        .as_ref()
+                        .and_then(|review| review.criteria.get(id.as_str()?).copied());
+                    state = state.max(proof.unwrap_or(State::Blocked));
+                }
+                state
+            }
+            Some("active") => State::Unverified,
+            _ => return Err("mission_completion_invalid_decision_state".into()),
+        };
+        decision_states.insert(
+            decision["id"]
+                .as_str()
+                .ok_or("mission_completion_invalid_decision_id")?,
+            state,
+        );
+    }
     let artifact = contract
         .as_ref()
         .is_some_and(|(_, proof)| proof["kind"] == "artifact-digest-v1");
@@ -559,9 +609,26 @@ pub(super) fn assess_with_registry(
                             })
                         })
                 });
-            criteria_review
-                .as_ref()
-                .and_then(|review| review.instructions.get(&(index as u64 + 1)).copied())
+            let decision_state = decisions
+                .iter()
+                .find(|decision| decision["instructionId"] == instruction["original"]["id"])
+                .and_then(|decision| {
+                    let state = *decision_states.get(decision["id"].as_str()?)?;
+                    // Preserve historical attempt status for ordinary statements.
+                    // Only a verified retirement or a confirmed explicit contract
+                    // may substitute a criterion review for the instruction.
+                    (state == State::Verified
+                        || (decision["state"] == "active"
+                            && decision["acceptance"] == "native-user-confirmed"
+                            && decision.get("verificationCriterionIds").is_some()))
+                    .then_some(state)
+                });
+            decision_state
+                .or_else(|| {
+                    criteria_review
+                        .as_ref()
+                        .and_then(|review| review.instructions.get(&(index as u64 + 1)).copied())
+                })
                 .unwrap_or_else(|| {
                     contract.as_ref().map_or(
                         if attempted {
@@ -596,7 +663,6 @@ pub(super) fn assess_with_registry(
             },
         );
     }
-    let tasks = array(projection, "tasks")?;
     if let Some(records) = projection["requirements"].get("criteria") {
         for record in records
             .as_array()
@@ -660,32 +726,28 @@ pub(super) fn assess_with_registry(
             }
         }
     }
-    let decision_originals = mission::reconstruction_instructions(meta, &transcript["messages"])?;
-    let mut decisions = super::mission_decisions::reconstruct(meta, &decision_originals)?;
-    super::mission_decisions::apply_attestations(meta, transcript, &mut decisions)?;
-    super::mission_decisions::associate(meta, &projection["requirements"], tasks, &mut decisions)?;
-    if (!decisions.is_empty() || projection.get("decisions").is_some())
-        && json!(decisions) != projection["decisions"]
-    {
-        return Err("mission_completion_decision_projection_mismatch".into());
-    }
     {
         for decision in &decisions {
-            let (state, reason) = match decision["state"].as_str() {
-                Some("superseded") => continue,
-                Some("conflicted") => (State::Blocked, "unresolved-decision-contradiction"),
-                Some("active") if decision["associationStatus"] != "resolved" => {
-                    (State::Blocked, "decision-association-unresolved")
+            if decision["state"] == "superseded" {
+                continue;
+            }
+            let state = decision_states[decision["id"]
+                .as_str()
+                .ok_or("mission_completion_invalid_decision_id")?];
+            let reason = match state {
+                State::Verified => "confirmed-explicit-decision-criteria-matched",
+                State::Failed => "confirmed-decision-criterion-mismatch",
+                State::Blocked if decision["state"] == "conflicted" => {
+                    "unresolved-decision-contradiction"
                 }
-                Some("active") if decision["acceptance"] == "native-user-confirmed" => (
-                    State::Unverified,
-                    "confirmed-decision-not-independent-proof",
-                ),
-                Some("active") => (
-                    State::Unverified,
-                    "decision-declaration-not-independent-proof",
-                ),
-                _ => return Err("mission_completion_invalid_decision_state".into()),
+                State::Blocked if decision["associationStatus"] != "resolved" => {
+                    "decision-association-unresolved"
+                }
+                State::Blocked => "decision-contract-evidence-unresolved",
+                _ if decision["acceptance"] == "native-user-confirmed" => {
+                    "confirmed-decision-not-independent-proof"
+                }
+                _ => "decision-declaration-not-independent-proof",
             };
             push("decision", &decision["id"], state, reason);
         }

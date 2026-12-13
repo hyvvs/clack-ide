@@ -6,10 +6,11 @@ type DecisionSource = {
   instructionId: string;
   sourceDigest: string;
   execution: TranscriptExecution;
+  verificationCriterionIds?: string[];
 };
 
-export type DecisionConfirmation = {
-  kind: "native-decision-confirmation-v1";
+type ConfirmationSource = { instructionId: string; sourceDigest: string };
+type ConfirmationBase = {
   sessionId: string;
   decisionId: string;
   instructionId: string;
@@ -17,6 +18,10 @@ export type DecisionConfirmation = {
   confirmationExecution: TranscriptExecution;
   confirmedAt: number;
 };
+export type DecisionConfirmation = ConfirmationBase & (
+  | { kind: "native-decision-confirmation-v1"; contractSources?: never }
+  | { kind: "native-decision-contract-confirmation-v2"; contractSources: ConfirmationSource[] }
+);
 
 export type MissionDecisionReview = DecisionSource & {
   content: string;
@@ -54,15 +59,60 @@ export function executionWithin(value: unknown, current: TranscriptExecution): v
 
 export function decisionConfirmation(value: unknown, sessionId: string, source: DecisionSource,
   current: TranscriptExecution): DecisionConfirmation | null {
-  if (!value || typeof value !== "object" || Object.keys(value).length !== 7) return null;
+  if (!value || typeof value !== "object") return null;
   const receipt = value as DecisionConfirmation;
-  if (receipt.kind !== "native-decision-confirmation-v1" || receipt.sessionId !== sessionId ||
+  if (source.verificationCriterionIds?.length) {
+    if (receipt.kind !== "native-decision-contract-confirmation-v2" || Object.keys(value).length !== 8 ||
+        !Array.isArray(receipt.contractSources) || !receipt.contractSources.length || receipt.contractSources.length > 40 ||
+        receipt.contractSources.some(item => !item || typeof item !== "object" || Object.keys(item).length !== 2 ||
+          !instructionId(item.instructionId) || item.instructionId === source.instructionId || !digest(item.sourceDigest)) ||
+        new Set(receipt.contractSources.map(item => item.instructionId)).size !== receipt.contractSources.length) return null;
+  } else if (receipt.kind !== "native-decision-confirmation-v1" || Object.keys(value).length !== 7 ||
+      receipt.contractSources !== undefined) return null;
+  if (receipt.sessionId !== sessionId ||
       receipt.decisionId !== source.id || receipt.instructionId !== source.instructionId ||
       !digest(receipt.sourceDigest) || receipt.sourceDigest !== source.sourceDigest ||
       !executionWithin(receipt.confirmationExecution, current) ||
       !executionWithin(source.execution, receipt.confirmationExecution) ||
       !integer(receipt.confirmedAt) || receipt.confirmedAt < receipt.confirmationExecution.startedAt) return null;
   return receipt;
+}
+
+/** Both producers already validate the original graph and lineage. Match the
+ * exact source identities displayed by native confirmation, in admission order. */
+export function contractSourcesMatch(
+  confirmation: DecisionConfirmation,
+  decision: Pick<MissionDecisionReview, "requirementIds" | "supersedes" | "execution">,
+  requirements: ReadonlyMap<string, Omit<DecisionSource, "id">>,
+  decisions: ReadonlyMap<string, Omit<DecisionSource, "id"> & { supersedes: string[] }>,
+): boolean {
+  if (confirmation.kind !== "native-decision-contract-confirmation-v2") return false;
+  const expected = new Map<number, ConfirmationSource>();
+  const add = (source: Omit<DecisionSource, "id"> | undefined) => {
+    if (!source || source.execution.missionId !== decision.execution.missionId ||
+        source.execution.missionRevision >= decision.execution.missionRevision ||
+        source.execution.executionGeneration >= decision.execution.executionGeneration) return false;
+    const revision = source.execution.missionRevision;
+    const prior = expected.get(revision);
+    if (prior && (prior.instructionId !== source.instructionId || prior.sourceDigest !== source.sourceDigest)) return false;
+    expected.set(revision, { instructionId: source.instructionId, sourceDigest: source.sourceDigest });
+    return true;
+  };
+  for (const id of decision.requirementIds) if (!add(requirements.get(id))) return false;
+  const pending = [...decision.supersedes];
+  const seen = new Set<string>();
+  while (pending.length) {
+    const id = pending.pop();
+    if (id === undefined || seen.has(id)) continue;
+    seen.add(id);
+    const predecessor = decisions.get(id);
+    if (!predecessor || !add(predecessor)) return false;
+    pending.push(...predecessor.supersedes);
+  }
+  const ordered = [...expected.entries()].sort(([a], [b]) => a - b).map(([, source]) => source);
+  return ordered.length === confirmation.contractSources.length && ordered.every((source, index) =>
+    source.instructionId === confirmation.contractSources[index].instructionId &&
+    source.sourceDigest === confirmation.contractSources[index].sourceDigest);
 }
 
 export function decisionReviews(value: unknown, sessionId: string, current: TranscriptExecution): MissionDecisionReview[] | null {
@@ -72,12 +122,17 @@ export function decisionReviews(value: unknown, sessionId: string, current: Tran
   for (const raw of value) {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
     const record = raw as MissionDecisionReview;
-    if (!id(record.id) || ids.has(record.id) || !instructionId(record.instructionId) || instructions.has(record.instructionId) ||
+    if (Object.keys(record).some(key => !["id", "instructionId", "sourceDigest", "execution", "content",
+        "authority", "acceptance", "confirmation", "state", "associationStatus", "requirementIds", "taskIds",
+        "supersedes", "contradicts", "verificationCriterionIds"].includes(key)) ||
+        !id(record.id) || ids.has(record.id) || !instructionId(record.instructionId) || instructions.has(record.instructionId) ||
         typeof record.content !== "string" || !record.content.trim() || record.content.length > 512 ||
         !digest(record.sourceDigest) || !executionWithin(record.execution, current) ||
         record.authority !== "admitted-user-role" || !["active", "conflicted", "superseded"].includes(record.state) ||
         !["resolved", "unresolved"].includes(record.associationStatus) ||
         ![record.requirementIds, record.taskIds, record.supersedes, record.contradicts].every(refs) ||
+        (record.verificationCriterionIds !== undefined &&
+          (!refs(record.verificationCriterionIds) || !record.verificationCriterionIds.length || !record.requirementIds.length)) ||
         (record.acceptance === "native-user-confirmed"
           ? !decisionConfirmation(record.confirmation, sessionId, record, current)
           : record.acceptance !== "not-attested" || record.confirmation !== undefined)) return null;

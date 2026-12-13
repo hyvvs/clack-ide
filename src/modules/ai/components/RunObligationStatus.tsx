@@ -240,7 +240,9 @@ export function RunObligationEvidence({
             ? nativeReview.verification?.kind === "artifact-digest-v1"
               ? "verified at native snapshot (artifact bytes only)"
               : nativeReview.verification?.kind === "artifact-criteria-v2"
-              ? "verified at native snapshot (explicit artifact criteria)"
+              ? nativeReview.decisions?.some(decision => decision.state === "active")
+                ? "verified at native snapshot (explicit artifact and confirmed decision criteria)"
+                : "verified at native snapshot (explicit artifact criteria)"
               : "verified at native snapshot (exact response only)"
             : nativeReview?.outcome.replace(/-/g, " ") ?? "unverified — native review unavailable"
           : report.outcome === "verified"
@@ -265,8 +267,15 @@ export function RunObligationEvidence({
           {nativeReview.decisions.map(decision => (
             <div key={decision.instructionId} className="break-words">
               <span className="font-medium">{decision.id}: </span>{decision.content}
-              <div>{decision.state === "superseded" ? "Declared superseded" : decision.state} — {decision.acceptance === "native-user-confirmed"
+              <div>{decision.state === "superseded"
+                ? nativeReview.outcome === "verified" ? "Retired by confirmed replacement" : "Declared superseded"
+                : decision.state} — {decision.acceptance === "native-user-confirmed"
                 ? "confirmed in native dialog" : "not independently confirmed"}</div>
+              {decision.verificationCriterionIds?.length ? (
+                <div>Explicit fulfillment criteria: {decision.verificationCriterionIds.join(", ")}.
+                  {" "}{nativeReview.obligations.some(row => row.kind === "decision" && row.id === decision.id && row.state === "verified-complete")
+                    ? "Matched by native observation at this snapshot." : "Confirmation alone does not establish a match."}</div>
+              ) : null}
               {decision.state === "active" && decision.acceptance === "not-attested" && onConfirmDecision ? (
                 <button type="button" className="clack-ai-block px-2 py-1 text-[var(--clack-text-1)] disabled:opacity-50"
                   disabled={decisionPending} onClick={() => onConfirmDecision(decision)}>

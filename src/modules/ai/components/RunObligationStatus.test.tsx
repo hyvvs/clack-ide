@@ -136,4 +136,34 @@ describe("R3a visible run evidence", () => {
     expect(html).not.toContain("Review and confirm decision");
     expect(html).not.toContain("verified at native snapshot");
   });
+  it("distinguishes confirmed fulfillment conditions from the current native observation", () => {
+    const report = inspectRunObligations({ sessionId: "chat", workspaceId: "local:/project", todos: [],
+      run: { state: "completed", startedAt: 2 }, messages: [] });
+    const execution = { missionId: "m", missionRevision: 2, executionGeneration: 2, startedAt: 2 };
+    const prior = { ...execution, missionRevision: 1, executionGeneration: 1, startedAt: 1 };
+    const decision: MissionDecisionReview = { id: "choice", instructionId: "two", sourceDigest: "a".repeat(64),
+      execution, content: "Use report condition", authority: "admitted-user-role", acceptance: "native-user-confirmed",
+      state: "active", associationStatus: "resolved", requirementIds: ["deliver"], taskIds: [], supersedes: [], contradicts: [],
+      verificationCriterionIds: ["report"],
+      confirmation: { kind: "native-decision-contract-confirmation-v2", sessionId: "chat", decisionId: "choice",
+        instructionId: "two", sourceDigest: "a".repeat(64), confirmationExecution: execution, confirmedAt: 4,
+        contractSources: [{ instructionId: "one", sourceDigest: "b".repeat(64) }] } };
+    const render = (verified: boolean) => renderToStaticMarkup(
+      <RunObligationEvidence report={report} continuation="new-instruction" nativeReviewRequired nativeReview={{
+        sessionId: "chat", execution, endedAt: 3, transcriptRevision: 3, requirementRevision: 4, peerRevision: 5,
+        sourceDigest: "c".repeat(64), outcome: verified ? "verified" : "blocked", decisions: [decision],
+        obligations: [{ kind: "decision", id: "choice", state: verified ? "verified-complete" : "blocked", reason: "criterion-review" }],
+        verification: { kind: "artifact-criteria-v2", workspaceId: "local:/project", superseded: [], criteria: [{
+          criterionId: "report", requirementId: "deliver", instructionId: "one", instructionDigest: "b".repeat(64),
+          admission: prior, authority: "native-workspace-observation", kind: "artifact-exists",
+          state: verified ? "verified-complete" : "blocked", path: "report.txt", expectedSha256: null,
+        }] },
+      }} />,
+    );
+    expect(render(false)).toContain("Confirmation alone does not establish a match.");
+    expect(render(false)).not.toContain("verified at native snapshot");
+    expect(render(true)).toContain("verified at native snapshot (explicit artifact and confirmed decision criteria)");
+    expect(render(true)).toContain("Explicit fulfillment criteria: report");
+    expect(render(true)).toContain("Matched by native observation at this snapshot.");
+  });
 });

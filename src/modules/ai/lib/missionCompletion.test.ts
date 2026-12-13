@@ -102,6 +102,87 @@ describe("native completion receipt", () => {
       .toBe("uncertain-external-outcome");
   });
 
+  it("verifies confirmed explicit decision contracts only with complete prior criterion and retirement sources", () => {
+    const workspaceRun = { ...run, missionRevision: 2, executionGeneration: 3, startedAt: 15, workspaceId: "local:/project" };
+    const execution = { ...receipt.execution, missionRevision: 2, executionGeneration: 3, startedAt: 15 };
+    const row = (kind: string, id: string | number) => ({ kind, id, state: "verified-complete", reason: "matched" });
+    const first = { criterionId: "exists", requirementId: "report", instructionId: "one",
+      instructionDigest: "b".repeat(64), admission: receipt.execution, authority: "native-workspace-observation",
+      kind: "artifact-exists", path: "report.txt", expectedSha256: null, observedSha256: "c".repeat(64),
+      canonicalPathDigest: "d".repeat(64), state: "verified-complete" };
+    const exact = { ...first, criterionId: "exact", kind: "artifact-text-equals", expectedSha256: first.observedSha256 };
+    const unrelated = { ...first, criterionId: "other", requirementId: "result", path: "result.txt",
+      canonicalPathDigest: "e".repeat(64) };
+    const verification = { kind: "artifact-criteria-v2", workspaceId: workspaceRun.workspaceId,
+      criteria: [first, exact, unrelated], superseded: [] };
+    const confirmation = { kind: "native-decision-contract-confirmation-v2", sessionId: receipt.sessionId,
+      decisionId: "choice", instructionId: "two", sourceDigest: "f".repeat(64),
+      confirmationExecution: execution, confirmedAt: 21,
+      contractSources: [{ instructionId: "one", sourceDigest: first.instructionDigest }] };
+    const decision = { id: "choice", content: "Accept both report criteria", instructionId: "two",
+      sourceDigest: confirmation.sourceDigest, execution, authority: "admitted-user-role",
+      acceptance: "native-user-confirmed", state: "active", associationStatus: "resolved",
+      requirementIds: ["report"], taskIds: [], supersedes: [], contradicts: [],
+      verificationCriterionIds: ["exists", "exact"], confirmation };
+    const obligations = [row("instruction", 1), row("instruction", 2), row("requirement", "report"),
+      row("requirement", "result"), row("criterion", "exists"), row("criterion", "exact"),
+      row("criterion", "other"), row("decision", "choice")];
+    const report = { ...receipt, execution, verification, obligations, decisions: [decision] };
+    const check = (value: unknown) => completionReviewForRun(value, "chat-a", workspaceRun);
+    expect(check(report)).toEqual(report);
+    for (const change of [
+      { verificationCriterionIds: undefined }, { verificationCriterionIds: [] },
+      { verificationCriterionIds: ["exists"] }, { verificationCriterionIds: ["exists", "exact", "other"] },
+      { verificationCriterionIds: ["exists", "other"] }, { verificationCriterionIds: ["exists", "exists"] },
+      { requirementIds: [] }, { requirementIds: ["result"] }, { taskIds: ["child"] },
+      { state: "conflicted" }, { state: "superseded" }, { associationStatus: "unresolved" },
+      { acceptance: "not-attested", confirmation: undefined }, { confirmation: undefined },
+      { supersedes: ["unknown"] }, { contradicts: ["unknown"] },
+      { instructionId: "one", confirmation: { ...confirmation, instructionId: "one" } },
+      { execution: receipt.execution, confirmation: { ...confirmation, confirmationExecution: receipt.execution } },
+    ]) expect(check({ ...report, decisions: [{ ...decision, ...change }] })).toBeNull();
+    for (const change of [
+      { kind: "native-decision-confirmation-v1", contractSources: undefined },
+      { contractSources: [] }, { contractSources: undefined },
+      { contractSources: [{ instructionId: "one", sourceDigest: "a".repeat(64) }] },
+      { contractSources: [{ instructionId: "foreign", sourceDigest: first.instructionDigest }] },
+      { contractSources: [...confirmation.contractSources, ...confirmation.contractSources] },
+      { sessionId: "foreign" },
+    ]) expect(check({ ...report, decisions: [{ ...decision, confirmation: { ...confirmation, ...change } }] })).toBeNull();
+    for (const changed of [obligations.filter(item => item.kind !== "decision"),
+      [...obligations, row("decision", "extra")], obligations.filter(item => item.id !== 2)]) {
+      expect(check({ ...report, obligations: changed })).toBeNull();
+    }
+    expect(check({ ...report, verification: { ...verification, criteria: [first, unrelated] },
+      obligations: obligations.filter(item => item.id !== "exact") })).toBeNull();
+    expect(check({ ...report, verification: { ...verification, criteria: verification.criteria.map(item =>
+      ({ ...item, instructionDigest: "9".repeat(64) })) } })).toBeNull();
+
+    const latest = { ...execution, missionRevision: 4, executionGeneration: 5, startedAt: 19 };
+    const third = { ...execution, missionRevision: 3, executionGeneration: 4, startedAt: 17 };
+    const retired = { ...decision, state: "superseded", acceptance: "not-attested", confirmation: undefined,
+      verificationCriterionIds: undefined, requirementIds: [] };
+    const intermediate = { ...retired, id: "intermediate", instructionId: "three", execution: third,
+      sourceDigest: "1".repeat(64), supersedes: ["choice"] };
+    const replacement = { ...decision, id: "replacement", instructionId: "four", execution: latest,
+      sourceDigest: "2".repeat(64), supersedes: ["intermediate"],
+      confirmation: { ...confirmation, decisionId: "replacement", instructionId: "four",
+        sourceDigest: "2".repeat(64), confirmationExecution: latest,
+        contractSources: [...confirmation.contractSources, { instructionId: retired.instructionId, sourceDigest: retired.sourceDigest },
+          { instructionId: intermediate.instructionId, sourceDigest: intermediate.sourceDigest }] } };
+    const chain = { ...report, execution: latest, decisions: [retired, intermediate, replacement],
+      obligations: [...obligations.filter(item => item.kind !== "decision"), row("instruction", 3),
+        row("instruction", 4), row("decision", "replacement")] };
+    const chainRun = { ...workspaceRun, missionRevision: 4, executionGeneration: 5, startedAt: 19 };
+    const checkChain = (value: unknown) => completionReviewForRun(value, "chat-a", chainRun);
+    expect(checkChain(chain)).toEqual(chain);
+    expect(checkChain({ ...chain, decisions: [retired, intermediate, { ...replacement,
+      confirmation: { ...replacement.confirmation, contractSources: replacement.confirmation.contractSources.slice(0, 2) } }] })).toBeNull();
+    expect(checkChain({ ...chain, decisions: [{ ...retired, sourceDigest: "3".repeat(64) }, intermediate, replacement] })).toBeNull();
+    expect(checkChain({ ...chain, decisions: [retired, { ...intermediate, supersedes: [] }, replacement] })).toBeNull();
+    expect(checkChain({ ...chain, decisions: [retired, intermediate, { ...replacement, contradicts: ["intermediate"] }] })).toBeNull();
+  });
+
   it("retains native decision consent without treating it as fulfillment", () => {
     const confirmation = {
       kind: "native-decision-confirmation-v1", sessionId: receipt.sessionId,
