@@ -4,6 +4,7 @@ use crate::modules::{
     fs::to_canon,
     workspace::{resolve_path, WorkspaceEnv, WorkspaceRegistry},
 };
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -450,6 +451,26 @@ pub(in crate::modules::conversation_memory) fn completion_artifact(
     originals: &Originals,
     path: &str,
 ) -> Result<(String, String)> {
+    completion_artifacts(registry, originals, &BTreeSet::from([path.to_owned()]))?
+        .remove(path)
+        .ok_or_else(|| "completion_artifact_missing".into())
+}
+
+/// One bounded observation batch for the whole deliverable set. Re-read all
+/// sources before returning a proof, rather than combining independent stale
+/// single-file receipts. This is a point-in-time observation, not a filesystem
+/// transaction or a promise that an outside writer cannot change files later.
+pub(in crate::modules::conversation_memory) fn completion_artifacts(
+    registry: &WorkspaceRegistry,
+    originals: &Originals,
+    paths: &BTreeSet<String>,
+) -> Result<BTreeMap<String, (String, String)>> {
+    if paths.is_empty()
+        || paths.len() > MAX_DEPENDENCIES
+        || paths.iter().any(|path| !safe_path(path))
+    {
+        return Err("completion_artifact_set_invalid".into());
+    }
     let profile = &originals.meta["profile"];
     let run = &originals.meta["run"];
     let workspace_id = profile["workspaceId"]
@@ -474,25 +495,50 @@ pub(in crate::modules::conversation_memory) fn completion_artifact(
     {
         return Err("completion_workspace_mismatch".into());
     }
-    let observed = batch.read(&DependencyInput {
-        path: path.into(),
-        environment: false,
-    })?;
-    let current = fs::canonicalize(batch.root.join(path.replace('\\', "/")))
-        .map_err(|_| "completion_artifact_changed")?;
+    let mut observations = BTreeMap::new();
+    for path in paths {
+        let observed = batch.read(&DependencyInput {
+            path: path.clone(),
+            environment: false,
+        })?;
+        observations.insert(path.clone(), observed);
+    }
+    for (path, observed) in &observations {
+        let fresh = batch.read_uncached(&DependencyInput {
+            path: path.clone(),
+            environment: false,
+        })?;
+        if fresh.dependency.content_hash != observed.dependency.content_hash
+            || fresh.dependency.canonical != observed.dependency.canonical
+        {
+            return Err("completion_artifact_changed".into());
+        }
+    }
     if bind(registry, originals)? != access
         || fs::canonicalize(root).ok().as_ref() != Some(&batch.root)
         || !registry.is_authorized(&batch.root)
-        || !current.starts_with(&batch.root)
-        || to_canon(&current) != observed.dependency.canonical
-        || !registry.is_authorized(&current)
     {
         return Err("completion_workspace_changed".into());
     }
-    Ok((
-        observed.dependency.content_hash,
-        digest(observed.dependency.canonical.as_bytes()),
-    ))
+    let mut proof = BTreeMap::new();
+    for (path, observed) in observations {
+        let current = fs::canonicalize(batch.root.join(path.replace('\\', "/")))
+            .map_err(|_| "completion_artifact_changed")?;
+        if !current.starts_with(&batch.root)
+            || to_canon(&current) != observed.dependency.canonical
+            || !registry.is_authorized(&current)
+        {
+            return Err("completion_workspace_changed".into());
+        }
+        proof.insert(
+            path,
+            (
+                observed.dependency.content_hash,
+                digest(observed.dependency.canonical.as_bytes()),
+            ),
+        );
+    }
+    Ok(proof)
 }
 
 pub(in crate::modules::conversation_memory) fn checkpoint_observation(

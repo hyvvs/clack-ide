@@ -41,6 +41,55 @@ describe("native completion receipt", () => {
     ]) expect(completionReviewForRun(receipt, "chat-a", { ...run, ...change })).toBeNull();
   });
 
+  it("requires complete, consistent native artifact criterion and original coverage", () => {
+    const workspaceRun = { ...run, missionRevision: 2, executionGeneration: 3, startedAt: 15, workspaceId: "local:/project" };
+    const execution = { ...receipt.execution, missionRevision: 2, executionGeneration: 3, startedAt: 15 };
+    const row = (kind: string, id: string | number) => ({ kind, id, state: "verified-complete", reason: "matched" });
+    const first = {
+      criterionId: "exists", requirementId: "report", instructionId: "one", instructionDigest: "b".repeat(64),
+      admission: receipt.execution, authority: "native-workspace-observation", kind: "artifact-exists",
+      path: "report.txt", expectedSha256: null, observedSha256: "c".repeat(64), canonicalPathDigest: "d".repeat(64),
+      state: "verified-complete",
+    };
+    const second = {
+      ...first, criterionId: "digest", requirementId: "result", instructionId: "two", instructionDigest: "e".repeat(64),
+      admission: execution, kind: "artifact-sha256", path: "result.txt", expectedSha256: "f".repeat(64),
+      observedSha256: "f".repeat(64), canonicalPathDigest: "a".repeat(64),
+    };
+    const verification = { kind: "artifact-criteria-v2", workspaceId: workspaceRun.workspaceId, criteria: [first, second], superseded: [] };
+    const obligations = [row("instruction", 1), row("instruction", 2), row("requirement", "report"), row("requirement", "result"), row("criterion", "exists"), row("criterion", "digest")];
+    const report = { ...receipt, execution, verification, obligations };
+    const check = (value: unknown) => completionReviewForRun(value, "chat-a", workspaceRun);
+    expect(check(report)).toEqual(report);
+    for (const changed of [
+      { criteria: [] }, { criteria: [first] }, { criteria: [first, first] },
+      { workspaceId: "local:/other" },
+      { criteria: [first, { ...second, requirementId: "fake" }] },
+      { criteria: [first, { ...second, authority: "model" }] },
+      { criteria: [first, { ...second, kind: "native-check" }] },
+      { criteria: [first, { ...second, kind: "human-review" }] },
+      { criteria: [first, { ...second, state: "attempted-unverified" }] },
+      { criteria: [first, { ...second, observedSha256: "b".repeat(64) }] },
+      { criteria: [first, { ...second, canonicalPathDigest: "invalid" }] },
+      { criteria: [first, { ...second, path: "../outside" }] },
+      { criteria: [first, { ...second, admission: { ...execution, missionId: "foreign" } }] },
+      { criteria: [first, { ...second, admission: { ...execution, executionGeneration: 4 } }] },
+      { criteria: [first, { ...second, path: first.path }] },
+    ]) expect(check({ ...report, verification: { ...verification, ...changed } })).toBeNull();
+    for (const changed of [obligations.slice(1), obligations.slice(0, -1), [...obligations, row("criterion", "extra")],
+      [...obligations, obligations[0]], [...obligations, row("task", "foreign")]]) {
+      expect(check({ ...report, obligations: changed })).toBeNull();
+    }
+    expect(completionReviewForRun(report, "chat-a", { ...workspaceRun, checkoutId: "local:/foreign" })).toBeNull();
+    const retired = { requirementId: first.requirementId, instructionId: first.instructionId,
+      instructionDigest: first.instructionDigest, admission: first.admission, supersededBy: ["result"] };
+    const replacementReport = { ...report, obligations: obligations.filter(r => r.id !== "report" && r.id !== "exists"),
+      verification: { ...verification, criteria: [second], superseded: [retired] } };
+    expect(check(replacementReport)).toEqual(replacementReport);
+    expect(check({ ...replacementReport, verification: { ...replacementReport.verification, superseded: [] } })).toBeNull();
+    expect(check({ ...replacementReport, verification: { ...replacementReport.verification, superseded: [{ ...retired, supersededBy: ["report"] }] } })).toBeNull();
+  });
+
   it("never promotes absent or contradictory verification into success", () => {
     expect(completionReviewForRun({ ...receipt, verification: null }, "chat-a", run)).toBeNull();
     expect(completionReviewForRun({ ...receipt, obligations: [] }, "chat-a", run)).toBeNull();

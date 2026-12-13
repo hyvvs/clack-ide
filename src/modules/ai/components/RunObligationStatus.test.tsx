@@ -89,4 +89,26 @@ describe("R3a visible run evidence", () => {
     expect(blocked).toContain("transcript 3");
     expect(blocked).not.toContain("independently verified</div>");
   });
+  it("labels native artifact criterion verification as a bounded snapshot", () => {
+    const report = inspectRunObligations({
+      sessionId: "chat", workspaceId: "local:/project", todos: [],
+      run: { state: "completed", startedAt: 1 }, messages: [],
+    });
+    const execution = { missionId: "m", missionRevision: 1, executionGeneration: 1, startedAt: 1 };
+    const html = renderToStaticMarkup(
+      <RunObligationEvidence report={report} continuation="new-instruction" nativeReviewRequired nativeReview={{
+        sessionId: "chat", execution, endedAt: 2, transcriptRevision: 3, requirementRevision: 4, peerRevision: 5,
+        sourceDigest: "a".repeat(64), outcome: "verified",
+        obligations: [{ kind: "criterion", id: "report", state: "verified-complete", reason: "authorized-artifact-condition-matched" }],
+        verification: { kind: "artifact-criteria-v2", workspaceId: "local:/project", superseded: [], criteria: [{
+          criterionId: "report", requirementId: "deliver", instructionId: "one", instructionDigest: "b".repeat(64),
+          admission: execution, authority: "native-workspace-observation", kind: "artifact-exists", state: "verified-complete",
+          path: "report.txt", expectedSha256: null, observedSha256: "c".repeat(64), canonicalPathDigest: "d".repeat(64),
+        }] },
+      }} />,
+    );
+    expect(html).toContain("verified at native snapshot (explicit artifact criteria)");
+    expect(html).toContain("not ongoing permission or verification of later changes");
+    expect(html).not.toContain("exact response only");
+  });
 });

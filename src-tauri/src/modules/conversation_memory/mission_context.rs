@@ -600,6 +600,181 @@ mod tests {
     }
 
     #[test]
+    fn multiple_explicit_artifacts_verify_only_with_current_authorized_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = crate::modules::workspace::WorkspaceRegistry::default();
+        registry.authorize(dir.path()).unwrap();
+        let root = crate::modules::fs::to_canon(dir.path());
+        let workspace_id = format!(
+            "local:{}",
+            if cfg!(windows) {
+                root.to_lowercase()
+            } else {
+                root.clone()
+            }
+        );
+        std::fs::write(dir.path().join("report.txt"), "report").unwrap();
+        std::fs::write(dir.path().join("result.txt"), "result").unwrap();
+        let mut ended = meta();
+        ended["profile"] =
+            json!({"workspaceId":workspace_id,"workspaceRoot":root,"agentId":"coder"});
+        ended["run"]["workspaceId"] = json!(workspace_id);
+        ended["run"]["workspaceRoot"] = json!(root);
+        ended["run"]["state"] = json!("completed");
+        ended["run"]["endedAt"] = json!(30);
+        ended["run"]["budget"] = json!({"phase":"complete"});
+        let mut source = transcript();
+        source["messages"][0]["parts"][0]["text"] = json!(json!({
+            "clackAcceptance":2,"workspaceId":workspace_id,
+            "requirements":[{"id":"deliver","title":"Deliver report","criteria":[
+                {"id":"exists","condition":{"kind":"artifact-exists","path":"report.txt"}},
+                {"id":"exact","condition":{"kind":"artifact-text-equals","path":"report.txt","text":"report"}}
+            ]}]
+        }).to_string());
+        source["messages"][2]["parts"][0]["text"] = json!(json!({
+            "clackAcceptance":2,"workspaceId":workspace_id,
+            "requirements":[{"id":"result","title":"Deliver result","criteria":[
+                {"id":"digest","condition":{"kind":"artifact-sha256","path":"result.txt","sha256":super::super::digest(b"result")}}
+            ]}]
+        }).to_string());
+        let todos = json!({"revision":1,"todos":[{"id":"deliver","title":"Deliver report","status":"completed"},{"id":"result","title":"Deliver result","status":"pending"}]});
+        let mut packet = project(
+            &ended,
+            &source,
+            &todos,
+            &json!({"revision":0,"tasks":[]}),
+            &[ended.clone()],
+        )
+        .unwrap();
+        packet["toolEffects"] = json!([]);
+        packet["unattributedToolEffects"] = json!([]);
+        let review = |packet: &Value, registry: &crate::modules::workspace::WorkspaceRegistry| {
+            super::super::mission_completion::assess_with_registry(
+                &ended,
+                packet,
+                &source,
+                Some(registry),
+            )
+            .unwrap()
+        };
+        let verified = review(&packet, &registry);
+        assert_eq!(verified["outcome"], "verified", "{verified}");
+        assert_eq!(verified["verification"]["kind"], "artifact-criteria-v2");
+        assert_eq!(
+            verified["verification"]["criteria"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(verified, review(&packet, &registry));
+        // A projected view cannot remove or substitute a protected criterion.
+        let mut omitted = packet.clone();
+        omitted["requirements"]
+            .as_object_mut()
+            .unwrap()
+            .remove("criteria");
+        omitted["instructions"][0]["original"] = Value::Null;
+        assert!(super::super::mission_completion::assess_with_registry(
+            &ended,
+            &omitted,
+            &source,
+            Some(&registry)
+        )
+        .is_err());
+        let mut substituted = packet.clone();
+        substituted["requirements"]["criteria"][0]["criteria"][1]["condition"]["text"] =
+            json!("anything");
+        assert!(super::super::mission_completion::assess_with_registry(
+            &ended,
+            &substituted,
+            &source,
+            Some(&registry)
+        )
+        .is_err());
+        assert_eq!(
+            review(
+                &packet,
+                &crate::modules::workspace::WorkspaceRegistry::default()
+            )["outcome"],
+            "blocked"
+        );
+        std::fs::write(dir.path().join("result.txt"), "wrong!").unwrap();
+        let changed = review(&packet, &registry);
+        assert_eq!(changed["outcome"], "failed");
+        assert_ne!(verified["sourceDigest"], changed["sourceDigest"]);
+        std::fs::remove_file(dir.path().join("report.txt")).unwrap();
+        assert_eq!(review(&packet, &registry)["outcome"], "blocked");
+        std::fs::write(dir.path().join("report.txt"), "report").unwrap();
+        std::fs::write(dir.path().join("result.txt"), "result").unwrap();
+        packet["requirements"]["todos"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"extra","title":"Other work","status":"completed"}));
+        assert_ne!(review(&packet, &registry)["outcome"], "verified");
+        packet["unattributedToolEffects"] =
+            json!([{"id":"unknown","effect":"unknown","state":"interrupted"}]);
+        assert_eq!(
+            review(&packet, &registry)["outcome"],
+            "uncertain-external-outcome"
+        );
+
+        // A later original cannot be discharged just because earlier
+        // artifact criteria match. Human and native command criteria remain
+        // unverified until their own authorities actually establish proof.
+        for (replacement, expected) in [
+            ("Review the report for accuracy".to_owned(), "unfinished"),
+            (json!({"clackAcceptance":2,"requirements":[{"id":"review","title":"Review","criteria":[{"id":"manual","condition":{"kind":"human-review","description":"Review accuracy"}}]}]}).to_string(), "unverified"),
+            (json!({"clackAcceptance":2,"requirements":[{"id":"test","title":"Test","criteria":[{"id":"native","condition":{"kind":"native-check","command":"echo not executed","expectedExitCode":0}}]}]}).to_string(), "unverified"),
+        ] {
+            let mut changed_source = source.clone();
+            changed_source["messages"][2]["parts"][0]["text"] = json!(replacement);
+            let mut changed_packet = project(
+                &ended, &changed_source, &json!({"revision":0,"todos":[]}),
+                &json!({"revision":0,"tasks":[]}), &[ended.clone()]
+            ).unwrap();
+            changed_packet["toolEffects"] = json!([]);
+            changed_packet["unattributedToolEffects"] = json!([]);
+            let result = super::super::mission_completion::assess_with_registry(
+                &ended, &changed_packet, &changed_source, Some(&registry)
+            ).unwrap();
+            assert_eq!(result["outcome"], expected, "{result}");
+        }
+
+        // A protected explicit replacement is authoritative even when an
+        // older mutable Todo has not yet been marked superseded.
+        let mut replacement_source = source.clone();
+        replacement_source["messages"][2]["parts"][0]["text"] = json!(json!({
+            "clackAcceptance":2,"workspaceId":workspace_id,
+            "requirements":[{"id":"result","title":"Deliver result","supersedesIds":["deliver"],
+                "criteria":[{"id":"digest","condition":{"kind":"artifact-sha256","path":"result.txt","sha256":super::super::digest(b"result")}}]}]
+        }).to_string());
+        let mut replacement_packet = project(
+            &ended, &replacement_source, &json!({"revision":1,"todos":[{"id":"deliver","title":"Deliver report","status":"pending"}]}),
+            &json!({"revision":0,"tasks":[]}), &[ended.clone()]
+        ).unwrap();
+        replacement_packet["toolEffects"] = json!([]);
+        replacement_packet["unattributedToolEffects"] = json!([]);
+        std::fs::remove_file(dir.path().join("report.txt")).unwrap();
+        let replacement = super::super::mission_completion::assess_with_registry(
+            &ended,
+            &replacement_packet,
+            &replacement_source,
+            Some(&registry),
+        )
+        .unwrap();
+        assert_eq!(replacement["outcome"], "verified", "{replacement}");
+        assert_eq!(
+            replacement["verification"]["superseded"][0]["requirementId"],
+            "deliver"
+        );
+        assert_eq!(
+            replacement["verification"]["superseded"][0]["supersededBy"],
+            json!(["result"])
+        );
+    }
+
+    #[test]
     fn decision_conflicts_and_unresolved_associations_block_native_completion() {
         let mut source = transcript();
         source["messages"][0]["parts"][0]["text"] =

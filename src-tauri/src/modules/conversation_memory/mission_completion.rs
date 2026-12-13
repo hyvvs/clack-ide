@@ -1,7 +1,11 @@
 //! Deterministic completion review of a locked, acknowledged mission snapshot.
 //! A terminal provider response, Todo status, and delegated response digest
 //! are observations, not proof of semantic fulfillment.
-use super::{hash, project::freshness::completion_artifact, valid_hash, Originals, Result};
+use super::{
+    digest, hash, mission, mission_criteria,
+    project::freshness::{completion_artifact, completion_artifacts},
+    valid_hash, Originals, Result,
+};
 use crate::modules::workspace::WorkspaceRegistry;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -294,6 +298,190 @@ fn exact_artifact(
     }
 }
 
+struct CriteriaReview {
+    criteria: BTreeMap<String, State>,
+    requirements: BTreeMap<String, State>,
+    retired_requirements: BTreeSet<String>,
+    instructions: BTreeMap<u64, State>,
+    proof: Value,
+}
+
+/// Verify only explicitly declared conditions. Native observations can
+/// discharge a measurable criterion, never an unspecified semantic goal.
+fn review_criteria(
+    meta: &Value,
+    projection: &Value,
+    transcript: &Value,
+    registry: Option<&WorkspaceRegistry>,
+) -> Result<Option<CriteriaReview>> {
+    let originals = mission::reconstruction_instructions(meta, &transcript["messages"])?;
+    let mut records = mission_criteria::reconstruct(meta, &originals)?;
+    if records.is_empty() && projection["requirements"].get("criteria").is_none() {
+        return Ok(None);
+    }
+    if json!(originals) != projection["instructions"] {
+        return Err("mission_completion_criteria_original_mismatch".into());
+    }
+    mission_criteria::associate(
+        meta,
+        &projection["requirements"]["todos"],
+        array(projection, "tasks")?,
+        &mut records,
+    )?;
+    if records.is_empty() || json!(records) != projection["requirements"]["criteria"] {
+        return Err("mission_completion_criteria_projection_mismatch".into());
+    }
+    let workspace = &meta["run"]["workspaceId"];
+    let mut paths = BTreeSet::new();
+    for record in records.iter().filter(|record| record["state"] == "active") {
+        if workspace.is_null() || record["workspaceId"] != *workspace {
+            continue;
+        }
+        for criterion in array(record, "criteria")? {
+            let condition = &criterion["condition"];
+            if matches!(
+                condition["kind"].as_str(),
+                Some("artifact-exists" | "artifact-sha256" | "artifact-text-equals")
+            ) && criterion["taskAssociationStatus"] == "resolved"
+                && array(criterion, "requiredTaskIds")?.is_empty()
+            {
+                paths.insert(
+                    condition["path"]
+                        .as_str()
+                        .ok_or("mission_completion_criterion_path_invalid")?
+                        .to_owned(),
+                );
+            }
+        }
+    }
+    let observed = if paths.is_empty() {
+        BTreeMap::new()
+    } else {
+        let originals = Originals {
+            meta: meta.clone(),
+            messages: array(transcript, "messages")?.clone(),
+            tasks: vec![],
+            session_ids: Default::default(),
+        };
+        registry
+            .and_then(|registry| completion_artifacts(registry, &originals, &paths).ok())
+            .unwrap_or_default()
+    };
+    let mut criteria = BTreeMap::new();
+    let mut requirements = BTreeMap::new();
+    let mut instructions = BTreeMap::new();
+    let mut evidence = Vec::new();
+    let mut retired_requirements = BTreeSet::new();
+    let mut superseded = Vec::new();
+    let mut active_state = State::Verified;
+    for record in records.iter().filter(|record| record["state"] == "active") {
+        let requirement_id = record["id"]
+            .as_str()
+            .ok_or("mission_completion_requirement_id_invalid")?;
+        let mut requirement_state = State::Verified;
+        for criterion in array(record, "criteria")? {
+            let id = criterion["id"]
+                .as_str()
+                .ok_or("mission_completion_criterion_id_invalid")?;
+            let condition = &criterion["condition"];
+            let mut proof = json!({
+                "criterionId": id, "requirementId": requirement_id,
+                "instructionId": record["instructionId"], "instructionDigest": record["sourceDigest"],
+                "admission": record["execution"], "kind": condition["kind"]
+            });
+            let state = if criterion["taskAssociationStatus"] != "resolved" {
+                State::Blocked
+            } else if !array(criterion, "requiredTaskIds")?.is_empty() {
+                // A task association is not independent proof of its result.
+                State::Unverified
+            } else if matches!(
+                condition["kind"].as_str(),
+                Some("artifact-exists" | "artifact-sha256" | "artifact-text-equals")
+            ) {
+                let path = condition["path"]
+                    .as_str()
+                    .ok_or("mission_completion_criterion_path_invalid")?;
+                proof["path"] = json!(path);
+                let expected = match condition["kind"].as_str() {
+                    Some("artifact-sha256") => condition["sha256"].as_str().map(str::to_owned),
+                    Some("artifact-text-equals") => Some(digest(
+                        condition["text"]
+                            .as_str()
+                            .ok_or("mission_completion_criterion_text_invalid")?
+                            .as_bytes(),
+                    )),
+                    _ => None,
+                };
+                proof["expectedSha256"] = json!(expected);
+                if workspace.is_null() || record["workspaceId"] != *workspace {
+                    State::Blocked
+                } else if let Some((actual, canonical)) = observed.get(path) {
+                    proof["authority"] = json!("native-workspace-observation");
+                    proof["observedSha256"] = json!(actual);
+                    proof["canonicalPathDigest"] = json!(canonical);
+                    if expected.as_ref().is_none_or(|expected| expected == actual) {
+                        State::Verified
+                    } else {
+                        State::Failed
+                    }
+                } else {
+                    State::Blocked
+                }
+            } else {
+                State::Unverified
+            };
+            proof["state"] = json!(state.label());
+            evidence.push(proof);
+            criteria.insert(id.to_owned(), state);
+            requirement_state = requirement_state.max(state);
+        }
+        requirements.insert(requirement_id.to_owned(), requirement_state);
+        active_state = active_state.max(requirement_state);
+    }
+    // Supersession is explicit in the protected original, and only the
+    // currently active replacement set is independently assessed.
+    for record in &records {
+        let revision = record["execution"]["missionRevision"]
+            .as_u64()
+            .ok_or("mission_completion_criterion_revision_invalid")?;
+        let state = if record["state"] == "superseded" {
+            let id = record["id"]
+                .as_str()
+                .ok_or("mission_completion_requirement_id_invalid")?;
+            retired_requirements.insert(id.to_owned());
+            superseded.push(json!({
+                "requirementId": id,
+                "instructionId": record["instructionId"],
+                "instructionDigest": record["sourceDigest"],
+                "admission": record["execution"],
+                "supersededBy": records.iter().filter(|replacement|
+                    replacement["supersedesIds"].as_array().is_some_and(|ids| ids.contains(&record["id"])))
+                    .map(|replacement| replacement["id"].clone()).collect::<Vec<_>>()
+            }));
+            active_state
+        } else {
+            *requirements
+                .get(
+                    record["id"]
+                        .as_str()
+                        .ok_or("mission_completion_requirement_id_invalid")?,
+                )
+                .ok_or("mission_completion_requirement_missing")?
+        };
+        instructions
+            .entry(revision)
+            .and_modify(|prior: &mut State| *prior = (*prior).max(state))
+            .or_insert(state);
+    }
+    Ok(Some(CriteriaReview {
+        criteria,
+        requirements,
+        retired_requirements,
+        instructions,
+        proof: json!({"kind":"artifact-criteria-v2","workspaceId":workspace,"criteria":evidence,"superseded":superseded}),
+    }))
+}
+
 #[cfg(test)]
 pub(super) fn assess(meta: &Value, projection: &Value, transcript: &Value) -> Result<Value> {
     assess_with_registry(meta, projection, transcript, None)
@@ -332,6 +520,7 @@ pub(super) fn assess_with_registry(
     }
     let contract = exact_response(meta, projection, messages)
         .or_else(|| exact_artifact(meta, projection, messages, registry));
+    let criteria_review = review_criteria(meta, projection, transcript, registry)?;
     let artifact = contract
         .as_ref()
         .is_some_and(|(_, proof)| proof["kind"] == "artifact-digest-v1");
@@ -370,20 +559,32 @@ pub(super) fn assess_with_registry(
                             })
                         })
                 });
-            contract.as_ref().map_or(
-                if attempted {
-                    State::Unverified
-                } else {
-                    State::NotAttempted
-                },
-                |(state, _)| *state,
-            )
+            criteria_review
+                .as_ref()
+                .and_then(|review| review.instructions.get(&(index as u64 + 1)).copied())
+                .unwrap_or_else(|| {
+                    contract.as_ref().map_or(
+                        if attempted {
+                            State::Unverified
+                        } else {
+                            State::NotAttempted
+                        },
+                        |(state, _)| *state,
+                    )
+                })
         };
         push(
             "instruction",
             &instruction["revision"],
             state,
             match state {
+                State::Verified if criteria_review.is_some() => {
+                    "explicit-criteria-contract-matched"
+                }
+                State::Failed if criteria_review.is_some() => "explicit-criteria-contract-mismatch",
+                State::Blocked if criteria_review.is_some() => {
+                    "explicit-criteria-source-unavailable-or-denied"
+                }
                 State::Verified if artifact => "artifact-digest-contract-matched",
                 State::Failed if artifact => "artifact-digest-contract-mismatch",
                 State::Blocked if artifact => "artifact-source-unavailable-or-denied",
@@ -407,7 +608,18 @@ pub(super) fn assess_with_registry(
             if record["state"] != "active" {
                 return Err("mission_completion_invalid_criteria".into());
             }
-            if record["materialization"] == "todo-unrecorded" {
+            if let Some(state) = criteria_review.as_ref().and_then(|review| {
+                record["id"]
+                    .as_str()
+                    .and_then(|id| review.requirements.get(id))
+            }) {
+                push(
+                    "requirement",
+                    &record["id"],
+                    *state,
+                    "explicit-criteria-native-review",
+                );
+            } else if record["materialization"] == "todo-unrecorded" {
                 push(
                     "requirement",
                     &record["id"],
@@ -416,7 +628,25 @@ pub(super) fn assess_with_registry(
                 );
             }
             for criterion in array(record, "criteria")? {
-                let (state, reason) = if criterion["taskAssociationStatus"] != "resolved" {
+                let (state, reason) = if let Some(state) =
+                    criteria_review.as_ref().and_then(|review| {
+                        criterion["id"]
+                            .as_str()
+                            .and_then(|id| review.criteria.get(id))
+                    }) {
+                    (
+                        *state,
+                        match state {
+                            State::Verified => "authorized-artifact-condition-matched",
+                            State::Failed => "authorized-artifact-condition-mismatch",
+                            State::Blocked => "criterion-source-or-association-unavailable",
+                            _ if criterion["condition"]["kind"] == "human-review" => {
+                                "human-judgment-required"
+                            }
+                            _ => "independent-criterion-verification-required",
+                        },
+                    )
+                } else if criterion["taskAssociationStatus"] != "resolved" {
                     (State::Blocked, "criterion-task-association-unresolved")
                 } else if criterion["condition"]["kind"] == "human-review" {
                     (State::Unverified, "human-judgment-required")
@@ -470,6 +700,34 @@ pub(super) fn assess_with_registry(
         // Supersession is a plan relationship, not an accepted instruction
         // deletion or independently proven semantic replacement.
         if todo["superseded"] == true {
+            continue;
+        }
+        // The protected replacement, not the renderer's materialization of
+        // it in a mutable plan, retires an explicitly superseded criterion.
+        if criteria_review.as_ref().is_some_and(|review| {
+            todo["id"]
+                .as_str()
+                .is_some_and(|id| review.retired_requirements.contains(id))
+        }) {
+            continue;
+        }
+        if criteria_review.as_ref().is_some_and(|review| {
+            todo["id"]
+                .as_str()
+                .is_some_and(|id| review.requirements.contains_key(id))
+        }) {
+            // Explicit conditions, not mutable model status, govern these IDs.
+            if todo["id"]
+                .as_str()
+                .is_some_and(|id| unresolved_requirements.contains(id))
+            {
+                push(
+                    "requirement-link",
+                    &todo["id"],
+                    State::Blocked,
+                    "linked-task-evidence-unresolved",
+                );
+            }
             continue;
         }
         let mut state = match todo["status"].as_str() {
@@ -568,6 +826,16 @@ pub(super) fn assess_with_registry(
             }
         }
     }
+    // Never upgrade a stopped/exhausted run into a positive completion merely
+    // because some artifact already exists.
+    if criteria_review.is_some() && run["budget"]["phase"] != "complete" {
+        push(
+            "terminal",
+            &json!("budget"),
+            State::Unverified,
+            "run-budget-not-complete",
+        );
+    }
     let outcome = match aggregate {
         State::Verified => "verified",
         State::Unverified => "unverified",
@@ -576,6 +844,9 @@ pub(super) fn assess_with_registry(
         State::Blocked => "blocked",
         State::Uncertain => "uncertain-external-outcome",
     };
+    let verification = criteria_review
+        .map(|review| review.proof)
+        .or_else(|| contract.map(|(_, proof)| proof));
     Ok(json!({
         "sessionId": meta["id"],
         "execution": projection["execution"],
@@ -584,10 +855,10 @@ pub(super) fn assess_with_registry(
         "requirementRevision": projection["requirements"]["revision"],
         "peerRevision": projection["peerRevision"],
         "sourceDigest": hash(&json!({"meta": meta, "projection": projection, "transcript": transcript,
-            "verification": contract.as_ref().map(|(_, proof)| proof)}))?,
+            "verification": verification}))?,
         "outcome": outcome,
         "obligations": rows,
-        "verification": contract.map(|(_, proof)| proof),
+        "verification": verification,
     }))
 }
 
@@ -598,11 +869,12 @@ mod tests {
     fn fixture(original: &str, answer: &str) -> (Value, Value, Value) {
         let original =
             json!({"id":"request","role":"user","parts":[{"type":"text","text":original}]});
-        let meta = json!({"id":"chat","updatedAt":2,"mission":{"revision":1},"run":{"missionId":"mission","missionRevision":1,"executionGeneration":1,"startedAt":1,"state":"completed","endedAt":2,"budget":{"phase":"complete"}}});
+        let mission_id = "11111111-1111-4111-8111-111111111111";
+        let meta = json!({"id":"chat","updatedAt":2,"mission":{"id":mission_id,"revision":1,"generation":1,"runStarts":[1],"instructionIds":["request"]},"missionHistory":[],"run":{"missionId":mission_id,"missionRevision":1,"executionGeneration":1,"startedAt":1,"state":"completed","endedAt":2,"budget":{"phase":"complete"}}});
         let transcript = json!({"revision":2,"messages":[original,{"id":"answer","role":"assistant",
             "parts":[{"type":"step-start"},{"type":"text","text":answer}],
             "metadata":{"clackAnswer":{"state":"complete"}}}]});
-        let projection = json!({"sessionId":"chat","transcriptRevision":2,"execution":{"missionId":"mission","missionRevision":1,"executionGeneration":1,"startedAt":1},
+        let projection = json!({"sessionId":"chat","transcriptRevision":2,"execution":{"missionId":mission_id,"missionRevision":1,"executionGeneration":1,"startedAt":1},
             "instructions":[{"revision":1,"original":original}],"requirements":{"revision":0,"todos":[]},
             "peerRevision":0,"tasks":[],"unattributedTaskIds":[],"toolEffects":[],"unattributedToolEffects":[]});
         (meta, projection, transcript)

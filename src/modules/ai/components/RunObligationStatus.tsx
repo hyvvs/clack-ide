@@ -205,6 +205,8 @@ export function RunObligationEvidence({
           ? nativeReview?.outcome === "verified"
             ? nativeReview.verification?.kind === "artifact-digest-v1"
               ? "verified at native snapshot (artifact bytes only)"
+              : nativeReview.verification?.kind === "artifact-criteria-v2"
+              ? "verified at native snapshot (explicit artifact criteria)"
               : "verified at native snapshot (exact response only)"
             : nativeReview?.outcome.replace(/-/g, " ") ?? "unverified — native review unavailable"
           : report.outcome === "verified"
