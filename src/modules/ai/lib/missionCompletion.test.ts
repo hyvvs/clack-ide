@@ -19,6 +19,31 @@ const receipt: MissionCompletionReview = {
 };
 
 describe("native completion receipt", () => {
+  it("keeps a native pinned build exit observation separate from uncertain external effects", () => {
+    const workspaceRun = { ...run, workspaceId: "local:/project" };
+    const criterion = {
+      criterionId: "check", requirementId: "build", instructionId: "one", instructionDigest: "b".repeat(64),
+      admission: receipt.execution, execution: receipt.execution, authority: "native-build-exit-observation",
+      kind: "native-check", command: "tf_build_run:build_typecheck", expectedExitCode: 0, observedExitCode: 0,
+      sourceRevision: "c".repeat(64), sourceQualification: "bounded-local-source-tree-excluding-git-metadata",
+      effectId: "tf-build-receipt", effectReceiptDigest: "d".repeat(64), processReceiptDigest: "e".repeat(64),
+      state: "verified-complete",
+    };
+    const verification = { kind: "artifact-criteria-v2", workspaceId: workspaceRun.workspaceId, criteria: [criterion], superseded: [] };
+    const obligations = [...receipt.obligations,
+      { kind: "criterion", id: "check", state: "verified-complete", reason: "native-build-exit-matched" },
+      { kind: "native-effect", id: criterion.effectId, state: "uncertain-external-outcome", reason: "native-outcome-not-semantic-proof" }];
+    const report = { ...receipt, verification, obligations, outcome: "uncertain-external-outcome" };
+    const check = (value: unknown) => completionReviewForRun(value, "chat-a", workspaceRun);
+    expect(check(report)).toEqual(report);
+    for (const change of [
+      { authority: undefined }, { command: "echo arbitrary" }, { observedExitCode: 1 },
+      { sourceRevision: "invalid" }, { effectId: "unrelated" }, { processReceiptDigest: "invalid" },
+      { execution: { ...receipt.execution, missionId: "foreign" } },
+    ]) expect(check({ ...report, verification: { ...verification, criteria: [{ ...criterion, ...change }] } })).toBeNull();
+    expect(check({ ...report, obligations: obligations.slice(0, -1) })).toBeNull();
+    expect(check({ ...report, outcome: "verified", obligations: obligations.map(row => ({ ...row, state: "verified-complete" })) })).toBeNull();
+  });
   it("accepts a source-bound artifact digest only for the captured workspace", () => {
     const workspaceRun = { ...run, workspaceId: "local:/project" };
     const verification = {

@@ -7,6 +7,7 @@ use tokio::sync::Semaphore;
 
 pub mod confinement;
 mod io;
+pub(crate) mod native_build;
 mod schema;
 #[cfg(test)]
 mod tests;
@@ -76,6 +77,8 @@ pub struct Record {
     function: Option<Binding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mcp: Option<mcp::Provenance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_build: Option<native_build::Observation>,
 }
 #[derive(Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -213,6 +216,7 @@ fn same_capture(record: &Record, captured: &Record) -> Result<()> {
         || record.test != captured.test
         || record.function != captured.function
         || record.mcp != captured.mcp
+        || record.native_build != captured.native_build
     {
         return Err("stale-approval".into());
     }
@@ -464,6 +468,7 @@ fn read_ledger(store: &session_file::SessionFile, path: &Path) -> Result<Ledger>
             || !matches!(record.kind.as_str(), "native" | "http" | "wasi" | "mcp")
             || (record.kind == "mcp") != record.mcp.is_some()
             || record.mcp.as_ref().is_some_and(|m| m.validate().is_err())
+            || !native_build::valid_record(record)
             || (record.kind == "wasi") != record.function.is_some()
             || record
                 .function
@@ -692,6 +697,11 @@ fn effect_reference(record: &Record, attribution: &str, task: Option<&str>) -> R
             "toolHash": original["mcp"]["toolHash"]
         });
     }
+    if let Some(observation) = &record.native_build {
+        reference["createdAt"] = json!(record.created_at);
+        reference["nativeBuild"] =
+            serde_json::to_value(observation).map_err(|_| "tool-execution-corrupt")?;
+    }
     Ok(reference)
 }
 
@@ -762,7 +772,7 @@ pub(crate) fn begin_native_browser_effect(
     Ok(id)
 }
 
-#[cfg(any(test, all(windows, feature = "tf-browser-native-runtime")))]
+#[cfg(any(test, windows))]
 fn append_native_browser_effect(
     ledger: &mut Ledger,
     record: Record,
@@ -820,6 +830,7 @@ fn native_browser_effect_record(owner: Access, consumed_approval: &str) -> Recor
         confinement: None,
         function: None,
         mcp: None,
+        native_build: None,
     }
 }
 
@@ -1026,6 +1037,7 @@ fn resolve(app: &tauri::AppHandle, request: &Request, window: &str) -> Result<Pr
         transitions: vec![("awaiting-approval".into(), now())],
         confinement: None,
         mcp: mcp.as_ref().map(|m| m.provenance.clone()),
+        native_build: None,
         function: if matches!(definition.binding, Binding::Wasi { .. }) {
             Some(definition.binding.clone())
         } else {

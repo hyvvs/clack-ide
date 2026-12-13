@@ -3,6 +3,9 @@
 //! capabilities are short-lived and require an OS-owned approval dialog.
 //! Windows Job ownership is process lifetime control, NOT a filesystem sandbox.
 
+#[cfg(windows)]
+use crate::modules::conversation_memory::custom_tools::execution::native_build;
+use crate::modules::conversation_memory::custom_tools::execution::native_build::BuildScope;
 use crate::modules::workspace::WorkspaceRegistry;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -256,6 +259,8 @@ struct Pending {
     canonical_paths: Vec<PathBuf>,
     expires: Instant,
     approved: bool,
+    #[cfg(windows)]
+    build_capture: Option<native_build::Capture>,
 }
 
 #[derive(Default)]
@@ -845,7 +850,42 @@ mod windows {
         registry: &WorkspaceRegistry,
         state: &TfOperationState,
     ) -> Result<TfOperationPrepared, String> {
+        prepare_inner(req, registry, state, None)
+    }
+
+    pub(super) fn prepare_for_app(
+        req: TfOperationRequest,
+        registry: &WorkspaceRegistry,
+        state: &TfOperationState,
+        app: &tauri::AppHandle,
+        scope: Option<BuildScope>,
+    ) -> Result<TfOperationPrepared, String> {
+        if req.operation.is_build() != scope.is_some() {
+            return Err("Native build execution owner required only for build operations".into());
+        }
+        prepare_inner(req, registry, state, scope.map(|scope| (app, scope)))
+    }
+
+    fn prepare_inner(
+        req: TfOperationRequest,
+        registry: &WorkspaceRegistry,
+        state: &TfOperationState,
+        build: Option<(&tauri::AppHandle, BuildScope)>,
+    ) -> Result<TfOperationPrepared, String> {
         let (root, cwd, paths) = validate_request(&req, registry)?;
+        let build_capture = build
+            .map(|(app, scope)| {
+                let request = serde_json::to_vec(&req).map_err(failure)?;
+                native_build::capture(
+                    app,
+                    &scope,
+                    &req.actor,
+                    &root,
+                    req.operation,
+                    &sha(&request),
+                )
+            })
+            .transpose()?;
         let token = nonce()?;
         let request_id = nonce()?;
         let mut pending = state
@@ -866,6 +906,7 @@ mod windows {
                 canonical_paths: paths,
                 expires: Instant::now() + TOKEN_TTL,
                 approved: !req.operation.is_write(),
+                build_capture,
             },
         );
         Ok(TfOperationPrepared {
@@ -940,6 +981,11 @@ mod windows {
         }
         if snapshot.request.operation.is_build() {
             summary.push_str("WARNING: Build scripts and tests can execute project code, modify arbitrary filesystem paths or use the network. No sandbox is enforced.\n");
+            let capture = snapshot
+                .build_capture
+                .as_ref()
+                .ok_or("Native build owner required")?;
+            summary.push_str(&capture.approval_summary());
         }
         summary.push_str(
             "\nFilesystem/network sandbox: UNSUPPORTED. Allow this exact single operation once?",
@@ -991,6 +1037,7 @@ mod windows {
             || p.cwd != cwd
             || p.canonical_paths != paths
             || p.request.operation != snapshot.request.operation
+            || p.build_capture != snapshot.build_capture
             || p.approved
         {
             return Err("Native approval target changed".into());
@@ -1571,7 +1618,9 @@ mod windows {
                         .contains(&q.to_ascii_lowercase())
                 });
                 if glob_match && query_match {
-                    scope.matches.push(serde_json::json!({"path": relative, "bytes": meta.len()}));
+                    scope
+                        .matches
+                        .push(serde_json::json!({"path": relative, "bytes": meta.len()}));
                 }
             } else {
                 if meta.len() > FILE_CAP {
@@ -1654,11 +1703,13 @@ mod windows {
                     req: &p.request,
                     matches: Vec::new(),
                     cancelled,
-                    deadline: Instant::now() + Duration::from_millis(p.request.timeout_ms.unwrap_or(5_000)),
+                    deadline: Instant::now()
+                        + Duration::from_millis(p.request.timeout_ms.unwrap_or(5_000)),
                     truncated: false,
                 };
                 walk(path, 0, &mut scope)?;
-                let mut out = Outcome::no_effect(serde_json::to_string(&scope.matches).map_err(failure)?);
+                let mut out =
+                    Outcome::no_effect(serde_json::to_string(&scope.matches).map_err(failure)?);
                 out.stdout_truncated = scope.truncated;
                 Ok(out)
             }
@@ -2471,6 +2522,24 @@ mod windows {
         registry: &WorkspaceRegistry,
         state: &TfOperationState,
     ) -> Result<TfOperationReceipt, String> {
+        execute_inner(token, registry, state, None)
+    }
+
+    pub(super) fn execute_for_app(
+        token: &str,
+        registry: &WorkspaceRegistry,
+        state: &TfOperationState,
+        app: &tauri::AppHandle,
+    ) -> Result<TfOperationReceipt, String> {
+        execute_inner(token, registry, state, Some(app))
+    }
+
+    fn execute_inner(
+        token: &str,
+        registry: &WorkspaceRegistry,
+        state: &TfOperationState,
+        app: Option<&tauri::AppHandle>,
+    ) -> Result<TfOperationReceipt, String> {
         let cancelled = Arc::new(AtomicBool::new(false));
         let pending = {
             // Atomic handoff matches TF1: cancel observes either pending or active.
@@ -2503,6 +2572,11 @@ mod windows {
             {
                 return Err("Operation selected workspace/path identity changed".into());
             }
+            if pending.request.operation.is_build()
+                && app.is_some() != pending.build_capture.is_some()
+            {
+                return Err("Native build execution owner mismatch".into());
+            }
             if cancelled.load(Ordering::Acquire) {
                 return Ok(receipt(
                     pending.clone(),
@@ -2516,6 +2590,12 @@ mod windows {
                 ));
             }
             let mutation_attempted = AtomicBool::new(false);
+            // A consumed native approval alone is not a durable observation.
+            // Admit the possible effect before the actual process can spawn.
+            let build_id = app
+                .zip(pending.build_capture.as_ref())
+                .map(|(app, capture)| native_build::begin(app, capture, &pending.request_id))
+                .transpose()?;
             let effect =
                 if pending.request.operation.is_repo() || pending.request.operation.is_build() {
                     process_effect(&pending, cancelled.clone())
@@ -2546,7 +2626,14 @@ mod windows {
                     ..Outcome::default()
                 },
             };
-            Ok(receipt(pending, out, started_at))
+            let capture = pending.build_capture.clone();
+            let receipt = receipt(pending, out, started_at);
+            if let (Some(app), Some(capture), Some(id)) =
+                (app, capture.as_ref(), build_id.as_deref())
+            {
+                native_build::finish(app, id, capture, &receipt)?;
+            }
+            Ok(receipt)
         })();
         state
             .active
@@ -2567,16 +2654,18 @@ pub(crate) use windows::{commit_native_browser_download, read_native_browser_upl
 #[tauri::command]
 pub fn tf_operation_prepare(
     request: TfOperationRequest,
+    build_scope: Option<BuildScope>,
+    app: tauri::AppHandle,
     registry: tauri::State<'_, WorkspaceRegistry>,
     state: tauri::State<'_, TfOperationState>,
 ) -> Result<TfOperationPrepared, String> {
     #[cfg(windows)]
     {
-        prepare(request, &registry, &state)
+        windows::prepare_for_app(request, &registry, &state, &app, build_scope)
     }
     #[cfg(not(windows))]
     {
-        let _ = (request, registry, state);
+        let _ = (request, build_scope, app, registry, state);
         Err("UNSUPPORTED: native TF operations require Windows".into())
     }
 }
@@ -2605,7 +2694,7 @@ pub async fn tf_operation_execute(
             use tauri::Manager;
             let registry = app.state::<WorkspaceRegistry>();
             let state = app.state::<TfOperationState>();
-            execute(&token, &registry, &state)
+            windows::execute_for_app(&token, &registry, &state, &app)
         })
         .await
         .map_err(|_| "Native operation worker unavailable".to_owned())?

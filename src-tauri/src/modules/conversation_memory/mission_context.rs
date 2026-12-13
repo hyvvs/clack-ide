@@ -253,8 +253,13 @@ pub(super) fn with_snapshot_locked<T>(
     let tasks = projection["tasks"]
         .as_array()
         .ok_or("mission_context_peer_ledger_invalid")?;
-    let (effects, unattributed) =
+    let (mut effects, mut unattributed) =
         super::custom_tools::execution::mission_effects_locked(app, meta, tasks)?;
+    if !review {
+        for effect in effects.iter_mut().chain(unattributed.iter_mut()) {
+            super::custom_tools::execution::native_build::compact_context(effect);
+        }
+    }
     projection["toolEffects"] = json!(effects);
     projection["unattributedToolEffects"] = json!(unattributed);
     Ok(use_snapshot(meta, projection, &transcript))
@@ -901,6 +906,161 @@ mod tests {
             "native-user-confirmed"
         );
         assert_eq!(revised["decisions"][2]["associationStatus"], "unresolved");
+    }
+
+    #[test]
+    fn native_build_exit_evidence_does_not_discharge_unknown_process_effects() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = crate::modules::workspace::WorkspaceRegistry::default();
+        registry.authorize(dir.path()).unwrap();
+        let canonical = std::fs::canonicalize(dir.path()).unwrap();
+        let root = crate::modules::fs::to_canon(&canonical);
+        let workspace_id = format!(
+            "local:{}",
+            if cfg!(windows) {
+                root.to_lowercase()
+            } else {
+                root.clone()
+            }
+        );
+        std::fs::write(dir.path().join("source.txt"), "source").unwrap();
+        let revision = crate::modules::shell::verification::snapshot(&canonical)
+            .revision
+            .unwrap();
+        let mut ended = meta();
+        ended["profile"] =
+            json!({"workspaceId":workspace_id,"workspaceRoot":root,"agentId":"coder"});
+        ended["run"]["workspaceId"] = json!(workspace_id);
+        ended["run"]["workspaceRoot"] = json!(root);
+        ended["run"]["agentId"] = json!("coder");
+        ended["run"]["state"] = json!("completed");
+        ended["run"]["endedAt"] = json!(30);
+        ended["run"]["budget"] = json!({"phase":"complete"});
+        let mut source = transcript();
+        source["messages"][0]["parts"][0]["text"] = json!(json!({
+            "clackAcceptance":2,"workspaceId":workspace_id,
+            "requirements":[{"id":"build","title":"Run typecheck","criteria":[
+                {"id":"check","condition":{"kind":"native-check","command":"tf_build_run:build_typecheck","expectedExitCode":0}}
+            ]}]
+        }).to_string());
+        let mut packet = project(
+            &ended,
+            &source,
+            &json!({"revision":0,"todos":[]}),
+            &json!({"revision":0,"tasks":[]}),
+            &[ended.clone()],
+        )
+        .unwrap();
+        let record = &packet["requirements"]["criteria"][0];
+        let criterion = &record["criteria"][0];
+        let binding = super::super::hash(&json!({
+            "requirementId":record["id"],"instructionId":record["instructionId"],
+            "instructionDigest":record["sourceDigest"],"admission":record["execution"],
+            "workspaceId":record["workspaceId"],"criterionId":criterion["id"],
+            "condition":criterion["condition"],"requiredTaskIds":criterion["requiredTaskIds"]
+        }))
+        .unwrap();
+        let effect = json!({
+            "id":"tf-build-receipt","attribution":"mission","sessionId":"chat","workspaceId":workspace_id,
+            "agentId":"coder","missionId":A,"executionGeneration":3,"runId":20,"test":false,
+            "kind":"native","tool":{"id":"tf.build.v1","version":1,"hash":super::super::digest(b"tf.build.v1")},
+            "state":"succeeded","effect":"unknown","approval":"a".repeat(64),"receiptDigest":"b".repeat(64),"createdAt":21,
+            "nativeBuild":{"command":"tf_build_run:build_typecheck","criterionBindings":[binding],
+                "beforeRevision":revision,"receipt":{"digest":"c".repeat(64),"startedAt":21,"endedAt":22,
+                    "terminal":"completed","exitCode":0,"processStarted":true,"effect":"Unknown","afterRevision":revision,
+                    "commandAdapter":"pinned_npm","executable":"C:/Program Files/nodejs/npm.cmd",
+                    "argv":["run","check-types","--ignore-scripts"],"stdoutDigest":"d".repeat(64),"stderrDigest":"e".repeat(64),
+                    "stdoutBytes":10,"stderrBytes":0,"stdoutTruncated":false,"stderrTruncated":false}}
+        });
+        packet["toolEffects"] = json!([effect.clone()]);
+        packet["unattributedToolEffects"] = json!([]);
+        let assess = |packet: &Value| {
+            super::super::mission_completion::assess_with_registry(
+                &ended,
+                packet,
+                &source,
+                Some(&registry),
+            )
+            .unwrap()
+        };
+        let review = assess(&packet);
+        assert_eq!(review["outcome"], "uncertain-external-outcome");
+        assert_eq!(
+            review["verification"]["criteria"][0]["state"],
+            "verified-complete"
+        );
+        assert_eq!(
+            review["verification"]["criteria"][0]["authority"],
+            "native-build-exit-observation"
+        );
+        for (field, value) in [
+            ("beforeRevision", json!("d".repeat(64))),
+            ("criterionBindings", json!(["e".repeat(64)])),
+        ] {
+            let mut altered = packet.clone();
+            altered["toolEffects"][0]["nativeBuild"][field] = value;
+            assert_ne!(
+                assess(&altered)["verification"]["criteria"][0]["state"],
+                "verified-complete"
+            );
+        }
+        for (field, value) in [
+            ("missionId", json!("foreign")),
+            ("sessionId", json!("foreign")),
+            ("workspaceId", json!("local:/foreign")),
+            ("executionGeneration", json!(99)),
+            ("approval", Value::Null),
+        ] {
+            let mut altered = packet.clone();
+            altered["toolEffects"][0][field] = value;
+            assert_ne!(
+                assess(&altered)["verification"]["criteria"][0]["state"],
+                "verified-complete"
+            );
+        }
+        let mut malformed = packet.clone();
+        malformed["toolEffects"][0]["nativeBuild"]["criterionBindings"] = json!([]);
+        assert!(super::super::mission_completion::assess_with_registry(
+            &ended,
+            &malformed,
+            &source,
+            Some(&registry)
+        )
+        .is_err());
+        let mut newer = effect.clone();
+        newer["id"] = json!("interrupted-newer");
+        newer["createdAt"] = json!(23);
+        newer["state"] = json!("interrupted");
+        newer["nativeBuild"]["receipt"] = Value::Null;
+        let mut interrupted = packet.clone();
+        interrupted["toolEffects"] = json!([effect.clone(), newer]);
+        assert_ne!(
+            assess(&interrupted)["verification"]["criteria"][0]["state"],
+            "verified-complete"
+        );
+        let mut failed = packet.clone();
+        failed["toolEffects"][0]["state"] = json!("failed");
+        failed["toolEffects"][0]["nativeBuild"]["receipt"]["terminal"] = json!("failed");
+        failed["toolEffects"][0]["nativeBuild"]["receipt"]["exitCode"] = json!(1);
+        let mismatch = assess(&failed);
+        assert_eq!(mismatch["verification"]["criteria"][0]["state"], "failed");
+        assert_eq!(mismatch["outcome"], "uncertain-external-outcome");
+        let mut context_effect = effect;
+        super::super::custom_tools::execution::native_build::compact_context(&mut context_effect);
+        assert!(context_effect["nativeBuild"]
+            .get("criterionBindings")
+            .is_none());
+        assert_eq!(context_effect["nativeBuild"]["boundCriterionCount"], 1);
+        assert_eq!(
+            context_effect["nativeBuild"]["sourceWitness"],
+            "matched-before-after"
+        );
+        assert_eq!(context_effect["receiptDigest"], "b".repeat(64));
+        std::fs::write(dir.path().join("source.txt"), "changed").unwrap();
+        assert_ne!(
+            assess(&packet)["verification"]["criteria"][0]["state"],
+            "verified-complete"
+        );
     }
 
     #[test]

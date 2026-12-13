@@ -3,7 +3,7 @@
 //! are observations, not proof of semantic fulfillment.
 use super::{
     digest, hash, mission, mission_criteria,
-    project::freshness::{completion_artifact, completion_artifacts},
+    project::freshness::{completion_artifact, completion_artifacts, completion_source_revision},
     valid_hash, Originals, Result,
 };
 use crate::modules::workspace::WorkspaceRegistry;
@@ -367,6 +367,28 @@ fn review_criteria(
             .and_then(|registry| completion_artifacts(registry, &originals, &paths).ok())
             .unwrap_or_default()
     };
+    let effects = array(projection, "toolEffects")?;
+    let current_source = if effects
+        .iter()
+        .any(|effect| effect.get("nativeBuild").is_some())
+        && records.iter().any(|record| {
+            record["state"] == "active"
+                && record["criteria"].as_array().is_some_and(|criteria| {
+                    criteria
+                        .iter()
+                        .any(|criterion| criterion["condition"]["kind"] == "native-check")
+                })
+        }) {
+        let originals = Originals {
+            meta: meta.clone(),
+            messages: array(transcript, "messages")?.clone(),
+            tasks: vec![],
+            session_ids: Default::default(),
+        };
+        registry.and_then(|registry| completion_source_revision(registry, &originals))
+    } else {
+        None
+    };
     let mut criteria = BTreeMap::new();
     let mut requirements = BTreeMap::new();
     let mut instructions = BTreeMap::new();
@@ -426,6 +448,38 @@ fn review_criteria(
                     }
                 } else {
                     State::Blocked
+                }
+            } else if condition["kind"] == "native-check" {
+                proof["command"] = condition["command"].clone();
+                proof["expectedExitCode"] = condition["expectedExitCode"].clone();
+                if record["workspaceId"].is_null() {
+                    // Historical declarations without an explicit workspace
+                    // remain unverified; never manufacture a source binding.
+                    State::Unverified
+                } else if workspace.is_null() || record["workspaceId"] != *workspace {
+                    State::Blocked
+                } else if let Some((code, observation)) =
+                    super::custom_tools::execution::native_build::review_criterion(
+                        meta,
+                        effects,
+                        record,
+                        criterion,
+                        current_source.as_deref(),
+                    )?
+                {
+                    for (key, value) in observation
+                        .as_object()
+                        .ok_or("native-build-proof-invalid")?
+                    {
+                        proof[key] = value.clone();
+                    }
+                    if condition["expectedExitCode"].as_i64() == Some(i64::from(code)) {
+                        State::Verified
+                    } else {
+                        State::Failed
+                    }
+                } else {
+                    State::Unverified
                 }
             } else {
                 State::Unverified
@@ -703,6 +757,12 @@ pub(super) fn assess_with_registry(
                     (
                         *state,
                         match state {
+                            State::Verified if criterion["condition"]["kind"] == "native-check" => {
+                                "native-source-bound-exit-matched"
+                            }
+                            State::Failed if criterion["condition"]["kind"] == "native-check" => {
+                                "native-source-bound-exit-mismatch"
+                            }
                             State::Verified => "authorized-artifact-condition-matched",
                             State::Failed => "authorized-artifact-condition-mismatch",
                             State::Blocked => "criterion-source-or-association-unavailable",

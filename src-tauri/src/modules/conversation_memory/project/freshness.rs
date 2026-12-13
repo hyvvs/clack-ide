@@ -471,28 +471,9 @@ pub(in crate::modules::conversation_memory) fn completion_artifacts(
     {
         return Err("completion_artifact_set_invalid".into());
     }
-    let profile = &originals.meta["profile"];
-    let run = &originals.meta["run"];
-    let workspace_id = profile["workspaceId"]
-        .as_str()
-        .filter(|id| id.starts_with("local:"))
-        .ok_or("completion_workspace_unbound")?;
-    let root = profile["workspaceRoot"]
-        .as_str()
-        .ok_or("completion_workspace_unbound")?;
-    if run["workspaceId"].as_str() != Some(workspace_id)
-        || run["workspaceRoot"].as_str() != Some(root)
-        || !run["peerTaskId"].is_null()
-        || (!run["checkoutRoot"].is_null() && run["checkoutRoot"].as_str() != Some(root))
-        || (!run["checkoutId"].is_null() && run["checkoutId"].as_str() != Some(workspace_id))
-    {
-        return Err("completion_workspace_mismatch".into());
-    }
-    let access = bind(registry, originals)?;
-    let mut batch = Batch::new(registry, Path::new(root))?;
-    if access.scope.checkout != access.scope.workspace
-        || identity("local", &to_canon(&batch.root)) != access.scope.workspace
-    {
+    let (access, root) = direct_completion_access(registry, originals)?;
+    let mut batch = Batch::new(registry, &root)?;
+    if batch.root != root {
         return Err("completion_workspace_mismatch".into());
     }
     let mut observations = BTreeMap::new();
@@ -514,8 +495,7 @@ pub(in crate::modules::conversation_memory) fn completion_artifacts(
             return Err("completion_artifact_changed".into());
         }
     }
-    if bind(registry, originals)? != access
-        || fs::canonicalize(root).ok().as_ref() != Some(&batch.root)
+    if direct_completion_access(registry, originals)? != (access, root)
         || !registry.is_authorized(&batch.root)
     {
         return Err("completion_workspace_changed".into());
@@ -539,6 +519,47 @@ pub(in crate::modules::conversation_memory) fn completion_artifacts(
         );
     }
     Ok(proof)
+}
+
+fn direct_completion_access(
+    registry: &WorkspaceRegistry,
+    originals: &Originals,
+) -> Result<(Access, PathBuf)> {
+    let profile = &originals.meta["profile"];
+    let run = &originals.meta["run"];
+    let workspace_id = profile["workspaceId"]
+        .as_str()
+        .filter(|id| id.starts_with("local:"))
+        .ok_or("completion_workspace_unbound")?;
+    let root = profile["workspaceRoot"]
+        .as_str()
+        .ok_or("completion_workspace_unbound")?;
+    if run["workspaceId"].as_str() != Some(workspace_id)
+        || run["workspaceRoot"].as_str() != Some(root)
+        || !run["peerTaskId"].is_null()
+        || (!run["checkoutRoot"].is_null() && run["checkoutRoot"].as_str() != Some(root))
+        || (!run["checkoutId"].is_null() && run["checkoutId"].as_str() != Some(workspace_id))
+    {
+        return Err("completion_workspace_mismatch".into());
+    }
+    let access = bind(registry, originals)?;
+    let canonical = fs::canonicalize(root).map_err(|_| "completion_workspace_mismatch")?;
+    if access.scope.checkout != access.scope.workspace
+        || identity("local", &to_canon(&canonical)) != access.scope.workspace
+        || !registry.is_authorized(&canonical)
+    {
+        return Err("completion_workspace_mismatch".into());
+    }
+    Ok((access, canonical))
+}
+
+pub(in crate::modules::conversation_memory) fn completion_source_revision(
+    registry: &WorkspaceRegistry,
+    originals: &Originals,
+) -> Option<String> {
+    let (access, root) = direct_completion_access(registry, originals).ok()?;
+    let revision = crate::modules::conversation_memory::custom_tools::execution::native_build::source_revision(registry, &root)?;
+    (direct_completion_access(registry, originals).ok()? == (access, root)).then_some(revision)
 }
 
 pub(in crate::modules::conversation_memory) fn checkpoint_observation(

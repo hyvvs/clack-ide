@@ -253,6 +253,13 @@ export function RunObligationEvidence({
         <div>
           Native completion snapshot: transcript {nativeReview.transcriptRevision}, requirements {nativeReview.requirementRevision}, peers {nativeReview.peerRevision}.
           {" "}This is a source-bound observation, not ongoing permission or verification of later changes.
+          {nativeReview.verification?.kind === "artifact-criteria-v2" &&
+            nativeReview.verification.criteria.filter(item => item.authority === "native-build-exit-observation").map(item => (
+              <div key={item.criterionId} className="break-words">
+                Native check {item.criterionId}: exit {item.observedExitCode}, expected {item.expectedExitCode}.
+                {" "}Matched bounded source snapshots do not establish confinement or reconcile external effects.
+              </div>
+            ))}
           {nativeReview.obligations.filter(row => row.state !== "verified-complete").slice(0, 8).map(row => (
             <div key={`${row.kind}:${row.id}`} className="break-words">
               {row.kind} {row.id}: {row.state.replace(/-/g, " ")} — {row.reason.replace(/-/g, " ")}

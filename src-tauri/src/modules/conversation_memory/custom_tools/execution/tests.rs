@@ -65,6 +65,7 @@ pub(super) fn record() -> Record {
         confinement: None,
         function: None,
         mcp: None,
+        native_build: None,
     }
 }
 

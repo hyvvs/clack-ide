@@ -83,6 +83,17 @@ export function buildTfOperationTools(ctx:ToolContext) {
           return noEffect("tf_operation_actor_or_workspace_missing");
         if(!validateTfOperationInput(name,input))
           return noEffect("tf_operation_input_invalid");
+        // Only runtime ownership, never model arguments, can bind a build to
+        // the native effect ledger. Native rechecks this scope after consent.
+        const runId=ctx.getRunId?.();
+        const missionId=ctx.getMissionId?.();
+        const executionGeneration=ctx.getExecutionGeneration?.();
+        const buildScope=name==="tf_build_run"?{
+          sessionId:session,runId,missionId,executionGeneration,
+        }:undefined;
+        if(buildScope && (typeof runId!=="number" || !Number.isSafeInteger(runId) ||
+          runId<=0 || (missionId===undefined)!==(executionGeneration===undefined)))
+          return noEffect("tf_build_execution_owner_missing");
         const signal=options?.abortSignal;
         if(signal?.aborted)return noEffect("tf_operation_cancelled_before_prepare");
         const request:Record<string,unknown>={...input,actor,
@@ -105,7 +116,9 @@ export function buildTfOperationTools(ctx:ToolContext) {
         }
         let prepared:NativePrepare;
         try {
-          prepared=await invoke<NativePrepare>("tf_operation_prepare",{request});
+          prepared=await invoke<NativePrepare>("tf_operation_prepare",{
+            request,...(buildScope?{buildScope}:{}),
+          });
         }catch{return uncertain("tf_operation_prepare_failed");}
         const cancel=()=>void invoke("tf_operation_cancel",{token:prepared.token})
           .catch(()=>undefined);

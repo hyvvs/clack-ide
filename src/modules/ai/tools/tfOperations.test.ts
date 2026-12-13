@@ -9,6 +9,8 @@ const call=vi.mocked(invoke);
 const context=(cwd="C:/repo/src"):ToolContext=>({
   getCwd:()=>cwd,getWorkspaceRoot:()=>"C:/repo",
   getSessionId:()=>"chat-a",getAgentId:()=>"builtin:coder",
+  getRunId:()=>10,getMissionId:()=>"11111111-1111-4111-8111-111111111111",
+  getExecutionGeneration:()=>3,
   readCache:new Map(),getTerminalContext:()=>null,
   isActiveTerminalPrivate:()=>false,injectIntoActivePty:()=>false,
   openPreview:()=>false,spawnAgent:()=>null,readAgentOutput:()=>null,
@@ -111,6 +113,18 @@ describe("TF2 native operation SDK bridge",()=>{
     expect(result).toMatchObject({ok:true,commandStatus:"pass",
       effectReceipt:{effectState:"Unknown",autoRetry:false,
         retry:"no_auto_retry"}});
+    expect(call).toHaveBeenCalledWith("tf_operation_prepare",{
+      request:{operation:"build_typecheck",timeoutMs:60_000,actor:"builtin:coder",
+        workspaceRoot:"C:/repo",cwd:"C:/repo"},
+      buildScope:{sessionId:"chat-a",runId:10,
+        missionId:"11111111-1111-4111-8111-111111111111",executionGeneration:3},
+    });
+  });
+  it("does not prepare a build without its active runtime owner",async()=>{
+    const result=await buildTfOperationTools({...context(),getRunId:()=>undefined})
+      .tf_build_run.execute?.({operation:"build_typecheck"},{toolCallId:"unowned"} as never);
+    expect(result).toMatchObject({ok:false,code:"tf_build_execution_owner_missing",effectState:"NoEffect"});
+    expect(call).not.toHaveBeenCalled();
   });
   it("repo reads pin native cwd to the repository root even when the terminal is nested",async()=>{
     call.mockImplementation(async(command)=>{

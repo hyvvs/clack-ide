@@ -13,13 +13,22 @@ type RequirementSource = {
 };
 type ArtifactCriterionProof = RequirementSource & {
   criterionId: string;
-  authority?: "native-workspace-observation";
+  authority?: "native-workspace-observation" | "native-build-exit-observation";
   kind: "artifact-exists" | "artifact-sha256" | "artifact-text-equals" | "native-check" | "human-review";
   state: CompletionObligationState;
   path?: string;
   expectedSha256?: string | null;
   observedSha256?: string;
   canonicalPathDigest?: string;
+  command?: string;
+  expectedExitCode?: number;
+  observedExitCode?: number;
+  sourceRevision?: string;
+  sourceQualification?: "bounded-local-source-tree-excluding-git-metadata";
+  execution?: TranscriptExecution;
+  effectId?: string;
+  effectReceiptDigest?: string;
+  processReceiptDigest?: string;
 };
 export type MissionCompletionReview = {
   sessionId: string;
@@ -54,6 +63,41 @@ const directWorkspace = (workspaceId: unknown, run: SessionRun) =>
   (run.checkoutId == null || run.checkoutId === workspaceId) &&
   (run.checkoutRoot == null || run.checkoutRoot === run.workspaceRoot) &&
   run.peerTaskId == null;
+
+const nativeBuildCommands = new Set(["build_typecheck", "build_frontend", "build_cargo_check", "build_cargo_test", "build_cargo_build"]
+  .map(command => `tf_build_run:${command}`));
+const exitCode = (value: unknown): value is number =>
+  typeof value === "number" && Number.isInteger(value) && value >= -2147483648 && value <= 2147483647;
+
+/** An exit observation may be verified while its external effect remains uncertain. */
+function validBuildObservations(report: MissionCompletionReview, run: SessionRun): boolean {
+  const proof = report.verification;
+  if (proof?.kind !== "artifact-criteria-v2") return true;
+  if (!Array.isArray(proof.criteria)) return false;
+  for (const item of proof.criteria) {
+    if (!item || typeof item !== "object") return false;
+    if (item.authority !== "native-build-exit-observation") {
+      if (item.kind === "native-check" && item.state === "verified-complete") return false;
+      continue;
+    }
+    if (report.outcome !== "uncertain-external-outcome" || !directWorkspace(proof.workspaceId, run) ||
+        item.kind !== "native-check" || !identity(item.criterionId) || !identity(item.requirementId) ||
+        typeof item.instructionId !== "string" || !item.instructionId.length || !digest(item.instructionDigest) ||
+        !executionWithin(item.admission, report.execution) || !executionWithin(item.execution, report.execution) ||
+        item.execution.executionGeneration < item.admission.executionGeneration ||
+        item.execution.missionRevision < item.admission.missionRevision ||
+        item.execution.startedAt < item.admission.startedAt ||
+        typeof item.command !== "string" || !nativeBuildCommands.has(item.command) ||
+        !exitCode(item.expectedExitCode) || !exitCode(item.observedExitCode) ||
+        item.state !== (item.expectedExitCode === item.observedExitCode ? "verified-complete" : "failed") ||
+        item.sourceQualification !== "bounded-local-source-tree-excluding-git-metadata" ||
+        !digest(item.sourceRevision) || !digest(item.effectReceiptDigest) || !digest(item.processReceiptDigest) ||
+        !identity(item.effectId) ||
+        !report.obligations.some(row => row.kind === "criterion" && row.id === item.criterionId && row.state === item.state) ||
+        !report.obligations.some(row => row.kind === "native-effect" && row.id === item.effectId && row.state === "uncertain-external-outcome")) return false;
+  }
+  return true;
+}
 
 /** Validate native receipt coverage, not the physical filesystem or its authority. */
 function verifiedCriteria(proof: Extract<NonNullable<MissionCompletionReview["verification"]>, { kind: "artifact-criteria-v2" }>,
@@ -201,6 +245,7 @@ export function completionReviewForRun(value: unknown, sessionId: string, run: S
         (typeof row.id !== "string" && typeof row.id !== "number") ||
         !states.has(row.state) || typeof row.reason !== "string")) return null;
   if (report.decisions !== undefined && !decisionReviews(report.decisions, sessionId, report.execution)) return null;
+  if (!validBuildObservations(report, run)) return null;
   if (report.outcome === "verified") {
     const proof = report.verification;
     if (!proof || report.obligations.some(row => row.state !== "verified-complete")) return null;
