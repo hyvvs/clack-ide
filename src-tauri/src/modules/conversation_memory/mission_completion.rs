@@ -396,6 +396,40 @@ pub(super) fn assess_with_registry(
         );
     }
     let tasks = array(projection, "tasks")?;
+    if let Some(records) = projection["requirements"].get("criteria") {
+        for record in records
+            .as_array()
+            .ok_or("mission_completion_invalid_criteria")?
+        {
+            if record["state"] == "superseded" {
+                continue;
+            }
+            if record["state"] != "active" {
+                return Err("mission_completion_invalid_criteria".into());
+            }
+            if record["materialization"] == "todo-unrecorded" {
+                push(
+                    "requirement",
+                    &record["id"],
+                    State::NotAttempted,
+                    "explicit-requirement-not-materialized",
+                );
+            }
+            for criterion in array(record, "criteria")? {
+                let (state, reason) = if criterion["taskAssociationStatus"] != "resolved" {
+                    (State::Blocked, "criterion-task-association-unresolved")
+                } else if criterion["condition"]["kind"] == "human-review" {
+                    (State::Unverified, "human-judgment-required")
+                } else {
+                    (
+                        State::Unverified,
+                        "independent-criterion-verification-required",
+                    )
+                };
+                push("criterion", &criterion["id"], state, reason);
+            }
+        }
+    }
     if let Some(decisions) = projection.get("decisions") {
         for decision in decisions
             .as_array()

@@ -28,6 +28,7 @@ pub mod fallback;
 mod mission;
 mod mission_completion;
 mod mission_context;
+mod mission_criteria;
 mod mission_decisions;
 pub mod peer_ledger;
 pub mod project;
@@ -1680,7 +1681,9 @@ pub async fn conversation_source_set(
                 let transcript = sources
                     .get(scope.session)
                     .ok_or("todo_admission_source_missing")?;
-                mission::reconstruction_instructions(current, &transcript["messages"])?;
+                let instructions = mission::reconstruction_instructions(current, &transcript["messages"])?;
+                let criteria = mission_criteria::reconstruct(current, &instructions)?;
+                mission_criteria::guard_todos(&criteria, &value)?;
             }
             return state
                 .todos

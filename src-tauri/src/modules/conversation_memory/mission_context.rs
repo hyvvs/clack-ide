@@ -374,6 +374,7 @@ fn project(
         .ok_or("mission_context_identity_missing")?;
     let instructions = mission::reconstruction_instructions(meta, &transcript["messages"])?;
     let mut decisions = super::mission_decisions::reconstruct(meta, &instructions)?;
+    let mut criteria = super::mission_criteria::reconstruct(meta, &instructions)?;
     todo_ledger::guard_admission_lineage(meta, todos)?;
     let tasks = peers["tasks"]
         .as_array()
@@ -509,13 +510,18 @@ fn project(
         })
         .collect();
     super::mission_decisions::associate(meta, todos, &task_refs, &mut decisions)?;
+    super::mission_criteria::associate(meta, &todos["todos"], &task_refs, &mut criteria)?;
+    let mut requirements = todos.clone();
+    if !criteria.is_empty() {
+        requirements["criteria"] = json!(criteria);
+    }
     let run = &meta["run"];
     Ok(
         json!({"sessionId": id, "mission": meta["mission"], "execution": {
         "missionId": run["missionId"], "missionRevision": run["missionRevision"],
         "executionGeneration": run["executionGeneration"], "startedAt": run["startedAt"]},
         "transcriptRevision": transcript["revision"], "instructions": instructions, "decisions": decisions,
-        "requirements": todos, "peerRevision": peers["revision"], "tasks": task_refs,
+        "requirements": requirements, "peerRevision": peers["revision"], "tasks": task_refs,
         "unattributedTaskIds": unknown}),
     )
 }
@@ -561,6 +567,36 @@ mod tests {
         assert_eq!(records[1]["state"], "active");
         assert_eq!(records[1]["instructionId"], "two");
         assert_eq!(records[1]["authority"], "admitted-user-role");
+    }
+
+    #[test]
+    fn explicit_criteria_are_retained_even_without_todos_and_cannot_be_weakened_by_todo_updates() {
+        let mut source = transcript();
+        source["messages"][0]["parts"][0]["text"] = json!(
+            r#"{"clackAcceptance":2,"requirements":[{"id":"deliver","title":"Deliver report","criteria":[{"id":"report","condition":{"kind":"artifact-exists","path":"report.txt"}}]}]}"#
+        );
+        source["messages"][2]["parts"][0]["text"] = json!(
+            r#"{"clackAcceptance":2,"requirements":[{"id":"review","title":"Review","criteria":[{"id":"review-manual","condition":{"kind":"human-review","description":"Review accuracy"}}]}]}"#
+        );
+        let peers = json!({"revision":0,"tasks":[]});
+        let empty = json!({"revision":0,"todos":[]});
+        let packet = project(&meta(), &source, &empty, &peers, &[meta()]).unwrap();
+        let criteria = packet["requirements"]["criteria"]
+            .as_array()
+            .expect("explicit criteria");
+        assert_eq!(criteria.len(), 2);
+        assert_eq!(criteria[0]["execution"]["executionGeneration"], 1);
+        assert_eq!(criteria[0]["instructionId"], "one");
+        assert_eq!(criteria[0]["materialization"], "todo-unrecorded");
+        assert_eq!(
+            criteria[1]["criteria"][0]["condition"]["kind"],
+            "human-review"
+        );
+        let weakened = json!({"revision":1,"todos":[{"id":"deliver","title":"Ignore report","status":"completed"}]});
+        assert!(project(&meta(), &source, &weakened, &peers, &[meta()]).is_err());
+        let substituted = json!({"revision":1,"todos":[{"id":"deliver","title":"Deliver report","status":"completed","superseded":true},
+            {"id":"fake","title":"Easier task","status":"completed","supersedesIds":["deliver"]}]});
+        assert!(project(&meta(), &source, &substituted, &peers, &[meta()]).is_err());
     }
 
     #[test]

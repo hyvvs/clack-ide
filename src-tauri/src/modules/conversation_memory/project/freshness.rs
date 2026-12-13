@@ -220,7 +220,7 @@ pub(crate) fn changed(app: &tauri::AppHandle, paths: &[String]) {
     }
 }
 
-fn safe_path(path: &str) -> bool {
+pub(in crate::modules::conversation_memory) fn safe_path(path: &str) -> bool {
     !path.is_empty()
         && path.len() <= 1024
         && !path.starts_with(['/', '\\'])

@@ -22,6 +22,44 @@ const snapshot = () => ({
 });
 
 describe("deterministic mission context", () => {
+  it("reconciles typed criteria with protected originals and rejects weakening or fabricated approval", () => {
+    const body = { clackAcceptance: 2, requirements: [{ id: "deliver", title: "Deliver", criteria: [
+      { id: "file", condition: { kind: "artifact-exists", path: "report.txt" } },
+      { id: "review", condition: { kind: "human-review", description: "Review accuracy" } },
+    ] }] };
+    const declaration: UIMessage = { id: "one", role: "user", parts: [{ type: "text", text: JSON.stringify(body) }] };
+    const source = snapshot();
+    source.instructions[0].original = declaration;
+    const record = { ...body.requirements[0], description: null, supersedesIds: [],
+      criteria: body.requirements[0].criteria.map(criterion => ({ ...criterion, requiredTaskIds: [], taskAssociationStatus: "resolved" })),
+      instructionId: "one", execution: { missionId: id, missionRevision: 1, executionGeneration: 1, startedAt: 10 },
+      workspaceId: null, sourceDigest: "a".repeat(64), authority: "admitted-user-role", acceptance: "not-attested",
+      state: "active", materialization: "todo-unrecorded" };
+    const linked = { ...source, requirements: { ...source.requirements, criteria: [record] } };
+    const messages = [declaration, originals[1]];
+    const packet = compileMissionContext(linked, session, messages);
+    expect(packet).toContain('"kind":"human-review"');
+    expect(packet).toContain('"materialization":"todo-unrecorded"');
+    expect(packet).not.toContain("Review accuracy");
+    for (const invalid of [
+      { ...record, acceptance: "user-approved" },
+      { ...record, state: "superseded" },
+      { ...record, criteria: record.criteria.slice(0, 1) },
+      { ...record, materialization: "todo-recorded" },
+    ]) expect(() => compileMissionContext({ ...linked, requirements: { ...linked.requirements, criteria: [invalid] } }, session, messages)).toThrow(/criteri/i);
+    expect(() => compileMissionContext({ ...linked, requirements: { ...linked.requirements, todos: [
+      { id: "deliver", title: "Weakened", description: "", status: "completed" },
+    ] } }, session, messages)).toThrow(/criteri/i);
+  });
+  it("does not allow a native packet to omit explicitly admitted criteria", () => {
+    const source = snapshot();
+    const declaration: UIMessage = { id: "one", role: "user", parts: [{ type: "text", text: JSON.stringify({
+      clackAcceptance: 2, requirements: [{ id: "deliver", title: "Deliver", criteria: [{ id: "file",
+        condition: { kind: "artifact-exists", path: "report.txt" } }] }],
+    }) }] };
+    source.instructions[0].original = declaration;
+    expect(() => compileMissionContext(source, session, [declaration, originals[1]])).toThrow(/criteri/i);
+  });
   it("rejects a native snapshot that omits an explicitly declared decision", () => {
     const source = snapshot();
     const decision: UIMessage = { id: "one", role: "user", parts: [{ type: "text", text: JSON.stringify({ clackDecision: 1, id: "storage", content: "Use existing ledger" }) }] };

@@ -511,6 +511,7 @@ impl SessionFile {
             // recovery and later observations cannot publish a separate claim.
             let instructions = mission::reconstruction_instructions(meta, messages)?;
             super::mission_decisions::reconstruct(meta, &instructions)?;
+            super::mission_criteria::guard_admission(meta, &instructions)?;
             candidate.insert(
                 format!("transcript-revision:{}", source.session_id),
                 revision.into(),
@@ -648,6 +649,33 @@ mod tests {
             SessionFile::default().get(&path, "sessions").unwrap(),
             Some(base)
         );
+    }
+
+    #[test]
+    fn explicit_criterion_admission_rejects_duplicate_ids_and_unsafe_paths() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sessions.json");
+        let store = SessionFile::default();
+        let base = json!([{"id":"a"}]);
+        store
+            .compare_sessions(&path, &json!([]), base.clone())
+            .unwrap();
+        for text in [
+            r#"{"clackAcceptance":2,"requirements":[{"id":"deliver","title":"Deliver","criteria":[{"id":"same","condition":{"kind":"artifact-exists","path":"a.txt"}},{"id":"same","condition":{"kind":"artifact-exists","path":"b.txt"}}]}]}"#,
+            r#"{"clackAcceptance":2,"requirements":[{"id":"deliver","title":"Deliver","criteria":[{"id":"one","condition":{"kind":"artifact-exists","path":"../outside"}}]}]}"#,
+        ] {
+            let source = instruction("new", text);
+            assert!(store
+                .admit_session(&path, &base, bound_mission(10, "new"), &source)
+                .is_err());
+            assert_eq!(
+                SessionFile::default()
+                    .get(&path, "sessions")
+                    .unwrap()
+                    .as_ref(),
+                Some(&base)
+            );
+        }
     }
 
     #[test]
