@@ -19,8 +19,17 @@ pub(super) fn read(app: &tauri::AppHandle) -> Result<Value> {
     app.state::<MemoryState>().peers.revisioned(&path(app)?)
 }
 
-pub(super) fn verify_durable(app: &tauri::AppHandle) -> Result<()> {
-    app.state::<MemoryState>().peers.verify_durable(&path(app)?)
+fn mission_snapshot(
+    store: &super::session_file::SessionFile,
+    path: &std::path::Path,
+) -> Result<Value> {
+    let snapshot = store.revisioned(path)?;
+    store.verify_durable(path)?;
+    Ok(snapshot)
+}
+
+pub(super) fn read_for_mission(app: &tauri::AppHandle) -> Result<Value> {
+    mission_snapshot(&app.state::<MemoryState>().peers, &path(app)?)
 }
 
 // Existing tasks retain their origin even after the source run finishes or is
@@ -584,6 +593,28 @@ fn guard_target_provenance(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn active_peer_snapshot_rejects_substituted_durable_source() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("peers.json");
+        let store = super::super::session_file::SessionFile::default();
+        store
+            .compare_tasks(&path, 0, serde_json::json!([{"id":"retained"}]))
+            .unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let acknowledged = super::mission_snapshot(&store, &path).unwrap();
+        let substituted = br#"{"revision":1,"tasks":[]}"#;
+        std::fs::write(&path, substituted).unwrap();
+        assert!(super::mission_snapshot(&store, &path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), substituted);
+        assert_eq!(store.revisioned(&path).unwrap(), acknowledged);
+        std::fs::write(&path, original).unwrap();
+        assert_eq!(
+            super::mission_snapshot(&store, &path).unwrap(),
+            acknowledged
+        );
+    }
+
     use super::*;
     use serde_json::json;
 

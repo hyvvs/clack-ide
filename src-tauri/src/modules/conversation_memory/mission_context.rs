@@ -1,11 +1,12 @@
 //! Deterministic read projection of the existing native mission sources.
 //! No new persisted state and no inference-authored claims.
 use super::{
-    mission, peer_ledger, reconcile_session_startup, session_path, todo_ledger,
-    validate_session_entries, MemoryState, Result,
+    mission, peer_ledger, reconcile_session_startup, session_file::SessionFile, session_path,
+    todo_ledger, validate_session_entries, MemoryState, Result,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use tauri::Manager;
 
 /// An observational snapshot for restoring an omitted protected original.
@@ -101,6 +102,23 @@ fn read_with<T>(
     )?
 }
 
+fn root_transcript(store: &SessionFile, path: &Path, id: &str, review: bool) -> Result<Value> {
+    store
+        .verified_transcripts(path, &BTreeSet::from([id]))
+        .and_then(|mut sources| {
+            sources
+                .remove(id)
+                .ok_or_else(|| "mission_context_source_not_durable".into())
+        })
+        .map_err(|error| {
+            if review {
+                format!("mission_completion_root_not_durable: {error}")
+            } else {
+                error
+            }
+        })
+}
+
 /// Metadata and the listed session owners are already held. The callback runs
 /// before releasing the selected target owners and native tool gate, allowing
 /// a terminal metadata CAS to consume the same acknowledged snapshot.
@@ -134,16 +152,7 @@ pub(super) fn with_snapshot_locked<T>(
     if manifest.is_some_and(|manifest| manifest.deleted) {
         return Err("memory_session_deleted".into());
     }
-    let transcript = if review {
-        state
-            .sessions
-            .verified_transcripts(&path, &BTreeSet::from([id]))
-            .map_err(|error| format!("mission_completion_root_not_durable: {error}"))?
-            .remove(id)
-            .ok_or("mission_completion_root_not_durable")?
-    } else {
-        state.sessions.transcript(&path, id)?
-    };
+    let transcript = root_transcript(&state.sessions, &path, id, review)?;
     let todos = state.todos.get(
         &path.with_file_name("terax-ai-todos.json"),
         &todo_ledger::Scope {
@@ -154,10 +163,7 @@ pub(super) fn with_snapshot_locked<T>(
     let todos = serde_json::to_value(todos).map_err(|e| e.to_string())?;
     // Both Todo and PeerTask CAS take metadata before their owner locks.
     // These sources cannot change while this read projection is assembled.
-    let peers = peer_ledger::read(app)?;
-    if review {
-        peer_ledger::verify_durable(app)?;
-    }
+    let peers = peer_ledger::read_for_mission(app)?;
     let mut projection = project(meta, &transcript, &todos, &peers, sessions)?;
     // Metadata serializes multi-owner operations. Hold only selected
     // target transcript owners and the existing T2 gate, deduplicating
@@ -227,7 +233,6 @@ pub(super) fn with_snapshot_locked<T>(
     let mut verified = if evidence_targets.is_empty() {
         BTreeMap::new()
     } else {
-        peer_ledger::verify_durable(app)?;
         state
             .sessions
             .verified_transcripts(&path, &evidence_targets)?
@@ -250,9 +255,6 @@ pub(super) fn with_snapshot_locked<T>(
         .ok_or("mission_context_peer_ledger_invalid")?;
     let (effects, unattributed) =
         super::custom_tools::execution::mission_effects_locked(app, meta, tasks)?;
-    if review {
-        super::custom_tools::execution::verify_durable_locked(app)?;
-    }
     projection["toolEffects"] = json!(effects);
     projection["unattributedToolEffects"] = json!(unattributed);
     Ok(use_snapshot(meta, projection, &transcript))
@@ -518,6 +520,31 @@ mod tests {
         json!({"revision":8,"messages":[{"id":"one","role":"user","parts":[{"type":"text","text":"Keep first requirement"}]},
             {"id":"old","role":"assistant"},{"id":"two","role":"user","parts":[{"type":"text","text":"Add second requirement"}]}]})
     }
+    #[test]
+    fn active_root_snapshot_rejects_substituted_durable_source() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sessions.json");
+        let mut disk = json!({"sessions":[meta()],"messages:chat":transcript()["messages"],"transcript-revision:chat":8});
+        let original = serde_json::to_vec(&disk).unwrap();
+        std::fs::write(&path, &original).unwrap();
+        let store = SessionFile::default();
+        let acknowledged = root_transcript(&store, &path, "chat", false).unwrap();
+        disk["messages:chat"][0]["parts"][0]["text"] = json!("Substituted original");
+        let substituted = serde_json::to_vec(&disk).unwrap();
+        std::fs::write(&path, &substituted).unwrap();
+        assert!(root_transcript(&store, &path, "chat", false).is_err());
+        assert!(root_transcript(&store, &path, "chat", true)
+            .unwrap_err()
+            .starts_with("mission_completion_root_not_durable"));
+        assert_eq!(std::fs::read(&path).unwrap(), substituted);
+        assert_eq!(store.transcript(&path, "chat").unwrap(), acknowledged);
+        std::fs::write(&path, original).unwrap();
+        assert_eq!(
+            root_transcript(&store, &path, "chat", false).unwrap(),
+            acknowledged
+        );
+    }
+
     #[test]
     fn terminal_review_reopens_native_source_and_does_not_certify_an_edited_response() {
         use super::super::{mission_completion, session_file::SessionFile};

@@ -502,6 +502,9 @@ fn read_ledger(store: &session_file::SessionFile, path: &Path) -> Result<Ledger>
         }
     }
     if recover(&mut ledger, &MEMORY_EPOCH) {
+        // Recovery can publish an interrupted receipt. Do not let a cached
+        // predecessor overwrite a substituted or unreadable durable ledger.
+        store.verify_durable(path)?;
         write_ledger(store, path, &ledger)?;
     }
     Ok(ledger)
@@ -516,15 +519,18 @@ pub(in crate::modules::conversation_memory) fn mission_effects_locked(
     tasks: &[Value],
 ) -> Result<(Vec<Value>, Vec<Value>)> {
     let state = app.state::<MemoryState>();
-    project_mission_effects(&read_ledger(&state.custom_tools, &path(app)?)?, meta, tasks)
+    mission_effects_from_store(&state.custom_tools, &path(app)?, meta, tasks)
 }
 
-pub(in crate::modules::conversation_memory) fn verify_durable_locked(
-    app: &tauri::AppHandle,
-) -> Result<()> {
-    app.state::<MemoryState>()
-        .custom_tools
-        .verify_durable(&path(app)?)
+fn mission_effects_from_store(
+    store: &session_file::SessionFile,
+    path: &Path,
+    meta: &Value,
+    tasks: &[Value],
+) -> Result<(Vec<Value>, Vec<Value>)> {
+    let ledger = read_ledger(store, path)?;
+    store.verify_durable(path)?;
+    project_mission_effects(&ledger, meta, tasks)
 }
 
 #[cfg(test)]
@@ -534,9 +540,7 @@ pub(in crate::modules::conversation_memory) fn reopen_mission_effects(
     tasks: &[Value],
 ) -> Result<(Vec<Value>, Vec<Value>)> {
     let store = session_file::SessionFile::default();
-    let ledger = read_ledger(&store, path)?;
-    store.verify_durable(path)?;
-    project_mission_effects(&ledger, meta, tasks)
+    mission_effects_from_store(&store, path, meta, tasks)
 }
 
 fn project_mission_effects(

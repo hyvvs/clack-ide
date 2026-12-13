@@ -67,6 +67,55 @@ pub(super) fn record() -> Record {
         mcp: None,
     }
 }
+
+#[test]
+fn mission_effect_recovery_rejects_substituted_durable_source() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("tools.json");
+    let store = session_file::SessionFile::default();
+    let mut previous = record();
+    previous.epoch = "old-process".into();
+    let original = json!({"version":1,"records":[previous]});
+    store
+        .set(&path, "executions", Some(original.clone()))
+        .unwrap();
+    let original_bytes = std::fs::read(&path).unwrap();
+    let mut added = record();
+    added.id = "another-effect".into();
+    let replacement = json!({"executions":{"version":1,"records":[previous,added]}});
+    let replacement_bytes = serde_json::to_vec(&replacement).unwrap();
+    std::fs::write(&path, &replacement_bytes).unwrap();
+    let meta = json!({"id":"chat","mission":{"id":"11111111-1111-4111-8111-111111111111","runStarts":[1]}});
+    // The review path formerly recovered the stale cached ledger before
+    // checking it, silently overwriting the changed disk source.
+    assert!(mission_effects_from_store(&store, &path, &meta, &[]).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), replacement_bytes);
+    assert!(read_ledger(&store, &path).is_err());
+    assert_eq!(store.get(&path, "executions").unwrap(), Some(original));
+    std::fs::write(&path, original_bytes).unwrap();
+    let (_, unattributed) = mission_effects_from_store(&store, &path, &meta, &[]).unwrap();
+    assert_eq!(unattributed[0]["state"], "interrupted");
+    assert_eq!(unattributed[0]["effect"], "unknown");
+    assert_eq!(
+        unattributed,
+        mission_effects_from_store(&session_file::SessionFile::default(), &path, &meta, &[])
+            .unwrap()
+            .1
+    );
+    // Once recovery is settled, an active snapshot still cannot return a
+    // stale cached effect merely because no further recovery write is needed.
+    let recovered_bytes = std::fs::read(&path).unwrap();
+    std::fs::write(&path, &replacement_bytes).unwrap();
+    assert!(mission_effects_from_store(&store, &path, &meta, &[]).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), replacement_bytes);
+    std::fs::write(&path, recovered_bytes).unwrap();
+    assert_eq!(
+        unattributed,
+        mission_effects_from_store(&store, &path, &meta, &[])
+            .unwrap()
+            .1
+    );
+}
 #[test]
 fn canonical_request_and_approval_cannot_cross_execution_generation() {
     let mission_id = "11111111-1111-4111-8111-111111111111";
@@ -252,8 +301,14 @@ fn mcp_restart_interrupted_effects_are_unknown_and_never_replayed() {
     ));
     assert_eq!(interrupted.mcp, captured.mcp);
     assert!(!consume(&mut interrupted.clone(), interrupted, "replay".into()).unwrap());
+    // The pre-restart cache cannot overwrite the acknowledged recovery
+    // performed by the replacement store. Reopen to inspect it instead.
+    assert!(read_ledger(&store, &path).is_err());
     assert_eq!(
-        read_ledger(&store, &path).unwrap().records[0].state,
+        read_ledger(&session_file::SessionFile::default(), &path)
+            .unwrap()
+            .records[0]
+            .state,
         "interrupted"
     );
 }
