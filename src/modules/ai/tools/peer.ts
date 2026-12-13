@@ -117,13 +117,13 @@ export function buildPeerTaskTools(ctx: ToolContext) {
       },
     }),
     request_peer_task: tool({
-      description: `Assign a bounded same-workspace task to another persistent Clack conversation for review, a focused question or delegated work using its own agent/model. Task and result appear in both chats; starting another provider run may require user approval. For quick read-only investigation, use a subagent instead.
+      description: `Delegate/review/question another persistent same-workspace chat using its agent/model. Both chats see task/result; provider start may need approval. Prefer subagents for quick read-only work.
 
-Available target conversations:
-${targets.length > 0 ? targets.join("\n") : "- No eligible peer conversations are currently configured."}
+Targets:
+${targets.length > 0 ? targets.join("\n") : "- None eligible."}
 
-Tasks in this collaboration that may be used as prerequisites:
-${dependencyCandidates.length > 0 ? dependencyCandidates.join("\n") : "- No dependency candidates are available. Create a normal peer task without dependencies."}`,
+Prerequisites:
+${dependencyCandidates.length > 0 ? dependencyCandidates.join("\n") : "- None."}`,
       inputSchema: z.object({
         targetSessionId: z.string().describe("Exact target conversation ID."),
         followUpTo: z
@@ -131,21 +131,21 @@ ${dependencyCandidates.length > 0 ? dependencyCandidates.join("\n") : "- No depe
           .min(1)
           .optional()
           .describe(
-            "Completed owned/performed task ID; review its immutable result or delegate corrections. Adds a prerequisite edge within graph limits; never transfers private transcripts.",
+            "Completed owned/performed task ID; immutable review/correction prerequisite within graph limits. No private transcripts.",
           ),
         kind: z.enum(["delegate", "review", "question"]),
         executionMode: z
           .enum(["read-only", "shared-write", "isolated-worktree"])
           .default("read-only")
           .describe(
-            "Read-only blocks mutations; shared-write serializes checkout writes; isolated-worktree requires clean local Git and returns a reviewable patch.",
+            "Read-only: no mutations. Shared-write: serialized checkout writes. Isolated-worktree: clean local Git, reviewable patch.",
           ),
         prompt: z
           .string()
           .min(1)
           .max(12_000)
           .describe(
-            "Self-contained bounded task; no secrets or hidden reasoning.",
+            "Self-contained bounded task; no secrets/hidden reasoning.",
           ),
         artifactRefs: z
           .array(
@@ -157,15 +157,17 @@ ${dependencyCandidates.length > 0 ? dependencyCandidates.join("\n") : "- No depe
           .max(8)
           .optional()
           .describe(
-            "Workspace file/diff paths; contents snapshotted at task creation.",
+            "Workspace file/diff paths; snapshot bytes at admission.",
           ),
         dependsOn: z
           .array(z.string().min(1))
           .max(PEER_TASK_MAX_DEPENDENCIES)
           .optional()
           .describe(
-            "Peer task prerequisites; wait for all to succeed, block on failure or cancellation.",
+            "Wait for all task IDs to succeed; failure/cancellation blocks.",
           ),
+        requirementIds: z.array(z.string().min(1).max(128)).min(1).max(16).optional()
+          .describe("Accepted Todo IDs in source mission; immutable links, not proof."),
       }),
       execute: async ({
         targetSessionId,
@@ -174,6 +176,7 @@ ${dependencyCandidates.length > 0 ? dependencyCandidates.join("\n") : "- No depe
         prompt,
         artifactRefs,
         dependsOn,
+        requirementIds,
         followUpTo,
       }) => {
         const currentSessionId = ctx.getSessionId();
@@ -191,6 +194,7 @@ ${dependencyCandidates.length > 0 ? dependencyCandidates.join("\n") : "- No depe
           prompt,
           artifactRefs,
           dependsOn,
+          requirementIds,
           followUpTo,
           awaitCompletion: false,
         });

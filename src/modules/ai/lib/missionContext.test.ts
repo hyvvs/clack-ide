@@ -116,4 +116,20 @@ describe("deterministic mission context", () => {
     source.tasks[0].resultSource = "historical-unattested";
     expect(() => compileMissionContext(source, session, originals, true)).toThrow(/invalid/);
   });
+  it("rejects task links outside the requesting mission's durable requirements", () => {
+    const source = snapshot();
+    const task = { ...source.tasks[0], sourceSessionId: session.id, sourceExecution: source.execution, requirementIds: ["foreign"] };
+    expect(() => compileMissionContext({ ...source, tasks: [task] }, session, originals)).toThrow(/requirement/);
+    expect(() => compileMissionContext({ ...source, tasks: [{ ...task, requirementIds: ["retained", "retained"] }] }, session, originals)).toThrow(/requirement/);
+    const admission = { execution: { missionId: id, missionRevision: 1, executionGeneration: 1, startedAt: 10 }, instructionId: "one" };
+    const linked = { ...source, requirements: { ...source.requirements, admissions: { retained: admission } },
+      tasks: [{ ...task, requirementIds: ["retained"] }] };
+    const packet = compileMissionContext(linked, session, originals);
+    expect(packet).toContain('"requirementIds":["retained"]');
+    expect(compileMissionContext(JSON.parse(JSON.stringify(linked)), session, originals)).toBe(packet);
+    expect(() => compileMissionContext({ ...linked, tasks: [{ ...linked.tasks[0], sourceSessionId: "worker" }] }, session, originals)).toThrow(/requirement/);
+    expect(() => compileMissionContext({ ...linked, tasks: [{ ...linked.tasks[0], sourceExecution: { ...admission.execution, executionGeneration: 3 } }] }, session, originals)).toThrow(/requirement/);
+    expect(() => compileMissionContext({ ...linked, requirements: { ...linked.requirements, admissions: { retained: { execution: source.execution, instructionId: "two" } } },
+      tasks: [{ ...linked.tasks[0], sourceExecution: admission.execution }] }, session, originals)).toThrow(/requirement/);
+  });
 });

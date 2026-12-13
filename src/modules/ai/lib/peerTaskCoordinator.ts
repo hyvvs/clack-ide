@@ -3,6 +3,8 @@ import type { AttachmentRecord } from "./attachments";
 import type { AttachmentMessageReference } from "./attachmentMessages";
 import { awaitSessionWrites, transcriptExecution, workspaceEnvironmentFromId, type SessionMeta, type SessionRun } from "./sessions";
 import { sameExecution } from "./missionIdentity";
+import { validRequirementIds } from "./todos";
+import { flushTodoPersistence } from "../store/todoStore";
 import { workspacePathsEqual } from "@/modules/workspace";
 import { normalizeAiError } from "./errors";
 import {
@@ -77,6 +79,7 @@ export type PeerTaskRequest = {
   attachmentReferences?: AttachmentMessageReference[];
   executionMode?: PeerTaskExecutionMode;
   dependsOn?: string[];
+  requirementIds?: string[];
   awaitCompletion?: boolean;
   followUpTo?: string;
   retryOfTaskId?: string;
@@ -114,6 +117,9 @@ export async function requestPeerTask(
     return { ok: false, code: "peer_request_stale", message: "The source run belongs to another renderer." };
   }
   const sourceExecution = transcriptExecution(sourceRun);
+  if (request.requirementIds !== undefined && (!sourceExecution || !validRequirementIds(request.requirementIds) || request.retryOfTaskId))
+    return { ok: false, code: "peer_requirement_links_invalid", message: "Requirement links need unique accepted Todo IDs in the active mission. Retries inherit their original same-mission links." };
+  const requestedRequirementIds = request.requirementIds ? [...request.requirementIds].sort() : undefined;
   const sourceParentTaskId = sourceExecution ? sourceRun?.peerTaskId ?? null : undefined;
   const capturedSourceRun = sourceRunIdentity(source);
   const capturedProfiles = JSON.stringify([source.profile, target.profile]);
@@ -161,15 +167,23 @@ export async function requestPeerTask(
       message: error instanceof Error ? error.message : String(error),
     };
   }
+  // A retry outside its original mission retains workflow ancestry but does
+  // not inherit requirement attribution into a different Todo namespace.
+  const linkedRequirements = retry
+    ? (sourceExecution && retry.sourceExecution?.missionId === sourceExecution.missionId ? retry.requirementIds : undefined)
+    : requestedRequirementIds;
+  const requirementIds = linkedRequirements ? [...linkedRequirements] : undefined;
   const fingerprint = peerTaskFingerprint({
     ...request,
     prompt: request.prompt.trim(),
     artifactRefs: artifacts,
     dependsOn,
+    requirementIds,
   });
   if (sourceExecution) {
     try {
       await awaitSessionWrites(source.id);
+      if (requirementIds) await flushTodoPersistence();
     } catch {
       return { ok: false, code: "peer_task_persistence_failed", message: "The source execution was not durably acknowledged." };
     }
@@ -211,6 +225,7 @@ export async function requestPeerTask(
     sourceSessionId: source.id,
     ...(sourceExecution ? { sourceExecution } : {}),
     ...(sourceParentTaskId !== undefined ? { sourceParentTaskId } : {}),
+    ...(requirementIds ? { requirementIds } : {}),
     targetSessionId: target.id,
     sourceAgentId: sourceRun?.agentId ?? source.profile?.agentId ?? "",
     sourceModelId: sourceRun?.modelId ?? source.profile?.modelId ?? "",

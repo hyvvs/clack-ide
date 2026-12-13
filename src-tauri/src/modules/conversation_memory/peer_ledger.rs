@@ -90,6 +90,7 @@ fn guard_source_provenance(sessions: &[Value], old: &[Value], next: &[Value]) ->
         }
     }
     for (id, task) in retained {
+        requirement_ids(task)?;
         let binding = task.get("sourceExecution");
         let execution = binding
             .map(|value| {
@@ -103,6 +104,9 @@ fn guard_source_provenance(sessions: &[Value], old: &[Value], next: &[Value]) ->
             }
             if previous.get("sourceParentTaskId") != task.get("sourceParentTaskId") {
                 return Err("peer_source_parent_changed".into());
+            }
+            if previous.get("requirementIds") != task.get("requirementIds") {
+                return Err("peer_requirement_links_changed".into());
             }
             continue;
         }
@@ -163,6 +167,117 @@ fn guard_source_provenance(sessions: &[Value], old: &[Value], next: &[Value]) ->
         } else if execution.is_some() || task.get("sourceParentTaskId").is_some() {
             return Err("peer_source_execution_stale".into());
         }
+    }
+    Ok(())
+}
+
+/// IDs are scoped by the task's exact source session and mission execution.
+/// Absence is undeclared historical attribution, not proof of no obligation.
+pub(super) fn requirement_ids(task: &Value) -> Result<Vec<&str>> {
+    let Some(value) = task.get("requirementIds") else {
+        return Ok(vec![]);
+    };
+    let items = value.as_array().ok_or("peer_requirement_links_invalid")?;
+    if items.is_empty() || items.len() > 16 || task["sourceExecution"].is_null() {
+        return Err("peer_requirement_links_invalid".into());
+    }
+    let mut seen = BTreeSet::new();
+    items
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .filter(|id| {
+                    !id.trim().is_empty() && id.encode_utf16().count() <= 128 && seen.insert(*id)
+                })
+                .ok_or_else(|| "peer_requirement_links_invalid".into())
+        })
+        .collect()
+}
+
+/// A link must identify a requirement already admitted in this exact mission.
+/// A later revision cannot retroactively establish a task's original intent.
+/// Supersession preserves historical links, but new unrelated work cannot
+/// declare a retired requirement as its current obligation.
+pub(super) fn guard_requirement_links(
+    source: &Value,
+    task: &Value,
+    requirements: &Value,
+    allow_superseded: bool,
+) -> Result<()> {
+    let ids = requirement_ids(task)?;
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let execution = &task["sourceExecution"];
+    if task["sourceSessionId"] != source["id"]
+        || !mission::accepts_execution(source, execution)?
+        || mission::retained_execution_instruction(source, execution)?.is_none()
+    {
+        return Err("peer_requirement_scope_invalid".into());
+    }
+    super::todo_ledger::guard_admission_lineage(source, requirements)?;
+    let todos = requirements["todos"]
+        .as_array()
+        .ok_or("peer_requirement_links_invalid")?;
+    let generation = execution["executionGeneration"]
+        .as_u64()
+        .ok_or("peer_requirement_scope_invalid")?;
+    for id in ids {
+        let todo = todos
+            .iter()
+            .find(|todo| todo["id"] == id)
+            .ok_or("peer_requirement_missing")?;
+        if !allow_superseded && todo["superseded"] == true {
+            return Err("peer_requirement_superseded".into());
+        }
+        let admission = &requirements["admissions"][id];
+        if admission["instructionId"].as_str().is_none()
+            || admission["execution"]["executionGeneration"]
+                .as_u64()
+                .is_none_or(|first| first > generation)
+        {
+            return Err("peer_requirement_admission_unavailable".into());
+        }
+    }
+    Ok(())
+}
+
+fn guard_requirement_admissions(
+    sessions: &[Value],
+    prior: &[Value],
+    next: &[Value],
+    mut requirements: impl FnMut(&Value) -> Result<Value>,
+) -> Result<()> {
+    for task in next {
+        if prior.iter().any(|old| old["id"] == task["id"]) {
+            continue;
+        }
+        let ids = requirement_ids(task)?;
+        let predecessor = task["retryOfTaskId"]
+            .as_str()
+            .and_then(|id| prior.iter().find(|old| old["id"] == id));
+        let same_mission_retry = predecessor.is_some_and(|old| {
+            old["sourceSessionId"] == task["sourceSessionId"]
+                && task["sourceExecution"]["missionId"].is_string()
+                && old["sourceExecution"]["missionId"] == task["sourceExecution"]["missionId"]
+        });
+        if task.get("retryOfTaskId").is_some() {
+            let expected = predecessor
+                .filter(|_| same_mission_retry)
+                .and_then(|old| old.get("requirementIds"));
+            if task.get("requirementIds") != expected {
+                return Err("peer_retry_requirement_links_changed".into());
+            }
+        }
+        if ids.is_empty() {
+            continue;
+        }
+        let source = sessions
+            .iter()
+            .find(|entry| entry["id"] == task["sourceSessionId"])
+            .ok_or("peer_requirement_scope_invalid")?;
+        guard_requirement_links(source, task, &requirements(source)?, same_mission_retry)?;
     }
     Ok(())
 }
@@ -1023,6 +1138,121 @@ mod tests {
     }
 
     #[test]
+    fn requirement_links_cannot_be_rewritten_after_peer_admission() {
+        let mut task = bound();
+        task["sourceParentTaskId"] = Value::Null;
+        task["requirementIds"] = json!(["verify"]);
+        let mut changed = task.clone();
+        changed["requirementIds"] = json!(["other"]);
+        assert!(guard_source_provenance(&[], &[task.clone()], &[changed]).is_err());
+        changed = task.clone();
+        changed.as_object_mut().unwrap().remove("requirementIds");
+        assert!(guard_source_provenance(&[], &[task.clone()], &[changed]).is_err());
+        assert!(guard_source_provenance(&[], &[task.clone()], &[task]).is_ok());
+    }
+
+    #[test]
+    fn requirement_links_admit_only_prior_durable_requirements_and_preserve_retry_scope() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("todos.json");
+        let mut source = source();
+        source["mission"]["instructionIds"] = json!(["one"]);
+        let mission_id = source["mission"]["id"].as_str().unwrap();
+        let scope = super::super::todo_ledger::Scope {
+            session: "source",
+            mission: Some(mission_id),
+        };
+        let store = super::super::todo_ledger::TodoFile::default();
+        let owner = serde_json::from_value(json!({"revision":0,"runStartedAt":10,
+            "executionGeneration":1,"agentId":"a","workspaceId":"local:/w"}))
+        .unwrap();
+        store
+            .compare_owned(
+                &path,
+                &scope,
+                &owner,
+                json!([{"id":"verify","title":"Verify deliverable","status":"pending"}]),
+                &source,
+            )
+            .unwrap();
+        let mut task = bound();
+        task["sourceParentTaskId"] = Value::Null;
+        task["requirementIds"] = json!(["verify"]);
+        let snapshot = || serde_json::to_value(store.get(&path, &scope).unwrap()).unwrap();
+        let admit = |prior: &[Value], next: &[Value]| {
+            guard_requirement_admissions(std::slice::from_ref(&source), prior, next, |_| {
+                Ok(snapshot())
+            })
+        };
+        assert!(guard_source_provenance(
+            std::slice::from_ref(&source),
+            &[],
+            std::slice::from_ref(&task)
+        )
+        .is_ok());
+        assert!(admit(&[], std::slice::from_ref(&task)).is_ok());
+        for invalid in [
+            json!([]),
+            json!(["foreign"]),
+            json!(["verify", "verify"]),
+            Value::Null,
+            json!([" "]),
+        ] {
+            let mut changed = task.clone();
+            changed["requirementIds"] = invalid;
+            assert!(admit(&[], &[changed]).is_err());
+        }
+        let mut unavailable = snapshot();
+        unavailable.as_object_mut().unwrap().remove("admissions");
+        assert!(guard_requirement_links(&source, &task, &unavailable, false).is_err());
+        let mut foreign = task.clone();
+        foreign["sourceSessionId"] = json!("foreign");
+        assert!(guard_requirement_links(&source, &foreign, &snapshot(), false).is_err());
+
+        let mut later = source.clone();
+        later["mission"] = json!({"id":mission_id,"revision":2,"generation":2,"runStarts":[10,20],"instructionIds":["one","two"]});
+        later["run"]["missionRevision"] = json!(2);
+        later["run"]["executionGeneration"] = json!(2);
+        later["run"]["startedAt"] = json!(20);
+        let owner = serde_json::from_value(json!({"revision":1,"runStartedAt":20,
+            "executionGeneration":2,"agentId":"a","workspaceId":"local:/w"}))
+        .unwrap();
+        store.compare_owned(&path, &scope, &owner,
+            json!([{"id":"verify","title":"Verify deliverable","status":"pending","superseded":true},
+                {"id":"replacement","title":"Verify replacement","status":"pending","supersedesIds":["verify"]}]), &later).unwrap();
+        assert!(guard_requirement_links(&later, &task, &snapshot(), true).is_ok());
+        assert!(guard_requirement_links(&later, &task, &snapshot(), false).is_err());
+        let mut retroactive = task.clone();
+        retroactive["requirementIds"] = json!(["replacement"]);
+        assert!(guard_requirement_links(&later, &retroactive, &snapshot(), true).is_err());
+
+        let mut retry = task.clone();
+        retry["id"] = json!("retry");
+        retry["retryOfTaskId"] = task["id"].clone();
+        retry["sourceExecution"] = json!({"missionId":mission_id,"missionRevision":2,"executionGeneration":2,"startedAt":20});
+        let prior = [task.clone()];
+        let admit_retry = |retry: &Value| {
+            guard_requirement_admissions(
+                std::slice::from_ref(&later),
+                &prior,
+                &[task.clone(), retry.clone()],
+                |_| Ok(snapshot()),
+            )
+        };
+        assert!(admit_retry(&retry).is_ok());
+        let mut omitted = retry.clone();
+        omitted.as_object_mut().unwrap().remove("requirementIds");
+        assert!(admit_retry(&omitted).is_err());
+        let mut changed = retry.clone();
+        changed["requirementIds"] = json!(["replacement"]);
+        assert!(admit_retry(&changed).is_err());
+        retry["sourceExecution"]["missionId"] = json!("22222222-2222-4222-8222-222222222222");
+        assert!(admit_retry(&retry).is_err());
+        retry.as_object_mut().unwrap().remove("requirementIds");
+        assert!(admit_retry(&retry).is_ok());
+    }
+
+    #[test]
     fn nested_source_cannot_borrow_a_replaced_or_unrelated_parent_execution() {
         let parent = target_bound();
         let worker = target();
@@ -1149,6 +1379,21 @@ pub async fn peer_ledger_commit(app: tauri::AppHandle, expected: u64, tasks: Val
             .map(|lock| lock.lock().map_err(|e| e.to_string()))
             .collect::<Result<Vec<_>>>()?;
         guard_source_provenance(entries, prior, list)?;
+        guard_requirement_admissions(entries, prior, list, |source| {
+            let scope = super::todo_ledger::Scope {
+                session: source["id"].as_str().ok_or("peer_source_missing")?,
+                mission: Some(
+                    source["mission"]["id"]
+                        .as_str()
+                        .ok_or("peer_requirement_scope_invalid")?,
+                ),
+            };
+            serde_json::to_value(state.todos.get(
+                &session_path(&app)?.with_file_name("terax-ai-todos.json"),
+                &scope,
+            )?)
+            .map_err(|error| error.to_string())
+        })?;
         let witnesses = guard_target_provenance(entries, prior, list, |id| {
             state.sessions.transcript(&session_path(&app)?, id)
         })?;

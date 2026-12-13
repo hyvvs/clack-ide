@@ -395,13 +395,30 @@ pub(super) fn assess_with_registry(
             },
         );
     }
+    let tasks = array(projection, "tasks")?;
+    let reconciled = reconciled_tasks(tasks)?;
+    let mut unresolved_requirements = BTreeSet::new();
+    for task in tasks {
+        super::peer_ledger::guard_requirement_links(meta, task, &projection["requirements"], true)?;
+        // A result witness alone does not establish access to supporting text,
+        // nor does an empty response prove a linked requirement was fulfilled.
+        if !task["id"]
+            .as_str()
+            .is_some_and(|id| reconciled.contains(id))
+            || task["resultSource"] != "revalidated-original"
+            || task["resultTextStatus"] != "available"
+            || task["resultText"].as_str().is_none_or(str::is_empty)
+        {
+            unresolved_requirements.extend(super::peer_ledger::requirement_ids(task)?);
+        }
+    }
     for todo in array(&projection["requirements"], "todos")? {
         // Supersession is a plan relationship, not an accepted instruction
         // deletion or independently proven semantic replacement.
         if todo["superseded"] == true {
             continue;
         }
-        let state = match todo["status"].as_str() {
+        let mut state = match todo["status"].as_str() {
             Some("completed") => State::Unverified,
             Some("pending") => State::NotAttempted,
             Some("in_progress" | "interrupted") => State::InProgress,
@@ -409,15 +426,18 @@ pub(super) fn assess_with_registry(
             Some("blocked" | "cancelled") => State::Blocked,
             _ => return Err("mission_completion_invalid_todo_status".into()),
         };
-        push(
-            "requirement",
-            &todo["id"],
-            state,
-            "durable-plan-status-not-semantic-proof",
-        );
+        let reason = if state == State::Unverified
+            && todo["id"]
+                .as_str()
+                .is_some_and(|id| unresolved_requirements.contains(id))
+        {
+            state = State::Blocked;
+            "linked-task-evidence-unresolved"
+        } else {
+            "durable-plan-status-not-semantic-proof"
+        };
+        push("requirement", &todo["id"], state, reason);
     }
-    let tasks = array(projection, "tasks")?;
-    let reconciled = reconciled_tasks(tasks)?;
     for task in tasks {
         let mut state = match task["status"].as_str() {
             Some("completed") => State::Unverified,

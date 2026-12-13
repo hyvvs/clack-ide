@@ -175,13 +175,14 @@ describe("peer task coordination", () => {
       ? { ...item, run: { state: "running", ...execution } }
       : { ...item, run: { state: "running", startedAt: 11 } }) }));
     const result = await requestPeerTask({ sourceSessionId: SOURCE, targetSessionId: TARGET,
-      kind: "delegate", prompt: "Preserve the accepted source identity." });
+      kind: "delegate", prompt: "Preserve the accepted source identity.", requirementIds: ["verify"] });
     expect(result.ok).toBe(true);
     if (!result.ok) throw new Error(result.message);
     expect(result.task.sourceExecution).toEqual(execution);
     expect(result.task.sourceParentTaskId).toBeNull();
+    expect(result.task).toMatchObject({ requirementIds: ["verify"] });
     expect(vi.mocked(savePeerTasks)).toHaveBeenLastCalledWith(expect.arrayContaining([
-      expect.objectContaining({ id: result.task.id, sourceExecution: execution }),
+      expect.objectContaining({ id: result.task.id, sourceExecution: execution, requirementIds: ["verify"] }),
     ]));
   });
 
@@ -196,6 +197,15 @@ describe("peer task coordination", () => {
       ? { ...item, run: { state: "running", ...execution, executionGeneration: 2 } } : item) }));
     expect(await requested).toMatchObject({ ok: false, code: "peer_request_stale" });
     expect(savePeerTasks).not.toHaveBeenCalled();
+  });
+  it("refuses requirement links without an active source execution or with duplicate IDs", async () => {
+    const request = { sourceSessionId: SOURCE, targetSessionId: TARGET, kind: "delegate" as const, prompt: "Link explicitly", requirementIds: ["verify"] };
+    expect(await requestPeerTask(request)).toMatchObject({ ok: false, code: "peer_requirement_links_invalid" });
+    const execution = { missionId: "11111111-1111-4111-8111-111111111111", missionRevision: 1, executionGeneration: 1, startedAt: 10 };
+    useChatStore.setState(state => ({ sessions: state.sessions.map(item => item.id === SOURCE ? { ...item, run: { state: "running", ...execution } } : item) }));
+    expect(await requestPeerTask({ ...request, requirementIds: ["verify", "verify"] })).toMatchObject({ ok: false, code: "peer_requirement_links_invalid" });
+    expect(savePeerTasks).not.toHaveBeenCalled();
+    expect(sendMessageToSession).not.toHaveBeenCalled();
   });
   it("rejects nested delegation from a replacement generation of its parent task", async () => {
     const execution = { missionId: "11111111-1111-4111-8111-111111111111", missionRevision: 1, executionGeneration: 1, startedAt: 10 };
@@ -1376,6 +1386,20 @@ describe("peer task persistence recovery", () => {
     usePeerTaskStore.setState({ tasks: [failed] });
     await expect(requestPeerTask({ sourceSessionId: SOURCE, targetSessionId: TARGET, kind: failed.kind, prompt: "Different task", retryOfTaskId: failed.id })).resolves.toMatchObject({ ok: false, code: "peer_retry_denied" });
     expect(sendMessageToSession).not.toHaveBeenCalled();
+  });
+  it.each(["same", "other", "idle"] as const)("preserves retry history without borrowing requirement IDs in a %s mission", async scope => {
+    const execution = { missionId: "11111111-1111-4111-8111-111111111111", missionRevision: 1, executionGeneration: 1, startedAt: 10 };
+    const original = task({ status: "failed", preRunFailure: true, sourceExecution: execution, sourceParentTaskId: null, requirementIds: ["verify"] });
+    usePeerTaskStore.setState({ tasks: [original] });
+    if (scope !== "idle")
+      useChatStore.setState(state => ({ sessions: state.sessions.map(item => item.id === SOURCE ? {
+        ...item, run: { state: "running", ...execution, missionId: scope === "same" ? execution.missionId : "22222222-2222-4222-8222-222222222222" },
+      } : item) }));
+    const retry = await retryTaskWithoutEffects(original.id, SOURCE);
+    expect(retry.retryOfTaskId).toBe(original.id);
+    expect(retry.requirementIds).toEqual(scope === "same" ? ["verify"] : undefined);
+    expect(usePeerTaskStore.getState().tasks.find(item => item.id === original.id)?.requirementIds).toEqual(["verify"]);
+    await vi.waitFor(() => expect(sendMessageToSession).toHaveBeenCalledTimes(1));
   });
   it("creates exactly one linked retry through the real coordinator, preserving intent, artifacts, dependencies and restart history", async () => {
     const bytes = new TextEncoder().encode("immutable");

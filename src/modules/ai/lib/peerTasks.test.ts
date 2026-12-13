@@ -32,6 +32,13 @@ describe("peer task retention", () => {
     expect(normalizePeerTask({ ...child, sourceParentTaskId: root.id })?.sourceParentTaskId).toBe(root.id);
     expect(normalizePeerTask({ ...child, sourceParentTaskId: child.id })).toBeNull();
     expect(normalizePeerTask({ ...root, sourceParentTaskId: child.id })).toBeNull();
+    const linked = { ...child, requirementIds: ["requirement-1"] };
+    expect(normalizePeerTask(JSON.parse(JSON.stringify(linked)))?.requirementIds).toEqual(["requirement-1"]);
+    for (const requirementIds of [[], ["duplicate", "duplicate"], [" "], null, ["x".repeat(129)]])
+      expect(normalizePeerTask({ ...child, requirementIds })).toBeNull();
+    expect(normalizePeerTask({ ...root, requirementIds: ["requirement-1"] })).toBeNull();
+    expect(peerTaskFingerprint(linked)).not.toBe(peerTaskFingerprint(child));
+    expect(peerTaskFingerprint({ ...linked, requirementIds: ["one", "two"] })).toBe(peerTaskFingerprint({ ...linked, requirementIds: ["two", "one"] }));
   });
 
   it("retains target-bound results and rejects malformed provenance", () => {

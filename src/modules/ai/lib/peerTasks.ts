@@ -26,6 +26,7 @@ import {
   isAttachmentMessagePart,
 } from "./attachmentMessages";
 import { workspaceEnvironmentFromId, type TranscriptExecution } from "./sessions";
+import { validRequirementIds } from "./todos";
 
 export const PEER_TASK_SCHEMA_VERSION = 7;
 export const PEER_TASK_MAX_HOPS = 3;
@@ -191,6 +192,8 @@ export type PeerTask = {
   sourceExecution?: TranscriptExecution;
   /** Requesting PeerTask execution, not a workflow retry/review predecessor. Null means a direct canonical source; absent means unknown. */
   sourceParentTaskId?: string | null;
+  /** Declared contribution to requirements in the exact requesting mission, not proof of fulfillment. */
+  requirementIds?: string[];
   /** Canonical execution admitted for this handoff, before inference dispatch. */
   targetExecution?: TranscriptExecution;
   targetSessionId: string;
@@ -382,6 +385,7 @@ export function peerTaskFingerprint(input: {
   prompt: string;
   artifactRefs?: readonly Pick<PeerTaskArtifact, "contentRef">[];
   dependsOn?: readonly string[];
+  requirementIds?: readonly string[];
 }): string {
   const artifactHashes = (input.artifactRefs ?? [])
     .map((artifact) => artifact.contentRef.contentHash)
@@ -395,6 +399,7 @@ export function peerTaskFingerprint(input: {
     input.prompt.trim().replace(/\s+/g, " ").toLowerCase(),
     artifactHashes,
     [...(input.dependsOn ?? [])].sort().join(","),
+    ...(input.requirementIds ? [JSON.stringify([...input.requirementIds].sort())] : []),
   ].join("|");
 }
 
@@ -432,6 +437,7 @@ export function normalizePeerTask(value: unknown): PeerTask | null {
       (task.schemaVersion !== PEER_TASK_SCHEMA_VERSION || !validSourceExecution(task.sourceExecution))) ||
     (task.sourceParentTaskId !== undefined && (!task.sourceExecution ||
       (task.sourceParentTaskId !== null && (!nonEmpty(task.sourceParentTaskId) || task.sourceParentTaskId === task.id)))) ||
+    (task.requirementIds !== undefined && (!task.sourceExecution || !validRequirementIds(task.requirementIds))) ||
     (task.targetExecution !== undefined &&
       (task.schemaVersion !== PEER_TASK_SCHEMA_VERSION || !validSourceExecution(task.targetExecution) ||
         !["running", "completed", "failed", "cancelled"].includes(task.status) ||

@@ -403,6 +403,7 @@ fn project(
             if !mission::accepts_execution(meta, &task["sourceExecution"])? {
                 return Err("mission_context_task_execution_invalid".into());
             }
+            peer_ledger::guard_requirement_links(meta, task, todos, true)?;
             selected.insert(task_id);
         }
     }
@@ -493,6 +494,15 @@ fn project(
             }
             if !witness.is_null() {
                 projection["resultWitness"] = witness.clone();
+            }
+            // Descendant requirements live in the worker's own Todo namespace.
+            // Never project their bare IDs as requirements of the root mission.
+            if task["sourceSessionId"].as_str() == Some(id)
+                && task["sourceExecution"]["missionId"].as_str() == Some(mission_id)
+            {
+                if let Some(links) = task.get("requirementIds") {
+                    projection["requirementIds"] = links.clone();
+                }
             }
             projection
         })
@@ -652,19 +662,22 @@ mod tests {
         let target =
             json!({"missionId":B,"missionRevision":1,"executionGeneration":1,"startedAt":30});
         let peers = json!({"revision":7,"tasks":[
-            {"id":"a","sourceSessionId":"chat","sourceExecution":source,"sourceParentTaskId":null,"targetSessionId":"worker","targetExecution":target,"status":"completed"},
-            {"id":"b","sourceSessionId":"worker","sourceExecution":target,"sourceParentTaskId":"a","targetSessionId":"deleted","status":"completed","parentTaskId":"unrelated"},
+            {"id":"a","sourceSessionId":"chat","sourceExecution":source,"sourceParentTaskId":null,"targetSessionId":"worker","targetExecution":target,"status":"completed","requirementIds":["must-do"]},
+            {"id":"b","sourceSessionId":"worker","sourceExecution":target,"sourceParentTaskId":"a","targetSessionId":"deleted","status":"completed","parentTaskId":"unrelated","requirementIds":["must-do"]},
             {"id":"c","sourceSessionId":"chat","sourceExecution":{"missionId":B},"status":"completed"},
             {"id":"d","sourceSessionId":"worker","parentTaskId":"a","status":"completed"},
             {"id":"legacy","sourceSessionId":"chat","status":"completed"}],
             "resultWitnesses":{"a":{"responseMessageId":"answer"},"b":{"responseMessageId":"deleted-answer"}}});
-        let todos = json!({"revision":2,"todos":[{"id":"must-do","title":"Verify the deliverable","status":"pending"}]});
+        let todos = json!({"revision":2,"todos":[{"id":"must-do","title":"Verify the deliverable","status":"pending"}],
+            "admissions":{"must-do":{"execution":{"missionId":A,"missionRevision":1,"executionGeneration":1,"startedAt":10},"instructionId":"one"}}});
         let sessions = [meta.clone(), json!({"id":"worker"})];
         let projected = project(&meta, &transcript(), &todos, &peers, &sessions).unwrap();
         assert_eq!(projected["requirements"], todos);
         assert_eq!(projected["instructions"][0]["original"]["id"], "one");
         assert_eq!(projected["instructions"][1]["original"]["id"], "two");
         assert_eq!(projected["tasks"].as_array().unwrap().len(), 2);
+        assert_eq!(projected["tasks"][0]["requirementIds"], json!(["must-do"]));
+        assert!(projected["tasks"][1].get("requirementIds").is_none());
         assert_eq!(
             projected["tasks"][0]["resultSource"],
             "retained-reference-not-revalidated"
@@ -1155,7 +1168,7 @@ mod tests {
                 &todo_path,
                 &scope,
                 &owner,
-                json!([first_todo,{"id":"verify","title":"Verify deliverable","status":"pending"}]),
+                json!([first_todo,{"id":"verify","title":"Verify deliverable","status":"completed"}]),
                 &root,
             )
             .unwrap();
@@ -1189,7 +1202,8 @@ mod tests {
             let target_execution = execution_for(&target);
             tasks.push(json!({"id":task_id,"status":"completed","sourceSessionId":"chat","sourceExecution":execution_for(&root),"sourceParentTaskId":null,
                 "targetSessionId":target_id,"targetExecution":target_execution,"targetAgentId":"a","targetModelId":"m","workspaceId":"local:/w","workspaceRoot":"/w",
-                "dependsOn":dependencies,"result":{"targetSessionId":target_id,"targetAgentId":"a","targetModelId":"m","responseMessageId":"result","summary":"Retained original finding"}}));
+                "dependsOn":dependencies,"requirementIds":[if task_id == "dependent" {"verify"} else {"retain"}],
+                "result":{"targetSessionId":target_id,"targetAgentId":"a","targetModelId":"m","responseMessageId":"result","summary":"Retained original finding"}}));
             witnesses.insert(task_id.into(), json!({"targetSessionId":target_id,"targetExecution":target_execution,"transcriptRevision":2,
                 "handoffMessageId":handoff_id,"handoffDigest":digest(&handoff),"responseMessageId":"result","responseDigest":digest(&response)}));
         }
@@ -1197,7 +1211,7 @@ mod tests {
         SessionFile::default()
             .compare_tasks_and_witnesses(&peer_path, 0, json!(tasks), witnesses)
             .unwrap();
-        let reconstruct = |store: &SessionFile, deleted: &BTreeSet<String>| {
+        let reconstruct = |store: &SessionFile, deleted: &BTreeSet<String>, authorized: bool| {
             let entries = store.get(&path, "sessions").unwrap().unwrap();
             let entries = entries.as_array().unwrap();
             let meta = entries.iter().find(|meta| meta["id"] == "chat").unwrap();
@@ -1215,9 +1229,15 @@ mod tests {
             let peers = peer_store.revisioned(&peer_path).unwrap();
             peer_store.verify_durable(&peer_path).unwrap();
             let mut packet = project(meta, &transcript, &requirements, &peers, entries).unwrap();
-            hydrate_results(&mut packet, &peers, entries, meta, true, deleted, |id| {
-                sources.remove(id).ok_or_else(|| "missing original".into())
-            })
+            hydrate_results(
+                &mut packet,
+                &peers,
+                entries,
+                meta,
+                authorized,
+                deleted,
+                |id| sources.remove(id).ok_or_else(|| "missing original".into()),
+            )
             .unwrap();
             let (effects, unattributed) = execution::reopen_mission_effects(
                 &effect_path,
@@ -1231,10 +1251,10 @@ mod tests {
         };
         drop(store);
         let store = SessionFile::default();
-        let (packet, transcript) = reconstruct(&store, &BTreeSet::new());
+        let (packet, transcript) = reconstruct(&store, &BTreeSet::new(), true);
         assert_eq!(
             packet,
-            reconstruct(&SessionFile::default(), &BTreeSet::new()).0
+            reconstruct(&SessionFile::default(), &BTreeSet::new(), true).0
         );
         assert_eq!(packet["instructions"].as_array().unwrap().len(), 3);
         assert_eq!(packet["instructions"][0]["original"], first);
@@ -1256,6 +1276,8 @@ mod tests {
             execution_for(&root)
         );
         assert_eq!(packet["tasks"].as_array().unwrap().len(), 2);
+        assert_eq!(packet["tasks"][0]["requirementIds"], json!(["verify"]));
+        assert_eq!(packet["tasks"][1]["requirementIds"], json!(["retain"]));
         assert!(packet["tasks"]
             .as_array()
             .unwrap()
@@ -1286,14 +1308,33 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(receipt["outcome"], "uncertain-external-outcome");
+        let requirement_state = |review: &Value| {
+            review["obligations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == "verify" && row["kind"] == "requirement")
+                .unwrap()["state"]
+                .clone()
+        };
+        assert_eq!(requirement_state(&receipt), "attempted-unverified");
+        let denied = reconstruct(&store, &BTreeSet::new(), false).0;
+        assert_eq!(
+            denied["tasks"][0]["resultTextStatus"],
+            "source-scope-unavailable"
+        );
+        assert!(denied["tasks"][0].get("resultText").is_none());
+        let denied_review = mission_completion::assess(&ended, &denied, &transcript).unwrap();
+        assert_eq!(requirement_state(&denied_review), "blocked");
         let reopened = SessionFile::default();
-        let (restored, transcript) = reconstruct(&reopened, &BTreeSet::new());
+        let (restored, transcript) = reconstruct(&reopened, &BTreeSet::new(), true);
         assert_eq!(
             mission_completion::assess(&ended, &restored, &transcript).unwrap(),
             receipt
         );
-        let (deleted, _) = reconstruct(&reopened, &BTreeSet::from(["worker-a".to_owned()]));
+        let (deleted, _) = reconstruct(&reopened, &BTreeSet::from(["worker-a".to_owned()]), true);
         let review = mission_completion::assess(&ended, &deleted, &transcript).unwrap();
+        assert_eq!(requirement_state(&review), "blocked");
         for id in ["dependent", "prerequisite"] {
             assert!(review["obligations"]
                 .as_array()

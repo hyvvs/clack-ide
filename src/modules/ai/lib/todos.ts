@@ -50,6 +50,14 @@ export type Todo = {
   superseded?: boolean;
 };
 
+// Explicit links use the same identity and count bounds as the Todo ledger.
+// Absent links are historical/undeclared, not an empty verified obligation set.
+export function validRequirementIds(value: unknown): value is string[] {
+  return Array.isArray(value) && value.length > 0 && value.length <= 16 &&
+    Array.from(value).every(id => typeof id === "string" && id.trim().length > 0 && id.length <= 128) &&
+    new Set(value).size === value.length;
+}
+
 /** Preserve unrelated obligations; only explicit replacement identities can retire one. */
 export function reconcileTodos(
   previous: readonly Todo[],
