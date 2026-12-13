@@ -30,6 +30,41 @@ type ArtifactCriterionProof = RequirementSource & {
   effectReceiptDigest?: string;
   processReceiptDigest?: string;
 };
+type FilesystemEffectProof = {
+  authority: "native-filesystem-observation-v1";
+  effectId: string;
+  effectReceiptDigest: string;
+  sessionId: string;
+  workspaceId: string;
+  execution: TranscriptExecution;
+  argumentsDigest: string;
+  intent: {
+    operation: string;
+    rootDigest: string;
+    cwdDigest: string;
+    pathDigests: string[];
+    requestDigest: string;
+    policyDigest: string;
+    expectedBefore: string | null;
+    expectedAfter: string | null;
+  };
+  receipt: {
+    digest: string;
+    startedAt: number;
+    endedAt: number;
+    terminal: "completed";
+    effect: "Observed";
+    attempted: true;
+    beforeSha256: string | null;
+    intendedSha256: string | null;
+    afterSha256: string | null;
+    beforeExists: boolean;
+    afterExists: boolean;
+    sourceAfterExists: boolean | null;
+    destinationBeforeExists: boolean | null;
+    bytesAffected: number | null;
+  };
+};
 export type MissionCompletionReview = {
   sessionId: string;
   execution: TranscriptExecution;
@@ -41,6 +76,7 @@ export type MissionCompletionReview = {
   outcome: CompletionOutcome;
   obligations: { kind: string; id: string | number; state: CompletionObligationState; reason: string }[];
   decisions?: MissionDecisionReview[];
+  reconciledEffects?: FilesystemEffectProof[];
   verification:
     | { kind: "exact-response-v1"; instructionId: string; instructionDigest: string; responseId: string; responseDigest: string }
     | { kind: "artifact-digest-v1"; instructionId: string; instructionDigest: string; workspaceId: string | null; path: string; expectedSha256: string; observedSha256?: string; canonicalPathDigest?: string }
@@ -68,6 +104,63 @@ const nativeBuildCommands = new Set(["build_typecheck", "build_frontend", "build
   .map(command => `tf_build_run:${command}`));
 const exitCode = (value: unknown): value is number =>
   typeof value === "number" && Number.isInteger(value) && value >= -2147483648 && value <= 2147483647;
+
+/** Reconciliation records an exact historical mutation, not current bytes or
+ * semantic fulfillment. Every verified effect row requires its own witness. */
+function validReconciledEffects(report: MissionCompletionReview, run: SessionRun): boolean {
+  const proofs = report.reconciledEffects ?? [];
+  if (!Array.isArray(proofs) || proofs.length > 128) return false;
+  const ids = new Set<string>();
+  const hashOrNull = (value: unknown) => value === null || digest(value);
+  for (const proof of proofs) {
+    if (!proof || proof.authority !== "native-filesystem-observation-v1" ||
+        typeof proof.effectId !== "string" || !/^tf-file-[a-f0-9]{64}$/.test(proof.effectId) ||
+        ids.has(proof.effectId) || proof.sessionId !== report.sessionId ||
+        !directWorkspace(proof.workspaceId, run) || !executionWithin(proof.execution, report.execution) ||
+        !digest(proof.effectReceiptDigest) || !digest(proof.argumentsDigest)) return false;
+    const intent = proof.intent;
+    const receipt = proof.receipt;
+    if (!intent || !receipt ||
+        ![intent.rootDigest, intent.cwdDigest, intent.requestDigest, intent.policyDigest, receipt.digest].every(digest) ||
+        !Array.isArray(intent.pathDigests) || intent.pathDigests.length !== (intent.operation === "file_move" ? 2 : 1) ||
+        !intent.pathDigests.every(digest) || new Set(intent.pathDigests).size !== intent.pathDigests.length ||
+        ![intent.expectedBefore, intent.expectedAfter, receipt.beforeSha256, receipt.intendedSha256, receipt.afterSha256].every(hashOrNull) ||
+        receipt.terminal !== "completed" || receipt.effect !== "Observed" || receipt.attempted !== true ||
+        !revision(receipt.startedAt) || !revision(receipt.endedAt) || receipt.startedAt < proof.execution.startedAt ||
+        receipt.endedAt < receipt.startedAt || receipt.endedAt > report.endedAt ||
+        receipt.beforeSha256 !== intent.expectedBefore) return false;
+    const op = intent.operation;
+    const creating = op === "file_create" || op === "directory_create";
+    if (receipt.beforeExists !== !creating || (creating ? intent.expectedBefore !== null : !digest(intent.expectedBefore))) return false;
+    const fileBytes = (max: number) => typeof receipt.bytesAffected === "number" &&
+      revision(receipt.bytesAffected) && receipt.bytesAffected <= max;
+    if (op === "file_create" || op === "file_replace" || op === "file_patch") {
+      if (receipt.afterExists !== true || !fileBytes(512 * 1024) ||
+          receipt.sourceAfterExists !== null || receipt.destinationBeforeExists !== null ||
+          !digest(receipt.intendedSha256) || receipt.afterSha256 !== receipt.intendedSha256 ||
+          (op === "file_patch" ? intent.expectedAfter !== null : intent.expectedAfter !== receipt.afterSha256)) return false;
+    } else if (op === "file_move") {
+      if (receipt.afterExists !== true || receipt.sourceAfterExists !== false || receipt.destinationBeforeExists !== false ||
+          receipt.afterSha256 !== intent.expectedBefore || intent.expectedAfter !== intent.expectedBefore ||
+          receipt.intendedSha256 !== null || !fileBytes(1024 * 1024)) return false;
+    } else if (op === "file_delete") {
+      if (receipt.afterExists !== false || receipt.sourceAfterExists !== false || receipt.destinationBeforeExists !== null ||
+          receipt.afterSha256 !== null || receipt.intendedSha256 !== null || intent.expectedAfter !== null ||
+          !fileBytes(1024 * 1024)) return false;
+    } else if (op === "directory_create") {
+      if (receipt.afterExists !== true || receipt.sourceAfterExists !== null || receipt.destinationBeforeExists !== null ||
+          receipt.afterSha256 !== null || receipt.intendedSha256 !== null || intent.expectedAfter !== null ||
+          receipt.bytesAffected !== null) return false;
+    } else return false;
+    const rows = report.obligations.filter(row => row.kind === "native-effect" && row.id === proof.effectId);
+    if (rows.length !== 1 || rows[0].state !== "verified-complete" ||
+        rows[0].reason !== "native-filesystem-effect-independently-observed") return false;
+    ids.add(proof.effectId);
+  }
+  return report.obligations.every(row =>
+    !["native-effect", "unattributed-effect"].includes(row.kind) || row.state !== "verified-complete" ||
+    (row.kind === "native-effect" && typeof row.id === "string" && ids.has(row.id)));
+}
 
 /** An exit observation may be verified while its external effect remains uncertain. */
 function validBuildObservations(report: MissionCompletionReview, run: SessionRun): boolean {
@@ -108,7 +201,7 @@ function verifiedCriteria(proof: Extract<NonNullable<MissionCompletionReview["ve
   const rows = new Set<string>();
   for (const row of report.obligations) {
     const key = JSON.stringify([row.kind, row.id]);
-    if (rows.has(key) || !["instruction", "requirement", "criterion", "decision"].includes(row.kind)) return false;
+    if (rows.has(key) || !["instruction", "requirement", "criterion", "decision", "native-effect"].includes(row.kind)) return false;
     rows.add(key);
   }
   const criteria = new Set<string>();
@@ -246,13 +339,15 @@ export function completionReviewForRun(value: unknown, sessionId: string, run: S
         !states.has(row.state) || typeof row.reason !== "string")) return null;
   if (report.decisions !== undefined && !decisionReviews(report.decisions, sessionId, report.execution)) return null;
   if (!validBuildObservations(report, run)) return null;
+  if (!validReconciledEffects(report, run)) return null;
   if (report.outcome === "verified") {
     const proof = report.verification;
     if (!proof || report.obligations.some(row => row.state !== "verified-complete")) return null;
     if (proof.kind === "artifact-criteria-v2") {
       return verifiedCriteria(proof, report, run) ? report : null;
     }
-    if (report.decisions?.length || report.obligations.some(row => row.kind === "decision")) return null;
+    if (report.decisions?.length || report.reconciledEffects?.length ||
+        report.obligations.some(row => row.kind === "decision" || row.kind === "native-effect" || row.kind === "unattributed-effect")) return null;
     if (typeof proof.instructionId !== "string" || !digest(proof.instructionDigest)) return null;
     if (proof.kind === "exact-response-v1") {
       if (typeof proof.responseId !== "string" || !digest(proof.responseDigest)) return null;

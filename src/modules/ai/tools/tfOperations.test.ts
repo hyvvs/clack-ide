@@ -90,6 +90,12 @@ describe("TF2 native operation SDK bridge",()=>{
       operation:"file_create",path:"new.ts",content:"secret body",
     },{toolCallId:"allow-once"} as never);
     expect(result).toMatchObject({ok:true,effectReceipt:{effectState:"Observed"}});
+    expect(call).toHaveBeenCalledWith("tf_operation_prepare",{
+      request:{operation:"file_create",path:"C:/repo/src/new.ts",content:"secret body",
+        actor:"builtin:coder",workspaceRoot:"C:/repo",cwd:"C:/repo/src"},
+      fileScope:{sessionId:"chat-a",runId:10,
+        missionId:"11111111-1111-4111-8111-111111111111",executionGeneration:3},
+    });
     expect(call.mock.calls.map(([name])=>name)).toEqual([
       "tf_operation_prepare","tf_operation_approve","tf_operation_execute",
     ]);
@@ -124,6 +130,13 @@ describe("TF2 native operation SDK bridge",()=>{
     const result=await buildTfOperationTools({...context(),getRunId:()=>undefined})
       .tf_build_run.execute?.({operation:"build_typecheck"},{toolCallId:"unowned"} as never);
     expect(result).toMatchObject({ok:false,code:"tf_build_execution_owner_missing",effectState:"NoEffect"});
+    expect(call).not.toHaveBeenCalled();
+  });
+  it("does not prepare a filesystem mutation without its active runtime owner",async()=>{
+    const result=await buildTfOperationTools({...context(),getRunId:()=>undefined})
+      .tf_fs_write.execute?.({operation:"file_create",path:"new.ts",content:"body"},
+        {toolCallId:"unowned-file"} as never);
+    expect(result).toMatchObject({ok:false,code:"tf_file_execution_owner_missing",effectState:"NoEffect"});
     expect(call).not.toHaveBeenCalled();
   });
   it("repo reads pin native cwd to the repository root even when the terminal is nested",async()=>{

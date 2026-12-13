@@ -253,6 +253,12 @@ export function RunObligationEvidence({
         <div>
           Native completion snapshot: transcript {nativeReview.transcriptRevision}, requirements {nativeReview.requirementRevision}, peers {nativeReview.peerRevision}.
           {" "}This is a source-bound observation, not ongoing permission or verification of later changes.
+          {Array.isArray(nativeReview.reconciledEffects) ? (
+            <div>
+              Independently observed historical local file effects: {nativeReview.reconciledEffects.length}.
+              {" "}These establish past mutations only, not current artifact correctness or requirement fulfillment.
+            </div>
+          ) : null}
           {nativeReview.verification?.kind === "artifact-criteria-v2" &&
             nativeReview.verification.criteria.filter(item => item.authority === "native-build-exit-observation").map(item => (
               <div key={item.criterionId} className="break-words">

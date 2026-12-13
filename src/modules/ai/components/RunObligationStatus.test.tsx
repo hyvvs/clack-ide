@@ -1,6 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { inspectRunObligations } from "../lib/runObligations";
+import { completionReviewForRun, type MissionCompletionReview } from "../lib/missionCompletion";
 import type { MissionDecisionReview } from "../lib/missionDecisions";
 import {
   RunObligationEvidence,
@@ -111,6 +112,52 @@ describe("R3a visible run evidence", () => {
     expect(html).toContain("verified at native snapshot (explicit artifact criteria)");
     expect(html).toContain("not ongoing permission or verification of later changes");
     expect(html).not.toContain("exact response only");
+  });
+  it("counts independent historical file effects without promoting current artifact correctness or unknown effects", () => {
+    const execution = { missionId: "m", missionRevision: 1, executionGeneration: 1, startedAt: 1 };
+    const run = { state: "completed" as const, ...execution, endedAt: 4, workspaceId: "local:/project" };
+    const report = inspectRunObligations({ sessionId: "chat", workspaceId: run.workspaceId, todos: [], run, messages: [] });
+    const proof: NonNullable<MissionCompletionReview["reconciledEffects"]>[number] = {
+      authority: "native-filesystem-observation-v1",
+      effectId: `tf-file-${"1".repeat(64)}`,
+      effectReceiptDigest: "2".repeat(64), sessionId: "chat", workspaceId: run.workspaceId,
+      execution, argumentsDigest: "3".repeat(64),
+      intent: {
+        operation: "file_create", rootDigest: "4".repeat(64), cwdDigest: "5".repeat(64),
+        pathDigests: ["6".repeat(64)], requestDigest: "7".repeat(64), policyDigest: "8".repeat(64),
+        expectedBefore: null, expectedAfter: "9".repeat(64),
+      },
+      receipt: {
+        digest: "0".repeat(64), startedAt: 2, endedAt: 3, terminal: "completed", effect: "Observed",
+        attempted: true, beforeSha256: null, intendedSha256: "9".repeat(64), afterSha256: "9".repeat(64),
+        beforeExists: false, afterExists: true, sourceAfterExists: null, destinationBeforeExists: null, bytesAffected: 8,
+      },
+    };
+    const review: MissionCompletionReview = {
+      sessionId: "chat", execution, endedAt: run.endedAt, transcriptRevision: 3, requirementRevision: 4, peerRevision: 5,
+      sourceDigest: "a".repeat(64), outcome: "uncertain-external-outcome", verification: null,
+      reconciledEffects: [proof], obligations: [
+        { kind: "native-effect", id: proof.effectId, state: "verified-complete", reason: "native-filesystem-effect-independently-observed" },
+        { kind: "native-effect", id: "unknown", state: "uncertain-external-outcome", reason: "native-outcome-not-semantic-proof" },
+        { kind: "criterion", id: "report", state: "attempted-unverified", reason: "artifact-not-observed" },
+      ],
+    };
+    const render = (value: unknown) => renderToStaticMarkup(
+      <RunObligationEvidence report={report} continuation="new-instruction" nativeReviewRequired
+        nativeReview={completionReviewForRun(value, "chat", run)} />,
+    );
+    const html = render(review);
+    expect(html).toContain("Independently observed historical local file effects: 1.");
+    expect(html).toContain("These establish past mutations only, not current artifact correctness or requirement fulfillment.");
+    expect(html).toContain("uncertain external outcome");
+    expect(html).toContain("native-effect unknown");
+    expect(html).toContain("criterion report");
+    expect(html).not.toContain("verified at native snapshot");
+    expect(render({ ...review, reconciledEffects: [] })).not.toContain("Independently observed historical local file effects:");
+    const noReconciledEffects = { ...review, reconciledEffects: [], obligations: review.obligations.slice(1) };
+    expect(render(noReconciledEffects)).toContain("Independently observed historical local file effects: 0.");
+    expect(render({ ...noReconciledEffects, reconciledEffects: undefined })).not.toContain("Independently observed historical local file effects:");
+    expect(render({ ...noReconciledEffects, reconciledEffects: null })).not.toContain("Independently observed historical local file effects:");
   });
   it("offers native confirmation only for an active unattested statement, not fulfillment", () => {
     const report = inspectRunObligations({ sessionId: "chat", workspaceId: null, todos: [],

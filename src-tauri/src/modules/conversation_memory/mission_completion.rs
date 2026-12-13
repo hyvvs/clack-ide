@@ -911,12 +911,55 @@ pub(super) fn assess_with_registry(
             "execution-attribution-unavailable",
         );
     }
+    let file_root = if array(projection, "toolEffects")?
+        .iter()
+        .any(|effect| effect["effect"] == "reconciled")
+    {
+        registry.and_then(|registry| {
+            super::project::freshness::completion_root(
+                registry,
+                &Originals {
+                    meta: meta.clone(),
+                    messages: vec![],
+                    tasks: vec![],
+                    session_ids: Default::default(),
+                },
+            )
+        })
+    } else {
+        None
+    };
+    let mut reconciled_effects = Vec::new();
+    let mut effect_ids = BTreeSet::new();
     for (key, kind) in [
         ("toolEffects", "native-effect"),
         ("unattributedToolEffects", "unattributed-effect"),
     ] {
         for effect in array(projection, key)? {
-            let state = if matches!(effect["effect"].as_str(), Some("possible" | "unknown")) {
+            if !effect_ids.insert(
+                effect["id"]
+                    .as_str()
+                    .ok_or("mission_completion_invalid_effect_id")?,
+            ) {
+                return Err("mission_completion_duplicate_effect".into());
+            }
+            let proof = if key == "toolEffects" {
+                super::custom_tools::execution::native_file::review_effect(
+                    meta,
+                    effect,
+                    file_root.as_deref(),
+                )?
+            } else {
+                None
+            };
+            let independently_reconciled = proof.is_some();
+            reconciled_effects.extend(proof);
+            let state = if independently_reconciled {
+                State::Verified
+            } else if matches!(
+                effect["effect"].as_str(),
+                Some("possible" | "unknown" | "reconciled")
+            ) {
                 State::Uncertain
             } else {
                 match effect["state"].as_str() {
@@ -932,7 +975,11 @@ pub(super) fn assess_with_registry(
                 kind,
                 &effect["id"],
                 state,
-                "native-outcome-not-semantic-proof",
+                if independently_reconciled {
+                    "native-filesystem-effect-independently-observed"
+                } else {
+                    "native-outcome-not-semantic-proof"
+                },
             );
         }
     }
@@ -987,10 +1034,11 @@ pub(super) fn assess_with_registry(
         "requirementRevision": projection["requirements"]["revision"],
         "peerRevision": projection["peerRevision"],
         "sourceDigest": hash(&json!({"meta": meta, "projection": projection, "transcript": transcript,
-            "verification": verification}))?,
+            "verification": verification, "reconciledEffects":reconciled_effects}))?,
         "outcome": outcome,
         "obligations": rows,
         "decisions": decisions,
+        "reconciledEffects":reconciled_effects,
         "verification": verification,
     }))
 }

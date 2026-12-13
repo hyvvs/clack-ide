@@ -11,10 +11,10 @@ const TOOL: &str = "tf.build.v1";
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[cfg_attr(not(windows), allow(dead_code))]
 pub struct BuildScope {
-    session_id: String,
-    run_id: u64,
-    mission_id: Option<String>,
-    execution_generation: Option<u64>,
+    pub(super) session_id: String,
+    pub(super) run_id: u64,
+    pub(super) mission_id: Option<String>,
+    pub(super) execution_generation: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -424,7 +424,7 @@ pub(in crate::modules::conversation_memory) fn compact_context(effect: &mut Valu
 }
 
 #[cfg(windows)]
-fn guard_scope(owner: &Access, scope: &BuildScope, actor: &str) -> Result<()> {
+pub(super) fn guard_scope(owner: &Access, scope: &BuildScope, actor: &str) -> Result<()> {
     if owner.session != scope.session_id
         || owner.agent != actor
         || owner.run != Some(scope.run_id)
@@ -446,14 +446,12 @@ fn guard_scope(owner: &Access, scope: &BuildScope, actor: &str) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn with_capture<T>(
+pub(super) fn with_authority<T>(
     app: &tauri::AppHandle,
     scope: &BuildScope,
     actor: &str,
     root: &Path,
-    operation: TfOperation,
-    request_digest: &str,
-    use_capture: impl FnOnce(Capture) -> Result<T>,
+    use_authority: impl FnOnce(Access, Originals, String) -> Result<T>,
 ) -> Result<T> {
     let state = app.state::<MemoryState>();
     let _metadata = state.metadata.lock().map_err(|e| e.to_string())?;
@@ -482,68 +480,86 @@ fn with_capture<T>(
     if profile["mode"] == "chat-only" || run["mutationMode"] == "read-only" {
         return Err("permission-denied".into());
     }
-    let command = command(operation).ok_or("native-build-operation-invalid")?;
-    let mut bindings = Vec::new();
-    let path = session_path(app)?;
-    if owner.mission.is_some() {
-        let transcript = state
-            .sessions
-            .verified_transcripts(&path, &BTreeSet::from([scope.session_id.as_str()]))?
-            .remove(&scope.session_id)
-            .ok_or("native-build-originals-unavailable")?;
-        let instructions =
-            mission::reconstruction_instructions(&originals.meta, &transcript["messages"])?;
-        let records = mission_criteria::reconstruct(&originals.meta, &instructions)?;
-        // A delegated checkout must never furnish direct-root criterion proof.
-        if run["peerTaskId"].is_null()
-            && run["workspaceId"] == originals.meta["profile"]["workspaceId"]
-            && run["workspaceRoot"] == originals.meta["profile"]["workspaceRoot"]
-            && (run["checkoutId"].is_null() || run["checkoutId"] == run["workspaceId"])
-            && (run["checkoutRoot"].is_null() || run["checkoutRoot"] == run["workspaceRoot"])
-        {
-            for record in records.iter().filter(|record| {
-                record["state"] == "active" && record["workspaceId"] == owner.workspace
-            }) {
-                for criterion in record["criteria"]
-                    .as_array()
-                    .ok_or("native-build-criteria-invalid")?
-                {
-                    if criterion["condition"]["kind"] == "native-check"
-                        && criterion["condition"]["command"] == command
-                        && criterion["requiredTaskIds"]
-                            .as_array()
-                            .is_some_and(Vec::is_empty)
+    state.sessions.verify_durable(&session_path(app)?)?;
+    use_authority(owner, originals, hash(profile)?)
+}
+
+#[cfg(windows)]
+fn with_capture<T>(
+    app: &tauri::AppHandle,
+    scope: &BuildScope,
+    actor: &str,
+    root: &Path,
+    operation: TfOperation,
+    request_digest: &str,
+    use_capture: impl FnOnce(Capture) -> Result<T>,
+) -> Result<T> {
+    with_authority(app, scope, actor, root, |owner, originals, policy| {
+        let state = app.state::<MemoryState>();
+        let run = &originals.meta["run"];
+        let command = command(operation).ok_or("native-build-operation-invalid")?;
+        let mut bindings = Vec::new();
+        let path = session_path(app)?;
+        if owner.mission.is_some() {
+            let transcript = state
+                .sessions
+                .verified_transcripts(&path, &BTreeSet::from([scope.session_id.as_str()]))?
+                .remove(&scope.session_id)
+                .ok_or("native-build-originals-unavailable")?;
+            let instructions =
+                mission::reconstruction_instructions(&originals.meta, &transcript["messages"])?;
+            let records = mission_criteria::reconstruct(&originals.meta, &instructions)?;
+            // A delegated checkout must never furnish direct-root criterion proof.
+            if run["peerTaskId"].is_null()
+                && run["workspaceId"] == originals.meta["profile"]["workspaceId"]
+                && run["workspaceRoot"] == originals.meta["profile"]["workspaceRoot"]
+                && (run["checkoutId"].is_null() || run["checkoutId"] == run["workspaceId"])
+                && (run["checkoutRoot"].is_null() || run["checkoutRoot"] == run["workspaceRoot"])
+            {
+                for record in records.iter().filter(|record| {
+                    record["state"] == "active" && record["workspaceId"] == owner.workspace
+                }) {
+                    for criterion in record["criteria"]
+                        .as_array()
+                        .ok_or("native-build-criteria-invalid")?
                     {
-                        bindings.push(criterion_binding(record, criterion)?);
+                        if criterion["condition"]["kind"] == "native-check"
+                            && criterion["condition"]["command"] == command
+                            && criterion["requiredTaskIds"]
+                                .as_array()
+                                .is_some_and(Vec::is_empty)
+                        {
+                            bindings.push(criterion_binding(record, criterion)?);
+                        }
                     }
                 }
             }
+        } else {
+            state.sessions.verify_durable(&path)?;
         }
-    } else {
-        state.sessions.verify_durable(&path)?;
-    }
-    let before_revision = (!bindings.is_empty())
-        .then(|| {
-            source_revision(
-                &app.state::<crate::modules::workspace::WorkspaceRegistry>(),
-                root,
-            )
+        let before_revision = (!bindings.is_empty())
+            .then(|| {
+                source_revision(
+                    &app.state::<crate::modules::workspace::WorkspaceRegistry>(),
+                    root,
+                )
+            })
+            .flatten();
+        use_capture(Capture {
+            scope: scope.clone(),
+            owner,
+            root: root.into(),
+            task: run["peerTaskId"].as_str().map(str::to_owned),
+            operation,
+            policy,
+            request_digest: request_digest.into(),
+            observation: Observation {
+                command: command.into(),
+                criterion_bindings: bindings,
+                before_revision,
+                receipt: None,
+            },
         })
-        .flatten();
-    use_capture(Capture {
-        scope: scope.clone(),
-        owner,
-        root: root.into(),
-        task: run["peerTaskId"].as_str().map(str::to_owned),
-        operation,
-        policy: hash(profile)?,
-        request_digest: request_digest.into(),
-        observation: Observation {
-            command: command.into(),
-            criterion_bindings: bindings,
-            before_revision,
-            receipt: None,
-        },
     })
 }
 
@@ -598,11 +614,12 @@ fn pending_record(capture: &Capture, request_id: &str) -> Result<Record> {
         function: None,
         mcp: None,
         native_build: Some(capture.observation.clone()),
+        native_file: None,
     })
 }
 
 #[cfg(windows)]
-fn persist_observation(
+pub(super) fn persist_observation(
     store: &session_file::SessionFile,
     path: &Path,
     ledger: &Ledger,

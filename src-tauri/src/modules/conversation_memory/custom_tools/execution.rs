@@ -8,6 +8,7 @@ use tokio::sync::Semaphore;
 pub mod confinement;
 mod io;
 pub(crate) mod native_build;
+pub(crate) mod native_file;
 mod schema;
 #[cfg(test)]
 mod tests;
@@ -79,6 +80,8 @@ pub struct Record {
     mcp: Option<mcp::Provenance>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     native_build: Option<native_build::Observation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_file: Option<native_file::Observation>,
 }
 #[derive(Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -170,7 +173,9 @@ fn prunable(record: &Record, owner: Result<Access>) -> bool {
     // The effect state, not the transport kind, determines uncertainty. HTTP
     // and future tool kinds must not erase the only receipt of a possible
     // external mutation, including after process/mission changes.
-    if matches!(record.effect.as_str(), "possible" | "unknown") {
+    if matches!(record.effect.as_str(), "possible" | "unknown")
+        || (record.native_file.is_some() && record.mission_id.is_some())
+    {
         return false;
     }
     terminal(&record.state)
@@ -217,6 +222,7 @@ fn same_capture(record: &Record, captured: &Record) -> Result<()> {
         || record.function != captured.function
         || record.mcp != captured.mcp
         || record.native_build != captured.native_build
+        || record.native_file != captured.native_file
     {
         return Err("stale-approval".into());
     }
@@ -469,6 +475,7 @@ fn read_ledger(store: &session_file::SessionFile, path: &Path) -> Result<Ledger>
             || (record.kind == "mcp") != record.mcp.is_some()
             || record.mcp.as_ref().is_some_and(|m| m.validate().is_err())
             || !native_build::valid_record(record)
+            || !native_file::valid_record(record)
             || (record.kind == "wasi") != record.function.is_some()
             || record
                 .function
@@ -495,7 +502,7 @@ fn read_ledger(store: &session_file::SessionFile, path: &Path) -> Result<Ledger>
             )
             || !matches!(
                 record.effect.as_str(),
-                "none" | "possible" | "unknown" | "reported"
+                "none" | "possible" | "unknown" | "reported" | "reconciled"
             )
             || schema::bounded_json(
                 &serde_json::to_value(record).map_err(|_| "tool-execution-corrupt")?,
@@ -702,6 +709,13 @@ fn effect_reference(record: &Record, attribution: &str, task: Option<&str>) -> R
         reference["nativeBuild"] =
             serde_json::to_value(observation).map_err(|_| "tool-execution-corrupt")?;
     }
+    if let Some(observation) = &record.native_file {
+        reference["nativeId"] = json!(record.native_id);
+        reference["createdAt"] = json!(record.created_at);
+        reference["updatedAt"] = json!(record.updated_at);
+        reference["nativeFile"] =
+            serde_json::to_value(observation).map_err(|_| "tool-execution-corrupt")?;
+    }
     Ok(reference)
 }
 
@@ -831,6 +845,7 @@ fn native_browser_effect_record(owner: Access, consumed_approval: &str) -> Recor
         function: None,
         mcp: None,
         native_build: None,
+        native_file: None,
     }
 }
 
@@ -1038,6 +1053,7 @@ fn resolve(app: &tauri::AppHandle, request: &Request, window: &str) -> Result<Pr
         confinement: None,
         mcp: mcp.as_ref().map(|m| m.provenance.clone()),
         native_build: None,
+        native_file: None,
         function: if matches!(definition.binding, Binding::Wasi { .. }) {
             Some(definition.binding.clone())
         } else {

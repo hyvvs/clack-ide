@@ -18,7 +18,146 @@ const receipt: MissionCompletionReview = {
   },
 };
 
+const localRun = { ...run, workspaceId: "local:/project" };
+type FilesystemProof = NonNullable<MissionCompletionReview["reconciledEffects"]>[number];
+const filesystemProof: FilesystemProof = {
+  authority: "native-filesystem-observation-v1",
+  effectId: `tf-file-${"1".repeat(64)}`,
+  effectReceiptDigest: "2".repeat(64),
+  sessionId: receipt.sessionId,
+  workspaceId: localRun.workspaceId,
+  execution: receipt.execution,
+  argumentsDigest: "3".repeat(64),
+  intent: {
+    operation: "file_create", rootDigest: "4".repeat(64), cwdDigest: "5".repeat(64),
+    pathDigests: ["6".repeat(64)], requestDigest: "7".repeat(64), policyDigest: "8".repeat(64),
+    expectedBefore: null, expectedAfter: "9".repeat(64),
+  },
+  receipt: {
+    digest: "0".repeat(64), startedAt: 12, endedAt: 13, terminal: "completed",
+    effect: "Observed", attempted: true, beforeSha256: null, intendedSha256: "9".repeat(64),
+    afterSha256: "9".repeat(64), beforeExists: false, afterExists: true,
+    sourceAfterExists: null, destinationBeforeExists: null, bytesAffected: 8,
+  },
+};
+const moveProof: FilesystemProof = {
+  ...filesystemProof,
+  intent: {
+    ...filesystemProof.intent, operation: "file_move", pathDigests: ["6".repeat(64), "a".repeat(64)],
+    expectedBefore: "9".repeat(64), expectedAfter: "9".repeat(64),
+  },
+  receipt: {
+    ...filesystemProof.receipt, beforeSha256: "9".repeat(64), intendedSha256: null,
+    beforeExists: true, sourceAfterExists: false, destinationBeforeExists: false,
+  },
+};
+function artifactReviewWithEffect(proof: FilesystemProof = filesystemProof): MissionCompletionReview {
+  const first = {
+    criterionId: "report", requirementId: "deliver", instructionId: "one", instructionDigest: "b".repeat(64),
+    admission: receipt.execution, authority: "native-workspace-observation", kind: "artifact-text-equals",
+    state: "verified-complete", path: "report.txt", expectedSha256: "c".repeat(64),
+    observedSha256: "c".repeat(64), canonicalPathDigest: filesystemProof.intent.pathDigests[0],
+  } as const;
+  const second = {
+    ...first, criterionId: "summary", requirementId: "summarize", path: "summary.txt",
+    expectedSha256: "d".repeat(64), observedSha256: "d".repeat(64), canonicalPathDigest: "e".repeat(64),
+  };
+  return {
+    ...receipt,
+    obligations: [
+      { kind: "instruction", id: 1, state: "verified-complete", reason: "matched" },
+      { kind: "requirement", id: "deliver", state: "verified-complete", reason: "matched" },
+      { kind: "requirement", id: "summarize", state: "verified-complete", reason: "matched" },
+      { kind: "criterion", id: "report", state: "verified-complete", reason: "matched" },
+      { kind: "criterion", id: "summary", state: "verified-complete", reason: "matched" },
+      { kind: "native-effect", id: proof.effectId, state: "verified-complete", reason: "native-filesystem-effect-independently-observed" },
+    ],
+    verification: { kind: "artifact-criteria-v2", workspaceId: localRun.workspaceId, criteria: [first, second], superseded: [] },
+    reconciledEffects: [proof],
+  };
+}
+
 describe("native completion receipt", () => {
+  it("accepts multiple independently verified artifact criteria alongside a direct native filesystem receipt", () => {
+    const report = artifactReviewWithEffect();
+    expect(completionReviewForRun(report, receipt.sessionId, localRun)).toEqual(report);
+    for (const change of [
+      { workspaceId: "local:/other" }, { checkoutId: "local:/foreign" }, { peerTaskId: "child" },
+      { workspaceRoot: "/project", checkoutRoot: "/other" },
+    ]) expect(completionReviewForRun(report, receipt.sessionId, { ...localRun, ...change })).toBeNull();
+  });
+
+  it("rejects malformed, missing, duplicate and foreign filesystem proof coverage", () => {
+    const report = artifactReviewWithEffect();
+    const check = (value: unknown) => completionReviewForRun(value, receipt.sessionId, localRun);
+    for (const changed of [
+      null, { authority: "model" }, { effectId: "invalid" }, { sessionId: "foreign" },
+      { workspaceId: "local:/foreign" }, { execution: { ...receipt.execution, missionId: "foreign" } },
+      { execution: { ...receipt.execution, executionGeneration: 2 } }, { effectReceiptDigest: "invalid" },
+      { argumentsDigest: undefined }, { intent: undefined }, { receipt: undefined },
+      { intent: { ...filesystemProof.intent, requestDigest: "invalid" } },
+      { receipt: { ...filesystemProof.receipt, terminal: "failed" } },
+      { receipt: { ...filesystemProof.receipt, effect: "Unknown" } },
+      { receipt: { ...filesystemProof.receipt, attempted: false } },
+      { receipt: { ...filesystemProof.receipt, endedAt: report.endedAt + 1 } },
+      { receipt: { ...filesystemProof.receipt, startedAt: receipt.execution.startedAt - 1 } },
+      { receipt: { ...filesystemProof.receipt, afterSha256: "a".repeat(64) } },
+      { receipt: { ...filesystemProof.receipt, bytesAffected: 512 * 1024 + 1 } },
+    ]) expect(check({ ...report, reconciledEffects: [changed === null ? null : { ...filesystemProof, ...changed }] })).toBeNull();
+    for (const proofs of [undefined, [], [filesystemProof, filesystemProof], [{ ...filesystemProof, effectId: `tf-file-${"a".repeat(64)}` }]]) {
+      expect(check({ ...report, reconciledEffects: proofs })).toBeNull();
+    }
+    const effect = report.obligations.find(row => row.kind === "native-effect");
+    const otherRows = report.obligations.filter(row => row.kind !== "native-effect");
+    for (const obligations of [
+      otherRows, [...report.obligations, effect],
+      [...otherRows, { ...effect, kind: "unattributed-effect" }],
+      [...otherRows, { ...effect, reason: "model-claimed-success" }],
+      [...otherRows, { ...effect, state: "attempted-unverified" }],
+    ]) expect(check({ ...report, obligations })).toBeNull();
+    // The effect witness must be valid even when completion itself is unverified.
+    expect(check({ ...report, outcome: "unverified", verification: null, reconciledEffects: [] })).toBeNull();
+  });
+
+  it("requires distinct move source and destination and their corresponding historical observations", () => {
+    const report = artifactReviewWithEffect(moveProof);
+    const check = (value: unknown) => completionReviewForRun(value, receipt.sessionId, localRun);
+    expect(check(report)).toEqual(report);
+    for (const intent of [
+      { ...moveProof.intent, pathDigests: [moveProof.intent.pathDigests[0]] },
+      { ...moveProof.intent, pathDigests: [moveProof.intent.pathDigests[0], moveProof.intent.pathDigests[0]] },
+      { ...moveProof.intent, expectedAfter: "b".repeat(64) },
+      { ...moveProof.intent, expectedBefore: "b".repeat(64) },
+    ]) expect(check({ ...report, reconciledEffects: [{ ...moveProof, intent }] })).toBeNull();
+    for (const facts of [
+      { sourceAfterExists: true }, { destinationBeforeExists: true }, { afterExists: false },
+      { sourceAfterExists: null }, { destinationBeforeExists: null },
+      { beforeSha256: "b".repeat(64) }, { afterSha256: "b".repeat(64) },
+    ]) expect(check({ ...report, reconciledEffects: [{ ...moveProof, receipt: { ...moveProof.receipt, ...facts } }] })).toBeNull();
+  });
+
+  it("keeps a reconciled file effect separate from unknown effects and current artifact correctness", () => {
+    const report = artifactReviewWithEffect();
+    const check = (value: unknown) => completionReviewForRun(value, receipt.sessionId, localRun);
+    const verification = report.verification;
+    if (verification?.kind !== "artifact-criteria-v2") throw new Error("Missing artifact fixture");
+    // The same path was historically created with different bytes. Its current
+    // criterion still needs its own independent observation.
+    expect(verification.criteria[0].canonicalPathDigest).toBe(filesystemProof.intent.pathDigests[0]);
+    expect(verification.criteria[0].observedSha256).not.toBe(filesystemProof.receipt.afterSha256);
+    expect(check(report)).toEqual(report);
+    expect(check({ ...report, verification: { ...verification, criteria: [
+      { ...verification.criteria[0], observedSha256: filesystemProof.receipt.afterSha256 }, verification.criteria[1],
+    ] } })).toBeNull();
+    expect(check({ ...report, verification: null })).toBeNull();
+    const unknown = { ...report, outcome: "uncertain-external-outcome", obligations: [
+      ...report.obligations, { kind: "native-effect", id: "unknown", state: "uncertain-external-outcome", reason: "native-outcome-not-semantic-proof" },
+    ] };
+    expect(check(unknown)).toEqual(unknown);
+    expect(check({ ...unknown, outcome: "verified" })).toBeNull();
+    expect(check({ ...unknown, obligations: unknown.obligations.map(row => row.id === "unknown"
+      ? { ...row, state: "verified-complete" } : row) })).toBeNull();
+  });
   it("keeps a native pinned build exit observation separate from uncertain external effects", () => {
     const workspaceRun = { ...run, workspaceId: "local:/project" };
     const criterion = {

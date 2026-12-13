@@ -258,6 +258,7 @@ pub(super) fn with_snapshot_locked<T>(
     if !review {
         for effect in effects.iter_mut().chain(unattributed.iter_mut()) {
             super::custom_tools::execution::native_build::compact_context(effect);
+            super::custom_tools::execution::native_file::compact_context(effect);
         }
     }
     projection["toolEffects"] = json!(effects);
@@ -364,7 +365,7 @@ fn hydrate_results(
     Ok(())
 }
 
-fn project(
+pub(super) fn project(
     meta: &Value,
     transcript: &Value,
     todos: &Value,

@@ -562,6 +562,17 @@ pub(in crate::modules::conversation_memory) fn completion_source_revision(
     (direct_completion_access(registry, originals).ok()? == (access, root)).then_some(revision)
 }
 
+/// Reuse the same direct-workspace authorization for historical native effect
+/// identity, without treating a current matching artifact as effect evidence.
+pub(in crate::modules::conversation_memory) fn completion_root(
+    registry: &WorkspaceRegistry,
+    originals: &Originals,
+) -> Option<PathBuf> {
+    direct_completion_access(registry, originals)
+        .ok()
+        .map(|(_, root)| root)
+}
+
 pub(in crate::modules::conversation_memory) fn checkpoint_observation(
     registry: &WorkspaceRegistry,
     originals: &Originals,
