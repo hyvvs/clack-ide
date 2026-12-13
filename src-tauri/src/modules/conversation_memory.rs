@@ -29,7 +29,7 @@ mod mission;
 mod mission_completion;
 mod mission_context;
 mod mission_criteria;
-mod mission_decisions;
+pub(crate) mod mission_decisions;
 pub mod peer_ledger;
 pub mod project;
 pub mod reasoning_effort;

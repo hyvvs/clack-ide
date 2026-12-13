@@ -2,6 +2,7 @@ import type { UIMessage } from "ai";
 import { useEffect, useMemo, useState } from "react";
 import { native } from "../lib/native";
 import { loadMissionCompletion, type MissionCompletionReview } from "../lib/missionCompletion";
+import { confirmMissionDecision, type MissionDecisionReview } from "../lib/missionDecisions";
 import {
   inspectRunObligations,
   type RunObligationReport,
@@ -42,9 +43,15 @@ export function RunObligationStatus({
   const peerTasks = usePeerTaskStore((s) => s.tasks);
   const terminalReview = useChatStore((s) => s.runtimeBySession[sessionId]?.completionReview);
   const nativeReviewRequired = run.state === "completed" && !!run.missionId;
+  const decisionScope = `${sessionId}:${run.missionId ?? ""}:${run.executionGeneration ?? ""}`;
+  const [decisionInteraction, setDecisionInteraction] = useState<{
+    scope: string; pending: boolean; error?: string;
+  } | null>(null);
+  const [decisionRefresh, setDecisionRefresh] = useState(0);
   const [completion, setCompletion] = useState<{
     run: SessionRun; messages: UIMessage[]; todos: typeof todos;
     peerTasks: typeof peerTasks; terminalReview: typeof terminalReview;
+    decisionRefresh: number;
     review: MissionCompletionReview | null;
   } | null>(null);
   useEffect(() => {
@@ -61,7 +68,7 @@ export function RunObligationStatus({
         .catch(() => null)
         .then(review => {
           if (active && sequence === request)
-            setCompletion({ run, messages, todos, peerTasks, terminalReview, review });
+            setCompletion({ run, messages, todos, peerTasks, terminalReview, decisionRefresh, review });
         });
     };
     refresh();
@@ -72,10 +79,28 @@ export function RunObligationStatus({
       window.clearInterval(timer);
       window.removeEventListener("focus", refresh);
     };
-  }, [nativeReviewRequired, sessionId, run, messages, todos, peerTasks, terminalReview]);
+  }, [nativeReviewRequired, sessionId, run, messages, todos, peerTasks, terminalReview, decisionRefresh]);
   const nativeReview = completion?.run === run && completion.messages === messages &&
     completion.todos === todos && completion.peerTasks === peerTasks &&
-    completion.terminalReview === terminalReview ? completion.review : null;
+    completion.terminalReview === terminalReview && completion.decisionRefresh === decisionRefresh ? completion.review : null;
+  const decisionPending = decisionInteraction?.scope === decisionScope && decisionInteraction.pending;
+  const confirmDecision = async (decision: MissionDecisionReview) => {
+    if (decisionPending || !nativeReview || run.peerTaskId != null) return;
+    setDecisionInteraction({ scope: decisionScope, pending: true });
+    try {
+      await confirmMissionDecision(sessionId, decision);
+      // Only a new native review, never the successful button click itself,
+      // is evidence of recorded confirmation.
+      setCompletion(null);
+      setDecisionRefresh(value => value + 1);
+      setDecisionInteraction(current => current?.scope === decisionScope
+        ? { scope: decisionScope, pending: false } : current);
+    } catch (error) {
+      setDecisionInteraction(current => current?.scope === decisionScope
+        ? { scope: decisionScope, pending: false, error: String(error).includes("confirmation_declined")
+          ? "Decision confirmation declined." : "Confirmation could not be recorded. Refresh and review the current decision." } : current);
+    }
+  };
   const [witness, setWitness] = useState<{
     key: string;
     revision: string | null;
@@ -163,6 +188,9 @@ export function RunObligationStatus({
       report={report}
       nativeReviewRequired={nativeReviewRequired}
       nativeReview={nativeReview}
+      onConfirmDecision={run.peerTaskId == null ? decision => void confirmDecision(decision) : undefined}
+      decisionPending={decisionPending}
+      decisionError={decisionInteraction?.scope === decisionScope ? decisionInteraction.error : undefined}
       continuation={continuation}
       lastSourceObservation={
         witness?.key === witnessKey ? witness.observedAt : undefined
@@ -177,11 +205,17 @@ export function RunObligationEvidence({
   lastSourceObservation,
   nativeReviewRequired = false,
   nativeReview,
+  onConfirmDecision,
+  decisionPending = false,
+  decisionError,
 }: {
   report: RunObligationReport;
   lastSourceObservation?: number;
   nativeReviewRequired?: boolean;
   nativeReview?: MissionCompletionReview | null;
+  onConfirmDecision?: (decision: MissionDecisionReview) => void;
+  decisionPending?: boolean;
+  decisionError?: string;
   continuation:
     | "continue"
     | "explicit-limit-extension"
@@ -222,6 +256,26 @@ export function RunObligationEvidence({
               {row.kind} {row.id}: {row.state.replace(/-/g, " ")} — {row.reason.replace(/-/g, " ")}
             </div>
           ))}
+        </div>
+      ) : null}
+      {nativeReviewRequired && nativeReview?.decisions?.length ? (
+        <div className="flex flex-col gap-1">
+          <div className="font-medium text-[var(--clack-text-1)]">Admitted decisions</div>
+          <div>Native confirmation records consent to the exact statement, not identity, tool permission or verified fulfillment.</div>
+          {nativeReview.decisions.map(decision => (
+            <div key={decision.instructionId} className="break-words">
+              <span className="font-medium">{decision.id}: </span>{decision.content}
+              <div>{decision.state === "superseded" ? "Declared superseded" : decision.state} — {decision.acceptance === "native-user-confirmed"
+                ? "confirmed in native dialog" : "not independently confirmed"}</div>
+              {decision.state === "active" && decision.acceptance === "not-attested" && onConfirmDecision ? (
+                <button type="button" className="clack-ai-block px-2 py-1 text-[var(--clack-text-1)] disabled:opacity-50"
+                  disabled={decisionPending} onClick={() => onConfirmDecision(decision)}>
+                  Review and confirm decision
+                </button>
+              ) : null}
+            </div>
+          ))}
+          {decisionError ? <div role="status">{decisionError}</div> : null}
         </div>
       ) : null}
       <div className="break-words">{report.terminalReason}</div>

@@ -509,6 +509,7 @@ fn project(
             projection
         })
         .collect();
+    super::mission_decisions::apply_attestations(meta, transcript, &mut decisions)?;
     super::mission_decisions::associate(meta, todos, &task_refs, &mut decisions)?;
     super::mission_criteria::associate(meta, &todos["todos"], &task_refs, &mut criteria)?;
     let mut requirements = todos.clone();
@@ -567,6 +568,46 @@ mod tests {
         assert_eq!(records[1]["state"], "active");
         assert_eq!(records[1]["instructionId"], "two");
         assert_eq!(records[1]["authority"], "admitted-user-role");
+    }
+
+    #[test]
+    fn native_decision_confirmation_is_source_bound_and_not_fulfillment() {
+        let mut source = transcript();
+        source["messages"][0]["parts"][0]["text"] =
+            json!(r#"{"clackDecision":1,"id":"storage","content":"Use existing ledger"}"#);
+        let receipt = json!({"kind":"native-decision-confirmation-v1", "sessionId":"chat", "decisionId":"storage",
+            "instructionId":"one", "sourceDigest":super::super::hash(&source["messages"][0]).unwrap(),
+            "confirmationExecution":{"missionId":A,"missionRevision":1,"executionGeneration":1,"startedAt":10},
+            "confirmedAt":11});
+        source["decisionAttestations"] = json!([receipt]);
+        let todos = json!({"revision":0,"todos":[]});
+        let peers = json!({"revision":0,"tasks":[]});
+        let mut ended = meta();
+        ended["run"]["state"] = json!("completed");
+        ended["run"]["endedAt"] = json!(30);
+        let mut packet = project(&ended, &source, &todos, &peers, &[ended.clone()]).unwrap();
+        assert_eq!(
+            packet["decisions"][0]["acceptance"],
+            "native-user-confirmed"
+        );
+        assert_eq!(packet["decisions"][0]["confirmation"], receipt);
+        packet["toolEffects"] = json!([]);
+        packet["unattributedToolEffects"] = json!([]);
+        let review = super::super::mission_completion::assess(&ended, &packet, &source).unwrap();
+        assert_ne!(review["outcome"], "verified");
+        assert!(review["obligations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["kind"] == "decision" && row["state"] == "attempted-unverified"));
+        for field in ["sessionId", "decisionId", "instructionId", "sourceDigest"] {
+            let mut altered = source.clone();
+            altered["decisionAttestations"][0][field] = json!("foreign");
+            assert!(project(&ended, &altered, &todos, &peers, &[ended.clone()]).is_err());
+        }
+        let mut forged = packet.clone();
+        forged["decisions"][0]["confirmation"]["confirmedAt"] = json!(12);
+        assert!(super::super::mission_completion::assess(&ended, &forged, &source).is_err());
     }
 
     #[test]

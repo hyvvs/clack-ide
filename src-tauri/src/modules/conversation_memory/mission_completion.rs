@@ -660,17 +660,27 @@ pub(super) fn assess_with_registry(
             }
         }
     }
-    if let Some(decisions) = projection.get("decisions") {
-        for decision in decisions
-            .as_array()
-            .ok_or("mission_completion_invalid_decisions")?
-        {
+    let decision_originals = mission::reconstruction_instructions(meta, &transcript["messages"])?;
+    let mut decisions = super::mission_decisions::reconstruct(meta, &decision_originals)?;
+    super::mission_decisions::apply_attestations(meta, transcript, &mut decisions)?;
+    super::mission_decisions::associate(meta, &projection["requirements"], tasks, &mut decisions)?;
+    if (!decisions.is_empty() || projection.get("decisions").is_some())
+        && json!(decisions) != projection["decisions"]
+    {
+        return Err("mission_completion_decision_projection_mismatch".into());
+    }
+    {
+        for decision in &decisions {
             let (state, reason) = match decision["state"].as_str() {
                 Some("superseded") => continue,
                 Some("conflicted") => (State::Blocked, "unresolved-decision-contradiction"),
                 Some("active") if decision["associationStatus"] != "resolved" => {
                     (State::Blocked, "decision-association-unresolved")
                 }
+                Some("active") if decision["acceptance"] == "native-user-confirmed" => (
+                    State::Unverified,
+                    "confirmed-decision-not-independent-proof",
+                ),
                 Some("active") => (
                     State::Unverified,
                     "decision-declaration-not-independent-proof",
@@ -858,6 +868,7 @@ pub(super) fn assess_with_registry(
             "verification": verification}))?,
         "outcome": outcome,
         "obligations": rows,
+        "decisions": decisions,
         "verification": verification,
     }))
 }

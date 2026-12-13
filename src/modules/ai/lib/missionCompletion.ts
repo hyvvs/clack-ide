@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { SessionRun, TranscriptExecution } from "./sessions";
+import { decisionReviews, type MissionDecisionReview } from "./missionDecisions";
 
 export type CompletionOutcome = "verified" | "unverified" | "unfinished" | "failed" | "blocked" | "uncertain-external-outcome";
 export type CompletionObligationState = "not-attempted" | "in-progress" | "attempted-unverified" |
@@ -30,6 +31,7 @@ export type MissionCompletionReview = {
   sourceDigest: string;
   outcome: CompletionOutcome;
   obligations: { kind: string; id: string | number; state: CompletionObligationState; reason: string }[];
+  decisions?: MissionDecisionReview[];
   verification:
     | { kind: "exact-response-v1"; instructionId: string; instructionDigest: string; responseId: string; responseDigest: string }
     | { kind: "artifact-digest-v1"; instructionId: string; instructionDigest: string; workspaceId: string | null; path: string; expectedSha256: string; observedSha256?: string; canonicalPathDigest?: string }
@@ -152,7 +154,9 @@ export function completionReviewForRun(value: unknown, sessionId: string, run: S
       report.obligations.some(row => !row || typeof row.kind !== "string" ||
         (typeof row.id !== "string" && typeof row.id !== "number") ||
         !states.has(row.state) || typeof row.reason !== "string")) return null;
+  if (report.decisions !== undefined && !decisionReviews(report.decisions, sessionId, report.execution)) return null;
   if (report.outcome === "verified") {
+    if (report.decisions?.some(record => record.state !== "superseded")) return null;
     const proof = report.verification;
     if (!proof || report.obligations.some(row => row.state !== "verified-complete")) return null;
     if (proof.kind === "artifact-criteria-v2") {

@@ -1,6 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { inspectRunObligations } from "../lib/runObligations";
+import type { MissionDecisionReview } from "../lib/missionDecisions";
 import {
   RunObligationEvidence,
   RunObligationStatus,
@@ -110,5 +111,29 @@ describe("R3a visible run evidence", () => {
     expect(html).toContain("verified at native snapshot (explicit artifact criteria)");
     expect(html).toContain("not ongoing permission or verification of later changes");
     expect(html).not.toContain("exact response only");
+  });
+  it("offers native confirmation only for an active unattested statement, not fulfillment", () => {
+    const report = inspectRunObligations({ sessionId: "chat", workspaceId: null, todos: [],
+      run: { state: "completed", startedAt: 1 }, messages: [] });
+    const execution = { missionId: "m", missionRevision: 1, executionGeneration: 1, startedAt: 1 };
+    const decision: MissionDecisionReview = { id: "choice", instructionId: "one", sourceDigest: "a".repeat(64),
+      execution, content: "Use existing ledger", authority: "admitted-user-role", acceptance: "not-attested",
+      state: "active", associationStatus: "resolved", requirementIds: [], taskIds: [], supersedes: [], contradicts: [] };
+    const review = (decisions: MissionDecisionReview[]) => renderToStaticMarkup(
+      <RunObligationEvidence report={report} continuation="new-instruction" nativeReviewRequired onConfirmDecision={() => {}}
+        nativeReview={{ sessionId: "chat", execution, endedAt: 2, transcriptRevision: 3, requirementRevision: 4, peerRevision: 5,
+          sourceDigest: "b".repeat(64), outcome: "unverified", verification: null,
+          obligations: [{ kind: "decision", id: "choice", state: "attempted-unverified", reason: "independent-semantic-review-required" }], decisions }} />,
+    );
+    expect(review([decision])).toContain("Review and confirm decision");
+    expect(review([{ ...decision, state: "conflicted" }])).not.toContain("Review and confirm decision");
+    const confirmed: MissionDecisionReview = { ...decision, acceptance: "native-user-confirmed",
+      confirmation: { kind: "native-decision-confirmation-v1", sessionId: "chat", decisionId: decision.id,
+        instructionId: decision.instructionId, sourceDigest: decision.sourceDigest, confirmationExecution: execution, confirmedAt: 3 } };
+    const html = review([confirmed]);
+    expect(html).toContain("confirmed in native dialog");
+    expect(html).toContain("not identity, tool permission or verified fulfillment");
+    expect(html).not.toContain("Review and confirm decision");
+    expect(html).not.toContain("verified at native snapshot");
   });
 });

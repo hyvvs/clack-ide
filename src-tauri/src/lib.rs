@@ -307,6 +307,7 @@ pub fn run() {
             modules::conversation_memory::project::project_memory_load,
             modules::conversation_memory::project::project_memory_propose,
             modules::conversation_memory::project::project_memory_decide,
+            modules::conversation_memory::mission_decisions::conversation_mission_confirm_decision,
             modules::conversation_memory::project::project_memory_inspect,
             modules::conversation_memory::project::freshness::project_memory_verify,
             modules::conversation_memory::project::freshness::project_memory_revalidate,

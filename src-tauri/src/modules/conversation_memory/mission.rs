@@ -427,6 +427,33 @@ pub(super) fn retained_execution_instruction(
     Ok(None)
 }
 
+/// An exact retained execution may attest only instructions already admitted
+/// in its own mission, not later instructions or another mission's history.
+pub(super) fn instruction_admitted_at(
+    meta: &Value,
+    instruction_id: &str,
+    execution: &Value,
+) -> Result<bool> {
+    let Some((mission, history)) = lineage(meta)? else {
+        return Ok(false);
+    };
+    let execution: TranscriptExecution = serde_json::from_value(execution.clone())
+        .map_err(|_| "mission_context_execution_invalid")?;
+    let mut generation = 0;
+    for record in history.iter().chain(std::iter::once(&mission)) {
+        if execution_matches(record, generation, &execution) {
+            return Ok(record
+                .instruction_ids
+                .iter()
+                .take(execution.mission_revision as usize)
+                .flatten()
+                .any(|id| id == instruction_id));
+        }
+        generation = record.generation;
+    }
+    Ok(false)
+}
+
 pub(super) fn reconstruction_instructions(meta: &Value, messages: &Value) -> Result<Vec<Value>> {
     let Some((mission, _)) = lineage(meta)? else {
         return Err("mission_context_identity_missing".into());

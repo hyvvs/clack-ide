@@ -101,4 +101,33 @@ describe("native completion receipt", () => {
     expect(completionReviewForRun({ ...unresolved, outcome: "uncertain-external-outcome", verification: null }, "chat-a", run)?.outcome)
       .toBe("uncertain-external-outcome");
   });
+
+  it("retains native decision consent without treating it as fulfillment", () => {
+    const confirmation = {
+      kind: "native-decision-confirmation-v1", sessionId: receipt.sessionId,
+      decisionId: "choice", instructionId: "one", sourceDigest: "b".repeat(64),
+      confirmationExecution: receipt.execution, confirmedAt: 21,
+    };
+    const decision = {
+      id: "choice", instructionId: "one", content: "Use the ledger",
+      sourceDigest: confirmation.sourceDigest, execution: receipt.execution,
+      authority: "admitted-user-role", acceptance: "native-user-confirmed",
+      state: "active", associationStatus: "resolved", requirementIds: [], taskIds: [],
+      supersedes: [], contradicts: [], confirmation,
+    };
+    const report = { ...receipt, outcome: "unverified", verification: null,
+      decisions: [decision], obligations: [...receipt.obligations,
+        { kind: "decision", id: "choice", state: "attempted-unverified", reason: "confirmed-decision-not-independent-proof" }] };
+    const check = (value: unknown) => completionReviewForRun(value, "chat-a", run);
+    expect(check(report)).toEqual(report);
+    expect(check({ ...receipt, decisions: [decision] })).toBeNull();
+    for (const change of [
+      { sessionId: "foreign" }, { decisionId: "other" }, { instructionId: "other" },
+      { sourceDigest: "d".repeat(64) }, { confirmedAt: 9 },
+      { confirmationExecution: { ...receipt.execution, executionGeneration: 2 } },
+      { approval: true },
+    ]) expect(check({ ...report, decisions: [{ ...decision, confirmation: { ...confirmation, ...change } }] })).toBeNull();
+    expect(check({ ...report, decisions: [{ ...decision, confirmation: undefined }] })).toBeNull();
+    expect(check({ ...report, decisions: [decision, decision] })).toBeNull();
+  });
 });

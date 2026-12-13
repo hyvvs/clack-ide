@@ -93,6 +93,24 @@ describe("deterministic mission context", () => {
     expect(packet).not.toContain(first.content);
     expect(packet).toContain('"acceptance":"not-attested"');
     expect(compileMissionContext(JSON.parse(JSON.stringify(linked)), session, messages)).toBe(packet);
+    const confirmation = { kind: "native-decision-confirmation-v1", sessionId: session.id,
+      decisionId: first.id, instructionId: "one", sourceDigest: records[0].sourceDigest,
+      confirmationExecution: { ...initial, executionGeneration: 2 }, confirmedAt: 12 };
+    const confirmed = { ...records[0], acceptance: "native-user-confirmed", confirmation };
+    const accepted = compileMissionContext({ ...linked, decisions: [confirmed, records[1]] }, session, messages);
+    expect(accepted).toContain('"acceptance":"native-user-confirmed"');
+    expect(accepted).toContain('"confirmation":{"confirmedAt":12,"executionGeneration":2,"missionRevision":1}');
+    expect(accepted).toContain("not identity, permissions or fulfillment");
+    for (const forged of [
+      { ...confirmation, sessionId: "foreign" },
+      { ...confirmation, decisionId: second.id },
+      { ...confirmation, instructionId: "two" },
+      { ...confirmation, sourceDigest: "b".repeat(64) },
+      { ...confirmation, confirmationExecution: { ...initial, executionGeneration: 3 } },
+      { ...confirmation, confirmedAt: 9 },
+      { ...confirmation, permission: true },
+    ]) expect(() => compileMissionContext({ ...linked, decisions: [{ ...confirmed, confirmation: forged }, records[1]] }, session, messages)).toThrow();
+    expect(() => compileMissionContext({ ...linked, decisions: [{ ...confirmed, confirmation: undefined }, records[1]] }, session, messages)).toThrow(/decision/i);
     for (const invalid of [
       { ...records[1], acceptance: "user-approved" },
       { ...records[1], content: "Modified content" },

@@ -1,4 +1,6 @@
-use super::{atomic_write, mission, peer_ledger, validate_session_entries, Result};
+use super::{
+    atomic_write, mission, mission_decisions, peer_ledger, validate_session_entries, Result,
+};
 use serde_json::{Map, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -28,6 +30,30 @@ fn transcript_revision(cache: &Map<String, Value>, id: &str) -> Result<u64> {
             .filter(|rev| *rev > 0 && *rev <= MAX_TRANSCRIPT_REVISION)
             .ok_or_else(|| "transcript_revision_invalid".into()),
     }
+}
+
+fn decision_attestations_key(id: &str) -> String {
+    format!("decision-attestations:{id}")
+}
+
+fn decision_source(cache: &Map<String, Value>, id: &str) -> Result<(Value, Value)> {
+    super::valid_id(id)?;
+    let sessions = cache
+        .get("sessions")
+        .and_then(Value::as_array)
+        .ok_or("memory_invalid_sessions")?;
+    validate_session_entries(sessions)?;
+    let meta = sessions
+        .iter()
+        .find(|meta| meta["id"].as_str() == Some(id))
+        .ok_or("memory_missing_session")?
+        .clone();
+    let mut transcript = serde_json::json!({"revision":transcript_revision(cache, id)?,
+        "messages":cache.get(&format!("messages:{id}"))});
+    if let Some(receipts) = cache.get(&decision_attestations_key(id)) {
+        transcript["decisionAttestations"] = receipts.clone();
+    }
+    Ok((meta, transcript))
 }
 
 fn next_transcript_revision(
@@ -312,15 +338,19 @@ impl SessionFile {
                     super::valid_id(id)?;
                     let key = format!("messages:{id}");
                     let revision = transcript_revision(cache, id)?;
+                    let attestations_key = decision_attestations_key(id);
                     if revision != transcript_revision(&disk, id)?
                         || cache.get(&key) != disk.get(&key)
+                        || cache.get(&attestations_key) != disk.get(&attestations_key)
                     {
                         return Err("mission_context_source_not_durable".into());
                     }
-                    Ok((
-                        id.to_owned(),
-                        serde_json::json!({"revision":revision,"messages":disk.get(&key)}),
-                    ))
+                    let mut transcript =
+                        serde_json::json!({"revision":revision,"messages":disk.get(&key)});
+                    if let Some(receipts) = disk.get(&attestations_key) {
+                        transcript["decisionAttestations"] = receipts.clone();
+                    }
+                    Ok((id.to_owned(), transcript))
                 })
                 .collect()
         })
@@ -333,6 +363,93 @@ impl SessionFile {
             }
             Ok(())
         })
+    }
+
+    pub(super) fn capture_decision_confirmation(
+        &self,
+        path: &Path,
+        session_id: &str,
+        mission_id: &str,
+        decision_id: &str,
+        source_digest: &str,
+    ) -> Result<mission_decisions::ConfirmationCapture> {
+        self.with_cache(path, |cache| {
+            if *cache != Self::read_file(path)? {
+                return Err("mission_context_source_not_durable".into());
+            }
+            let (meta, transcript) = decision_source(cache, session_id)?;
+            mission_decisions::capture(&meta, &transcript, mission_id, decision_id, source_digest)
+        })
+    }
+
+    /// Only the native dialog path calls this after affirmative consent.
+    /// The caller cannot supply a receipt or substitute the captured statement.
+    pub(super) fn confirm_decision(
+        &self,
+        path: &Path,
+        capture: &mission_decisions::ConfirmationCapture,
+        confirmed_at: u64,
+    ) -> Result<()> {
+        self.confirm_decision_with(path, capture, confirmed_at, atomic_write)
+    }
+
+    fn confirm_decision_with(
+        &self,
+        path: &Path,
+        capture: &mission_decisions::ConfirmationCapture,
+        confirmed_at: u64,
+        persist: impl FnOnce(&Path, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let mut guard = self.0.lock().map_err(|e| e.to_string())?;
+        if guard.is_none() {
+            *guard = Some(Self::read_file(path)?);
+        }
+        let cache = guard.as_ref().ok_or("session_store_unavailable")?;
+        if *cache != Self::read_file(path)? {
+            return Err("mission_context_source_not_durable".into());
+        }
+        let id = capture.meta["id"]
+            .as_str()
+            .ok_or("memory_missing_session")?;
+        let (meta, mut transcript) = decision_source(cache, id)?;
+        let current = mission_decisions::capture(
+            &meta,
+            &transcript,
+            capture.meta["mission"]["id"]
+                .as_str()
+                .ok_or("mission_identity_missing")?,
+            capture.decision["id"]
+                .as_str()
+                .ok_or("mission_decision_confirmation_invalid")?,
+            capture.decision["sourceDigest"]
+                .as_str()
+                .ok_or("mission_decision_confirmation_invalid")?,
+        )?;
+        if current != *capture {
+            return Err("mission_decision_confirmation_source_changed".into());
+        }
+        let key = decision_attestations_key(id);
+        let mut receipts = match cache.get(&key) {
+            Some(value) => value
+                .as_array()
+                .ok_or("mission_decision_confirmation_invalid")?
+                .clone(),
+            None => Vec::new(),
+        };
+        receipts.push(mission_decisions::confirmed_receipt(capture, confirmed_at));
+        transcript["decisionAttestations"] = Value::Array(receipts);
+        let instructions = mission::reconstruction_instructions(&meta, &transcript["messages"])?;
+        let mut records = mission_decisions::reconstruct(&meta, &instructions)?;
+        mission_decisions::apply_attestations(&meta, &transcript, &mut records)?;
+        let mut candidate = cache.clone();
+        candidate.insert(key, transcript["decisionAttestations"].clone());
+        let bytes = serde_json::to_vec(&candidate).map_err(|e| e.to_string())?;
+        if let Err(error) = persist(path, &bytes) {
+            *guard = Self::read_file(path).ok();
+            return Err(error);
+        }
+        *guard = Some(candidate);
+        Ok(())
     }
 
     #[cfg(test)]
@@ -547,6 +664,9 @@ impl SessionFile {
         value: Option<Value>,
         persist: impl FnOnce(&Path, &[u8]) -> Result<()>,
     ) -> Result<()> {
+        if key.starts_with("decision-attestations:") {
+            return Err("mission_decision_confirmation_native_only".into());
+        }
         let mut guard = self.0.lock().map_err(|e| e.to_string())?;
         if guard.is_none() {
             *guard = Some(Self::read_file(path)?);
@@ -573,7 +693,15 @@ impl SessionFile {
                     )?;
                 }
             }
-            if value == previous {
+            let deleted_attestations = key
+                .strip_prefix("messages:")
+                .filter(|_| value.is_none())
+                .map(decision_attestations_key);
+            if value == previous
+                && !deleted_attestations
+                    .as_ref()
+                    .is_some_and(|key| cache.contains_key(key))
+            {
                 return Ok(());
             }
             match value {
@@ -583,6 +711,9 @@ impl SessionFile {
                 None => {
                     cache.remove(key);
                     if let Some(key) = &revision_key {
+                        cache.remove(key);
+                    }
+                    if let Some(key) = &deleted_attestations {
                         cache.remove(key);
                     }
                 }
@@ -627,6 +758,151 @@ mod tests {
             "missionRevision":1,"executionGeneration":generation,"startedAt":10
         }}))
         .unwrap()
+    }
+
+    #[test]
+    fn decision_confirmation_requires_exact_native_source_and_durable_commit() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sessions.json");
+        let store = SessionFile::default();
+        let base = json!([{"id":"a"}]);
+        store
+            .compare_sessions(&path, &json!([]), base.clone())
+            .unwrap();
+        let first = instruction(
+            "one",
+            r#"{"clackDecision":1,"id":"choice","content":"Use A"}"#,
+        );
+        let admitted = bound_mission(10, "one");
+        store
+            .admit_session(&path, &base, admitted.clone(), &first)
+            .unwrap();
+        let mission_id = admitted[0]["mission"]["id"].as_str().unwrap();
+        let digest = super::super::hash(&first.message).unwrap();
+        let capture =
+            || store.capture_decision_confirmation(&path, "a", mission_id, "choice", &digest);
+        assert!(capture().is_err()); // Do not open a confirmation for a live run.
+        let mut ended = admitted.clone();
+        ended[0]["run"]["state"] = json!("completed");
+        ended[0]["run"]["endedAt"] = json!(15);
+        store
+            .compare_sessions(&path, &admitted, ended.clone())
+            .unwrap();
+        let stale = capture().unwrap();
+        let mut renamed = ended.clone();
+        renamed[0]["title"] = json!("Renamed while dialog open");
+        store
+            .compare_sessions(&path, &ended, renamed.clone())
+            .unwrap();
+        assert!(store.confirm_decision(&path, &stale, 16).is_err());
+        assert!(store
+            .set(&path, "decision-attestations:a", Some(json!([])))
+            .is_err());
+        assert!(store
+            .capture_decision_confirmation(&path, "a", mission_id, "choice", "wrong")
+            .is_err());
+        let captured = capture().unwrap();
+        assert!(store
+            .confirm_decision_with(&path, &captured, 16, |_, _| Err(
+                "simulated disk full".into()
+            ))
+            .is_err());
+        let read = |file: &SessionFile| {
+            file.verified_transcripts(&path, &std::collections::BTreeSet::from(["a"]))
+                .unwrap()
+                .remove("a")
+                .unwrap()
+        };
+        assert!(read(&SessionFile::default())
+            .get("decisionAttestations")
+            .is_none());
+        store.confirm_decision(&path, &captured, 16).unwrap();
+        let durable = read(&SessionFile::default());
+        assert_eq!(
+            durable["decisionAttestations"],
+            json!([mission_decisions::confirmed_receipt(&captured, 16)])
+        );
+        assert!(store.confirm_decision(&path, &captured, 17).is_err());
+        assert!(capture().is_err());
+        // A later mission may reuse a decision label, but cannot inherit the
+        // earlier statement's confirmation or its native instruction identity.
+        let mut next = renamed.clone();
+        next[0]["missionHistory"] = json!([renamed[0]["mission"]]);
+        next[0]["mission"] = json!({"id":"22222222-2222-4222-8222-222222222222",
+            "revision":1,"generation":2,"runStarts":[20],"instructionIds":["two"]});
+        next[0]["run"] = json!({"state":"running","startedAt":20,"missionId":next[0]["mission"]["id"],
+            "missionRevision":1,"executionGeneration":2});
+        let mut second = instruction(
+            "two",
+            r#"{"clackDecision":1,"id":"choice","content":"Use B"}"#,
+        );
+        second.expected_transcript_revision = 1;
+        mission::guard_updates(renamed.as_array().unwrap(), next.as_array().unwrap()).unwrap();
+        store
+            .admit_session(&path, &renamed, next.clone(), &second)
+            .unwrap();
+        let reopened = read(&SessionFile::default());
+        assert_eq!(
+            reopened["decisionAttestations"],
+            durable["decisionAttestations"]
+        );
+        let instructions =
+            mission::reconstruction_instructions(&next[0], &reopened["messages"]).unwrap();
+        let mut decisions = mission_decisions::reconstruct(&next[0], &instructions).unwrap();
+        mission_decisions::apply_attestations(&next[0], &reopened, &mut decisions).unwrap();
+        assert_eq!(decisions[0]["acceptance"], "not-attested");
+        // A live process must not adopt a substituted disk receipt.
+        let mut changed: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let original = fs::read(&path).unwrap();
+        changed["decision-attestations:a"][0]["confirmedAt"] = json!(17);
+        fs::write(&path, serde_json::to_vec(&changed).unwrap()).unwrap();
+        assert!(store
+            .verified_transcripts(&path, &std::collections::BTreeSet::from(["a"]))
+            .is_err());
+        fs::write(&path, original).unwrap();
+        // A failure after replacement is never acknowledged as success. The
+        // next native read reconciles the actual receipt rather than retrying
+        // consent or duplicating the durable confirmation.
+        let mut next_ended = next.clone();
+        next_ended[0]["run"]["state"] = json!("completed");
+        next_ended[0]["run"]["endedAt"] = json!(25);
+        store
+            .compare_sessions(&path, &next, next_ended.clone())
+            .unwrap();
+        let second_capture = store
+            .capture_decision_confirmation(
+                &path,
+                "a",
+                next[0]["mission"]["id"].as_str().unwrap(),
+                "choice",
+                &super::super::hash(&second.message).unwrap(),
+            )
+            .unwrap();
+        assert!(store
+            .confirm_decision_with(&path, &second_capture, 26, |path, bytes| {
+                atomic_write(path, bytes)?;
+                Err("simulated post-replace failure".into())
+            })
+            .is_err());
+        let reconciled = read(&store);
+        assert_eq!(reconciled, read(&SessionFile::default()));
+        assert_eq!(
+            reconciled["decisionAttestations"].as_array().unwrap().len(),
+            2
+        );
+        assert_eq!(
+            reconciled["decisionAttestations"][1],
+            mission_decisions::confirmed_receipt(&second_capture, 26)
+        );
+        assert!(store.confirm_decision(&path, &second_capture, 27).is_err());
+        store
+            .compare_sessions(&path, &next_ended, json!([]))
+            .unwrap();
+        store.set(&path, "messages:a", None).unwrap();
+        assert!(SessionFile::default()
+            .get(&path, "decision-attestations:a")
+            .unwrap()
+            .is_none());
     }
 
     #[test]
