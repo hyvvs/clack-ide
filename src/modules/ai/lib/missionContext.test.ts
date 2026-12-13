@@ -90,6 +90,20 @@ describe("deterministic mission context", () => {
     source.instructions[0].original = null;
     expect(compileMissionContext(source, legacy, [originals[1]])).toContain('"messageId":null,"revision":1,"source":"historical-unknown"');
   });
+  it("retains requirement admission identities and rejects foreign or contradictory links", () => {
+    const admission = { execution: { missionId: id, missionRevision: 1, executionGeneration: 1, startedAt: 10 }, instructionId: "one" };
+    const source = snapshot();
+    const linked = { ...source, requirements: { ...source.requirements, admissions: { retained: admission } } };
+    expect(compileMissionContext(linked, session, originals)).toContain('"admission":');
+    expect(compileMissionContext(linked, session, originals)).toContain('"instructionId":"one"');
+    expect(compileMissionContext(source, session, originals)).toContain('"admission":null');
+    for (const invalid of [
+      { ...admission, instructionId: "two" },
+      { ...admission, execution: { ...admission.execution, missionId: "foreign" } },
+      { ...admission, execution: { ...admission.execution, executionGeneration: 3 } },
+    ]) expect(() => compileMissionContext({ ...linked, requirements: { ...linked.requirements, admissions: { retained: invalid } } }, session, originals)).toThrow(/admission/);
+    expect(() => compileMissionContext({ ...linked, requirements: { ...linked.requirements, admissions: {} } }, session, originals)).toThrow(/admission/);
+  });
   it("only hydrates revalidated shared response text while current permission permits it", () => {
     const source = { ...snapshot(), tasks: [{ id: "child", status: "completed", resultSource: "revalidated-original", resultTextStatus: "available", resultText: "Previously shared evidence", resultWitness: { responseDigest: "a".repeat(64) } }] };
     const allowed = compileMissionContext(source, session, originals, true);

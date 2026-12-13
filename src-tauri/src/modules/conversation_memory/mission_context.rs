@@ -373,6 +373,7 @@ fn project(
         .as_str()
         .ok_or("mission_context_identity_missing")?;
     let instructions = mission::reconstruction_instructions(meta, &transcript["messages"])?;
+    todo_ledger::guard_admission_lineage(meta, todos)?;
     let tasks = peers["tasks"]
         .as_array()
         .ok_or("mission_context_peer_ledger_invalid")?;
@@ -1051,7 +1052,7 @@ mod tests {
         todo_ledger::guard_owner(&root, &scope, &old_owner).unwrap();
         let first_todo = json!({"id":"retain","title":"Retain requirement","status":"pending"});
         todos
-            .compare(&todo_path, &scope, &old_owner, json!([first_todo]))
+            .compare_owned(&todo_path, &scope, &old_owner, json!([first_todo]), &root)
             .unwrap();
         let other_scope = todo_ledger::Scope {
             session: "chat",
@@ -1147,14 +1148,15 @@ mod tests {
         let owner = serde_json::from_value(json!({"revision":1,"runStartedAt":30,"executionGeneration":4,"agentId":"a","workspaceId":"local:/w"})).unwrap();
         todo_ledger::guard_owner(&root, &scope, &owner).unwrap();
         assert!(todos
-            .compare(&todo_path, &scope, &owner, json!([]))
+            .compare_owned(&todo_path, &scope, &owner, json!([]), &root)
             .is_err());
         todos
-            .compare(
+            .compare_owned(
                 &todo_path,
                 &scope,
                 &owner,
                 json!([first_todo,{"id":"verify","title":"Verify deliverable","status":"pending"}]),
+                &root,
             )
             .unwrap();
         let digest = |message: &Value| {
@@ -1237,6 +1239,22 @@ mod tests {
         assert_eq!(packet["instructions"].as_array().unwrap().len(), 3);
         assert_eq!(packet["instructions"][0]["original"], first);
         assert_eq!(packet["requirements"]["todos"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            packet["requirements"]["admissions"]["retain"]["instructionId"],
+            "one"
+        );
+        assert_eq!(
+            packet["requirements"]["admissions"]["retain"]["execution"],
+            original_execution
+        );
+        assert_eq!(
+            packet["requirements"]["admissions"]["verify"]["instructionId"],
+            "three"
+        );
+        assert_eq!(
+            packet["requirements"]["admissions"]["verify"]["execution"],
+            execution_for(&root)
+        );
         assert_eq!(packet["tasks"].as_array().unwrap().len(), 2);
         assert!(packet["tasks"]
             .as_array()

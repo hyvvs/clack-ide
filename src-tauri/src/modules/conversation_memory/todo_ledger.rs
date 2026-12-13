@@ -81,6 +81,8 @@ pub(super) fn guard_owner(meta: &Value, scope: &Scope<'_>, expected: &Expected) 
 pub(super) struct Snapshot {
     revision: u64,
     todos: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    admissions: Option<Map<String, Value>>,
 }
 
 // No plugin cache is shared with the renderer. The same file and keys remain
@@ -114,7 +116,76 @@ fn snapshot(file: &Map<String, Value>, scope: &Scope<'_>) -> Result<Snapshot> {
     };
     let todos = file.get(&key).cloned().unwrap_or(json!([]));
     validate(&todos, scope)?;
-    Ok(Snapshot { revision, todos })
+    let admissions = file.get(&format!("admissions:{key}"));
+    if admissions.is_some() && revision == 0 {
+        return Err("todo_admissions_invalid".into());
+    }
+    validate_admissions(&todos, admissions, scope.mission)?;
+    Ok(Snapshot {
+        revision,
+        todos,
+        admissions: admissions.and_then(Value::as_object).cloned(),
+    })
+}
+
+// Every new native publication carries an exact admission map in the same
+// atomic file. A missing map denotes pre-upgrade history, not current origin.
+fn validate_admissions(
+    todos: &Value,
+    admissions: Option<&Value>,
+    mission: Option<&str>,
+) -> Result<()> {
+    let Some(admissions) = admissions else {
+        return Ok(());
+    };
+    let map = admissions.as_object().ok_or("todo_admissions_invalid")?;
+    let items = todos.as_array().ok_or("todo_ledger_invalid")?;
+    if mission.is_none()
+        || map.len() != items.len()
+        || items
+            .iter()
+            .any(|item| !item["id"].as_str().is_some_and(|id| map.contains_key(id)))
+    {
+        return Err("todo_admissions_invalid".into());
+    }
+    for source in map.values().filter(|source| !source.is_null()) {
+        let execution = &source["execution"];
+        if source.as_object().is_none_or(|obj| obj.len() != 2)
+            || execution.as_object().is_none_or(|obj| obj.len() != 4)
+            || execution["missionId"].as_str() != mission
+            || !["missionRevision", "executionGeneration"]
+                .iter()
+                .all(|key| {
+                    execution[*key]
+                        .as_u64()
+                        .is_some_and(|v| v > 0 && v <= MAX_SAFE)
+                })
+            || !number(&execution["startedAt"])
+            || !source.get("instructionId").is_some_and(|id| {
+                id.is_null() || id.as_str().is_some_and(|id| valid_id(id).is_ok())
+            })
+        {
+            return Err("todo_admissions_invalid".into());
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn guard_admission_lineage(meta: &Value, todos: &Value) -> Result<()> {
+    let admissions = todos.get("admissions");
+    validate_admissions(&todos["todos"], admissions, meta["mission"]["id"].as_str())?;
+    if let Some(map) = admissions.and_then(Value::as_object) {
+        for source in map.values().filter(|source| !source.is_null()) {
+            let execution = &source["execution"];
+            if !super::mission::accepts_execution(meta, execution)?
+                || super::mission::retained_execution_instruction(meta, execution)?.as_deref()
+                    != source["instructionId"].as_str()
+            {
+                return Err("todo_admission_lineage_invalid".into());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn persist(path: &Path, file: &Map<String, Value>) -> Result<()> {
@@ -141,6 +212,7 @@ impl TodoFile {
         snapshot(&file, scope)
     }
 
+    #[cfg(test)]
     pub(super) fn compare(
         &self,
         path: &Path,
@@ -148,7 +220,19 @@ impl TodoFile {
         expected: &Expected,
         todos: Value,
     ) -> Result<()> {
-        self.compare_with(path, scope, expected, todos, atomic_write)
+        self.compare_with(path, scope, expected, todos, None, atomic_write)
+    }
+
+    pub(super) fn compare_owned(
+        &self,
+        path: &Path,
+        scope: &Scope<'_>,
+        expected: &Expected,
+        todos: Value,
+        meta: &Value,
+    ) -> Result<()> {
+        guard_owner(meta, scope, expected)?;
+        self.compare_with(path, scope, expected, todos, Some(meta), atomic_write)
     }
 
     fn compare_with(
@@ -157,6 +241,7 @@ impl TodoFile {
         scope: &Scope<'_>,
         expected: &Expected,
         todos: Value,
+        meta: Option<&Value>,
         write: impl FnOnce(&Path, &[u8]) -> Result<()>,
     ) -> Result<()> {
         let mut uncertain = self.0.lock().map_err(|e| e.to_string())?;
@@ -177,6 +262,36 @@ impl TodoFile {
             .filter(|v| *v <= MAX_SAFE)
             .ok_or("todo_revision_exhausted")?;
         let key = scope.key();
+        if let Some(meta) = meta.filter(|_| scope.mission.is_some()) {
+            guard_admission_lineage(
+                meta,
+                &serde_json::to_value(&prior).map_err(|e| e.to_string())?,
+            )?;
+            let run = &meta["run"];
+            let execution = json!({"missionId":run["missionId"],"missionRevision":run["missionRevision"],
+                "executionGeneration":run["executionGeneration"],"startedAt":run["startedAt"]});
+            if !super::mission::accepts_execution(meta, &execution)? {
+                return Err("todo_admission_lineage_invalid".into());
+            }
+            let source = json!({"instructionId":super::mission::retained_execution_instruction(meta, &execution)?, "execution":execution});
+            let mut admissions = prior.admissions.unwrap_or_else(|| {
+                prior
+                    .todos
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|item| (item["id"].as_str().unwrap().to_owned(), Value::Null))
+                    .collect()
+            });
+            for item in todos.as_array().unwrap() {
+                admissions
+                    .entry(item["id"].as_str().unwrap().to_owned())
+                    .or_insert_with(|| source.clone());
+            }
+            let admissions = Value::Object(admissions);
+            validate_admissions(&todos, Some(&admissions), scope.mission)?;
+            file.insert(format!("admissions:{key}"), admissions);
+        }
         file.insert(format!("revision:{key}"), revision.into());
         file.insert(key, todos);
         let bytes = serde_json::to_vec(&file).map_err(|e| e.to_string())?;
@@ -202,6 +317,7 @@ impl TodoFile {
         let key = scope.key();
         file.remove(&key);
         file.remove(&format!("revision:{key}"));
+        file.remove(&format!("admissions:{key}"));
         *uncertain = true;
         write(path, &file)?;
         *uncertain = false;
@@ -412,6 +528,97 @@ mod tests {
     }
 
     #[test]
+    fn requirement_admissions_are_native_atomic_immutable_and_legacy_unknown() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("terax-ai-todos.json");
+        let owner = TodoFile::default();
+        // Pre-upgrade requirement must not acquire today's instruction by migration.
+        owner
+            .compare(&path, &scope(), &expected(0), json!([plan("legacy")]))
+            .unwrap();
+        let meta = json!({"id":"chat","missionHistory":[],"mission":{"id":MISSION,"revision":2,"generation":2,
+            "runStarts":[10,20],"instructionIds":["one","two"],"recoveryStarts":[]},"run":{"state":"running",
+            "missionId":MISSION,"missionRevision":2,"executionGeneration":2,"startedAt":20,"agentId":"agent","checkoutId":"local:/project"}});
+        let next = json!([plan("legacy"), plan("new")]);
+        assert!(owner
+            .compare_with(
+                &path,
+                &scope(),
+                &expected(1),
+                next.clone(),
+                Some(&meta),
+                |_, _| Err("disk full".into())
+            )
+            .is_err());
+        let prior = owner.get(&path, &scope()).unwrap();
+        assert_eq!(prior.revision, 1);
+        assert!(prior.admissions.is_none());
+        assert!(owner
+            .compare_with(
+                &path,
+                &scope(),
+                &expected(1),
+                next.clone(),
+                Some(&meta),
+                |path, bytes| {
+                    atomic_write(path, bytes)?;
+                    Err("post-replacement failure".into())
+                }
+            )
+            .is_err());
+        let committed = owner.get(&path, &scope()).unwrap();
+        assert_eq!(committed.revision, 2);
+        let admissions = committed.admissions.as_ref().unwrap();
+        assert_eq!(admissions["legacy"], Value::Null);
+        assert_eq!(admissions["new"]["instructionId"], "two");
+        assert_eq!(admissions["new"]["execution"]["missionRevision"], 2);
+        assert_eq!(TodoFile::default().get(&path, &scope()).unwrap(), committed);
+        assert!(owner
+            .compare_owned(&path, &scope(), &expected(1), next.clone(), &meta)
+            .is_err());
+        let mut recovery = meta.clone();
+        recovery["mission"]["generation"] = 3.into();
+        recovery["mission"]["recoveryStarts"] = json!([20]);
+        recovery["run"]["executionGeneration"] = 3.into();
+        recovery["run"]["recoveryAttempts"] = 1.into();
+        let mut recovered_owner = expected(2);
+        recovered_owner.execution_generation = Some(3);
+        assert!(owner
+            .compare_owned(&path, &scope(), &expected(2), next.clone(), &recovery)
+            .is_err());
+        owner
+            .compare_owned(
+                &path,
+                &scope(),
+                &recovered_owner,
+                json!([plan("legacy"), plan("new"), plan("recovered")]),
+                &recovery,
+            )
+            .unwrap();
+        let result = owner.get(&path, &scope()).unwrap();
+        let sources = result.admissions.as_ref().unwrap();
+        assert_eq!(sources["legacy"], Value::Null);
+        assert_eq!(sources["new"], admissions["new"]);
+        assert_eq!(sources["recovered"]["execution"]["executionGeneration"], 3);
+        let mut forged = serde_json::to_value(&result).unwrap();
+        guard_admission_lineage(&recovery, &forged).unwrap();
+        forged["admissions"]["new"]["instructionId"] = "one".into();
+        assert!(guard_admission_lineage(&recovery, &forged).is_err());
+        let mut bytes = read(&path).unwrap();
+        let key = format!("admissions:{}", scope().key());
+        bytes
+            .get_mut(&key)
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("new");
+        persist(&path, &bytes).unwrap();
+        assert!(owner.get(&path, &scope()).is_err());
+        owner.delete(&path, &scope()).unwrap();
+        assert!(!read(&path).unwrap().contains_key(&key));
+    }
+
+    #[test]
     fn native_owner_requires_current_mission_run_generation_and_checkout() {
         let current = json!({"id":"chat", "mission":{"id":MISSION}, "run":{
             "missionId":MISSION, "state":"running", "startedAt":20, "executionGeneration":2,
@@ -520,6 +727,7 @@ mod tests {
                 &scope(),
                 &expected(1),
                 json!([plan("first"), plan("uncommitted")]),
+                None,
                 |_, _| Err("injected disk full".into())
             )
             .is_err());
@@ -536,6 +744,7 @@ mod tests {
                 &scope(),
                 &expected(1),
                 json!([plan("first"), plan("replacement")]),
+                None,
                 |p, bytes| {
                     atomic_write(p, bytes)?;
                     Err("post-replace failure".into())

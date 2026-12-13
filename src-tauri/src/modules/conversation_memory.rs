@@ -1670,10 +1670,20 @@ pub async fn conversation_source_set(
             let expected: todo_ledger::Expected =
                 serde_json::from_value(expected.ok_or("todo_expected_owner_missing")?)
                     .map_err(|_| "todo_expected_owner_invalid")?;
-            todo_ledger::guard_owner(current.ok_or("todo_session_missing")?, &scope, &expected)?;
+            let current = current.ok_or("todo_session_missing")?;
+            todo_ledger::guard_owner(current, &scope, &expected)?;
+            if scope.mission.is_some() {
+                let sources = state
+                    .sessions
+                    .verified_transcripts(&path, &BTreeSet::from([scope.session]))?;
+                let transcript = sources
+                    .get(scope.session)
+                    .ok_or("todo_admission_source_missing")?;
+                mission::reconstruction_instructions(current, &transcript["messages"])?;
+            }
             return state
                 .todos
-                .compare(&todo_path, &scope, &expected, value)
+                .compare_owned(&todo_path, &scope, &expected, value, current)
                 .map(|_| None);
         }
         let _metadata = if key == "sessions" {
