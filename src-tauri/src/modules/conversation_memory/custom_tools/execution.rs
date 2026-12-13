@@ -7,6 +7,8 @@ use tokio::sync::Semaphore;
 
 pub mod confinement;
 mod io;
+pub(crate) mod native_build;
+pub(crate) mod native_file;
 mod schema;
 #[cfg(test)]
 mod tests;
@@ -32,6 +34,8 @@ pub struct Reference {
 pub struct Request {
     session_id: String,
     run_id: Option<u64>,
+    mission_id: Option<String>,
+    execution_generation: Option<u64>,
     call_id: String,
     tool: Reference,
     arguments: Value,
@@ -48,6 +52,10 @@ pub struct Record {
     workspace_id: String,
     agent_id: String,
     run_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mission_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    execution_generation: Option<u64>,
     task_id: Option<String>,
     tool: Reference,
     tool_name: String,
@@ -70,6 +78,10 @@ pub struct Record {
     function: Option<Binding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mcp: Option<mcp::Provenance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_build: Option<native_build::Observation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_file: Option<native_file::Observation>,
 }
 #[derive(Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -80,6 +92,10 @@ struct Ledger {
 
 pub(crate) fn has_run_effects(app: &tauri::AppHandle, session: &str, run: u64) -> Result<bool> {
     let state = app.state::<MemoryState>();
+    // Reading can durably recover interrupted records. Use the same gate as
+    // preparation and dispatch, rather than racing a ledger replacement.
+    let lock = state.owner("custom-tools")?;
+    let _guard = lock.lock().map_err(|_| "tool-execution-unavailable")?;
     Ok(read_ledger(&state.custom_tools, &path(app)?)?
         .records
         .iter()
@@ -154,6 +170,14 @@ pub(super) fn runtime_supported(entry: &Entry, access: &Access) -> bool {
             .is_none_or(|reference| io::credential_account(&entry.id, reference).is_ok())
 }
 fn prunable(record: &Record, owner: Result<Access>) -> bool {
+    // The effect state, not the transport kind, determines uncertainty. HTTP
+    // and future tool kinds must not erase the only receipt of a possible
+    // external mutation, including after process/mission changes.
+    if matches!(record.effect.as_str(), "possible" | "unknown")
+        || (record.native_file.is_some() && record.mission_id.is_some())
+    {
+        return false;
+    }
     terminal(&record.state)
         && (record.epoch != *MEMORY_EPOCH
             || record.test
@@ -187,6 +211,8 @@ fn same_capture(record: &Record, captured: &Record) -> Result<()> {
         || record.workspace_id != captured.workspace_id
         || record.agent_id != captured.agent_id
         || record.run_id != captured.run_id
+        || record.mission_id != captured.mission_id
+        || record.execution_generation != captured.execution_generation
         || record.task_id != captured.task_id
         || record.tool != captured.tool
         || record.arguments_hash != captured.arguments_hash
@@ -195,6 +221,8 @@ fn same_capture(record: &Record, captured: &Record) -> Result<()> {
         || record.test != captured.test
         || record.function != captured.function
         || record.mcp != captured.mcp
+        || record.native_build != captured.native_build
+        || record.native_file != captured.native_file
     {
         return Err("stale-approval".into());
     }
@@ -263,6 +291,25 @@ fn consume(record: &mut Record, captured: &Record, native_id: String) -> Result<
     }
     record.native_id = Some(native_id);
     Ok(true)
+}
+
+fn mark_mcp_dispatch(record: &mut Record, captured: &Record) -> Result<()> {
+    same_capture(record, captured)?;
+    if record.state != "running" {
+        return Err("cancelled".into());
+    }
+    if record.kind != "mcp"
+        || record.mcp.is_none()
+        || record.native_id.is_none()
+        || record.approval.is_none()
+        || record.effect != "none"
+    {
+        return Err("stale-approval".into());
+    }
+    // Even a tool annotated read-only may mutate a remote service. Persist
+    // this single-use boundary before permitting any tools/call poll.
+    record.effect = "possible".into();
+    Ok(())
 }
 fn settle(record: &mut Record, result: Result<Value>) {
     if terminal(&record.state) {
@@ -410,6 +457,12 @@ fn read_ledger(store: &session_file::SessionFile, path: &Path) -> Result<Ledger>
             .any(|value| bounded(value, 2048).is_err())
             || !hash_valid(&record.tool.hash)
             || !hash_valid(&record.arguments_hash)
+            || !valid_mission_identity(
+                record.run_id,
+                record.mission_id.as_deref(),
+                record.execution_generation,
+                record.test,
+            )
             || record
                 .confinement
                 .as_ref()
@@ -421,6 +474,8 @@ fn read_ledger(store: &session_file::SessionFile, path: &Path) -> Result<Ledger>
             || !matches!(record.kind.as_str(), "native" | "http" | "wasi" | "mcp")
             || (record.kind == "mcp") != record.mcp.is_some()
             || record.mcp.as_ref().is_some_and(|m| m.validate().is_err())
+            || !native_build::valid_record(record)
+            || !native_file::valid_record(record)
             || (record.kind == "wasi") != record.function.is_some()
             || record
                 .function
@@ -447,7 +502,7 @@ fn read_ledger(store: &session_file::SessionFile, path: &Path) -> Result<Ledger>
             )
             || !matches!(
                 record.effect.as_str(),
-                "none" | "possible" | "unknown" | "reported"
+                "none" | "possible" | "unknown" | "reported" | "reconciled"
             )
             || schema::bounded_json(
                 &serde_json::to_value(record).map_err(|_| "tool-execution-corrupt")?,
@@ -459,10 +514,211 @@ fn read_ledger(store: &session_file::SessionFile, path: &Path) -> Result<Ledger>
         }
     }
     if recover(&mut ledger, &MEMORY_EPOCH) {
+        // Recovery can publish an interrupted receipt. Do not let a cached
+        // predecessor overwrite a substituted or unreadable durable ledger.
+        store.verify_durable(path)?;
         write_ledger(store, path, &ledger)?;
     }
     Ok(ledger)
 }
+
+/// Caller holds the existing custom-tools gate as well as the mission source
+/// locks. This is a read projection of the native ledger, including any
+/// acknowledged interrupted-effect recovery, not a second execution store.
+pub(in crate::modules::conversation_memory) fn mission_effects_locked(
+    app: &tauri::AppHandle,
+    meta: &Value,
+    tasks: &[Value],
+) -> Result<(Vec<Value>, Vec<Value>)> {
+    let state = app.state::<MemoryState>();
+    mission_effects_from_store(&state.custom_tools, &path(app)?, meta, tasks)
+}
+
+fn mission_effects_from_store(
+    store: &session_file::SessionFile,
+    path: &Path,
+    meta: &Value,
+    tasks: &[Value],
+) -> Result<(Vec<Value>, Vec<Value>)> {
+    let ledger = read_ledger(store, path)?;
+    store.verify_durable(path)?;
+    project_mission_effects(&ledger, meta, tasks)
+}
+
+#[cfg(test)]
+pub(in crate::modules::conversation_memory) fn reopen_mission_effects(
+    path: &Path,
+    meta: &Value,
+    tasks: &[Value],
+) -> Result<(Vec<Value>, Vec<Value>)> {
+    let store = session_file::SessionFile::default();
+    mission_effects_from_store(&store, path, meta, tasks)
+}
+
+fn project_mission_effects(
+    ledger: &Ledger,
+    meta: &Value,
+    tasks: &[Value],
+) -> Result<(Vec<Value>, Vec<Value>)> {
+    let session = meta["id"]
+        .as_str()
+        .ok_or("mission_context_session_missing")?;
+    let mission_id = meta["mission"]["id"]
+        .as_str()
+        .ok_or("mission_context_identity_missing")?;
+    let starts = meta["mission"]["runStarts"]
+        .as_array()
+        .ok_or("mission_context_identity_missing")?;
+    let mut records: Vec<_> = ledger.records.iter().collect();
+    records.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut selected = Vec::new();
+    let mut unattributed = Vec::new();
+    for record in records {
+        let own_session = record.session_id == session;
+        if own_session && record.mission_id.as_deref() == Some(mission_id) {
+            let revision = starts
+                .iter()
+                .position(|start| start.as_u64() == record.run_id)
+                .ok_or("mission_context_tool_execution_invalid")? as u64
+                + 1;
+            let execution = json!({
+                "missionId": record.mission_id, "missionRevision": revision,
+                "executionGeneration": record.execution_generation, "startedAt": record.run_id
+            });
+            if !mission::accepts_execution(meta, &execution)? {
+                return Err("mission_context_tool_execution_invalid".into());
+            }
+            selected.push(effect_reference(record, "mission", None)?);
+            continue;
+        }
+        // A task ID or shared workspace alone is never execution provenance.
+        // Follow only the target executions already selected by the native
+        // mission graph, including nested delegation.
+        let mut matches = tasks.iter().filter(|task| {
+            let execution = &task["targetExecution"];
+            record.mission_id.is_some()
+                && record.session_id == task["targetSessionId"].as_str().unwrap_or_default()
+                && execution["missionId"].as_str() == record.mission_id.as_deref()
+                && execution["startedAt"].as_u64() == record.run_id
+                && execution["executionGeneration"].as_u64() == record.execution_generation
+                && execution["missionRevision"]
+                    .as_u64()
+                    .is_some_and(|revision| revision > 0)
+        });
+        if let Some(task) = matches.next() {
+            let task_id = task["id"]
+                .as_str()
+                .ok_or("mission_context_task_id_missing")?;
+            if matches.next().is_some()
+                || record.task_id.as_deref().is_some_and(|id| id != task_id)
+                || task["targetAgentId"]
+                    .as_str()
+                    .is_some_and(|id| id != record.agent_id)
+            {
+                return Err("mission_context_tool_task_invalid".into());
+            }
+            selected.push(effect_reference(
+                record,
+                "delegated-execution",
+                Some(task_id),
+            )?);
+            continue;
+        }
+        // Preserve unresolved same-session history across mission replacement.
+        // For another conversation, only a claim of this exact selected task
+        // is relevant; unrelated work in a reused target stays private.
+        let claims_task = record.task_id.as_deref().is_some_and(|id| {
+            tasks.iter().any(|task| {
+                task["id"].as_str() == Some(id)
+                    && task["targetSessionId"].as_str() == Some(record.session_id.as_str())
+            })
+        });
+        if (own_session || claims_task)
+            && (!terminal(&record.state)
+                || matches!(record.effect.as_str(), "possible" | "unknown"))
+        {
+            let attribution = if record.test {
+                "test-unattributed"
+            } else if record.mission_id.is_none() {
+                "historical-unknown"
+            } else if claims_task {
+                "unmatched-delegated-execution"
+            } else {
+                "other-mission"
+            };
+            unattributed.push(effect_reference(record, attribution, None)?);
+        }
+    }
+    Ok((selected, unattributed))
+}
+
+fn effect_reference(record: &Record, attribution: &str, task: Option<&str>) -> Result<Value> {
+    // Retain exact receipt identity, authorization and reported outcome, but
+    // do not inject raw external tool output, credentials, or binding URLs
+    // into the mandatory context packet.
+    let mut original = serde_json::to_value(record).map_err(|_| "tool-execution-corrupt")?;
+    original.sort_all_objects();
+    let mut reference = json!({
+        "attribution": attribution,
+        "receiptDigest": hash(&original)?,
+        "resultDigest": record.result.as_ref().map(|result| {
+            let mut canonical = result.clone();
+            canonical.sort_all_objects();
+            hash(&canonical)
+        }).transpose()?
+    });
+    for field in [
+        "id",
+        "sessionId",
+        "workspaceId",
+        "agentId",
+        "runId",
+        "missionId",
+        "executionGeneration",
+        "taskId",
+        "tool",
+        "toolName",
+        "kind",
+        "argumentsHash",
+        "permissions",
+        "test",
+        "state",
+        "effect",
+        "approval",
+        "error",
+        "transitions",
+    ] {
+        if let Some(value) = original.get(field) {
+            reference[field] = value.clone();
+        }
+    }
+    if let Some(task) = task {
+        reference["attributedTaskId"] = json!(task);
+    }
+    if record.mcp.is_some() {
+        reference["mcp"] = json!({
+            "connectionId": original["mcp"]["connectionId"],
+            "revision": original["mcp"]["revision"],
+            "discovery": original["mcp"]["discovery"],
+            "tool": original["mcp"]["tool"],
+            "toolHash": original["mcp"]["toolHash"]
+        });
+    }
+    if let Some(observation) = &record.native_build {
+        reference["createdAt"] = json!(record.created_at);
+        reference["nativeBuild"] =
+            serde_json::to_value(observation).map_err(|_| "tool-execution-corrupt")?;
+    }
+    if let Some(observation) = &record.native_file {
+        reference["nativeId"] = json!(record.native_id);
+        reference["createdAt"] = json!(record.created_at);
+        reference["updatedAt"] = json!(record.updated_at);
+        reference["nativeFile"] =
+            serde_json::to_value(observation).map_err(|_| "tool-execution-corrupt")?;
+    }
+    Ok(reference)
+}
+
 fn write_ledger(store: &session_file::SessionFile, path: &Path, ledger: &Ledger) -> Result<()> {
     let value = serde_json::to_value(ledger).map_err(|_| "tool-execution-corrupt")?;
     if let Err(error) = store.set(path, "executions", Some(value.clone())) {
@@ -495,15 +751,148 @@ fn edit_record(
     );
     Ok(record)
 }
+
+/// TF4 calls only after consuming its original native consent. No public
+/// command exposes this ledger admission or accepts an approval from the UI.
+#[cfg(all(windows, feature = "tf-browser-native-runtime"))]
+pub(crate) fn begin_native_browser_effect(
+    app: &tauri::AppHandle,
+    actor: &str,
+    session: &str,
+    root: &Path,
+    consumed_approval: &str,
+) -> Result<String> {
+    let state = app.state::<MemoryState>();
+    let lock = state.owner("custom-tools")?;
+    let _guard = lock.lock().map_err(|_| "tool-execution-unavailable")?;
+    let owner = access(app, session)?;
+    let mut originals = original_owner(app, session)?;
+    load_tasks(app, &mut originals)?;
+    if owner.agent != actor || project::authorized_tool_root(app, &originals, root)? != root {
+        return Err("browser-ledger-owner-mismatch".into());
+    }
+    let mut ledger = read_ledger(&state.custom_tools, &path(app)?)?;
+    let record = native_browser_effect_record(owner, consumed_approval);
+    let id = record.id.clone();
+    append_native_browser_effect(&mut ledger, record, |r| access(app, &r.session_id))?;
+    let path = path(app)?;
+    // Dispatch requires a successful durable write, not just a cached value
+    // after a failed synchronization.
+    state.custom_tools.set(
+        &path,
+        "executions",
+        Some(serde_json::to_value(&ledger).map_err(|_| "tool-execution-corrupt")?),
+    )?;
+    Ok(id)
+}
+
+#[cfg(any(test, windows))]
+fn append_native_browser_effect(
+    ledger: &mut Ledger,
+    record: Record,
+    owner: impl Fn(&Record) -> Result<Access>,
+) -> Result<()> {
+    if ledger.records.iter().any(|old| old.id == record.id) {
+        return Err("browser-ledger-no-replay".into());
+    }
+    if ledger.records.len() == MAX_RECORDS {
+        let index = ledger
+            .records
+            .iter()
+            .position(|r| prunable(r, owner(r)))
+            .ok_or("tool-execution-capacity")?;
+        ledger.records.remove(index);
+    }
+    ledger.records.push(record);
+    Ok(())
+}
+
+#[cfg(any(test, all(windows, feature = "tf-browser-native-runtime")))]
+fn native_browser_effect_record(owner: Access, consumed_approval: &str) -> Record {
+    let id = format!("tf4-{}", digest(consumed_approval.as_bytes()));
+    let at = now();
+    Record {
+        id: id.clone(),
+        epoch: MEMORY_EPOCH.clone(),
+        window: "native-browser".into(),
+        session_id: owner.session,
+        workspace_id: owner.workspace,
+        agent_id: owner.agent,
+        run_id: owner.run,
+        mission_id: owner.mission.as_ref().map(|(id, _)| id.clone()),
+        execution_generation: owner.mission.map(|(_, generation)| generation),
+        task_id: None,
+        tool: Reference {
+            id: "tf.browser_operation.v1".into(),
+            version: 1,
+            hash: digest(b"tf.browser_operation.v1"),
+        },
+        tool_name: "Native browser action".into(),
+        kind: "native".into(),
+        arguments_hash: digest(consumed_approval.as_bytes()),
+        permissions: vec!["network".into()],
+        test: false,
+        state: "running".into(),
+        effect: "possible".into(),
+        created_at: at,
+        updated_at: at,
+        approval: Some(digest(consumed_approval.as_bytes())),
+        native_id: None,
+        result: None,
+        error: None,
+        transitions: vec![("running".into(), at)],
+        confinement: None,
+        function: None,
+        mcp: None,
+        native_build: None,
+        native_file: None,
+    }
+}
+
+#[cfg(all(windows, feature = "tf-browser-native-runtime"))]
+pub(crate) fn finish_native_browser_effect(
+    app: &tauri::AppHandle,
+    id: &str,
+    observed: bool,
+    not_attempted: bool,
+) -> Result<()> {
+    edit_record(app, id, |record| {
+        if record.tool.id != "tf.browser_operation.v1" || record.epoch != *MEMORY_EPOCH {
+            return Err("browser-ledger-owner-mismatch".into());
+        }
+        if terminal(&record.state) {
+            // A record recovered as interrupted cannot later become success.
+            if observed || not_attempted {
+                return Err("browser-ledger-terminal-no-replay".into());
+            }
+        } else {
+            if observed {
+                record.effect = "reported".into();
+                transition(record, "succeeded", None);
+            } else if not_attempted {
+                record.effect = "none".into();
+                transition(record, "failed", Some("native-browser-not-attempted"));
+            } else {
+                record.effect = "unknown".into();
+                transition(record, "interrupted", Some("interrupted-no-replay"));
+            }
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
 fn policy(
     app: &tauri::AppHandle,
     access: &Access,
     definition: &Definition,
     originals: &Originals,
 ) -> Result<String> {
-    let profiles = crate::modules::self_hosted_profiles::authoritative_settings_value(app, "agentPermissionProfiles")
-        .map_err(|_| "permission-denied")?
-        .unwrap_or(json!({}));
+    let profiles = crate::modules::self_hosted_profiles::authoritative_settings_value(
+        app,
+        "agentPermissionProfiles",
+    )
+    .map_err(|_| "permission-denied")?
+    .unwrap_or(json!({}));
     let profile = &profiles[&access.agent];
     if profile["mode"] == "chat-only"
         || (originals.meta["run"]["mutationMode"] == "read-only"
@@ -515,14 +904,51 @@ fn policy(
         &serde_json::to_vec(profile).map_err(|_| "permission-denied")?,
     ))
 }
-fn resolve(app: &tauri::AppHandle, request: &Request, window: &str) -> Result<Prepared> {
-    bounded(&request.call_id, 256)?;
-    let captured = access(app, &request.session_id)?;
-    if (request.test && (captured.run.is_some() || request.run_id.is_some()))
+fn valid_mission_identity(
+    run: Option<u64>,
+    id: Option<&str>,
+    generation: Option<u64>,
+    test: bool,
+) -> bool {
+    match (id, generation) {
+        (None, None) => true, // historical records and legacy runs
+        (Some(id), Some(generation)) => {
+            !test
+                && run.is_some()
+                && mission::uuid_identity(id)
+                && (1..=9_007_199_254_740_991).contains(&generation)
+        }
+        _ => false,
+    }
+}
+
+fn guard_request(captured: &Access, request: &Request) -> Result<()> {
+    let expected = captured
+        .mission
+        .as_ref()
+        .map(|(id, generation)| (id.as_str(), *generation));
+    if !valid_mission_identity(
+        request.run_id,
+        request.mission_id.as_deref(),
+        request.execution_generation,
+        request.test,
+    ) || (request.test && (captured.run.is_some() || request.run_id.is_some()))
         || (!request.test && (request.run_id.is_none() || captured.run != request.run_id))
+        || expected
+            != request
+                .mission_id
+                .as_deref()
+                .zip(request.execution_generation)
     {
         return Err("run-changed".into());
     }
+    Ok(())
+}
+
+fn resolve(app: &tauri::AppHandle, request: &Request, window: &str) -> Result<Prepared> {
+    bounded(&request.call_id, 256)?;
+    let captured = access(app, &request.session_id)?;
+    guard_request(&captured, request)?;
     let mut originals = original_owner(app, &request.session_id)?;
     load_tasks(app, &mut originals)?;
     if !request.test {
@@ -604,6 +1030,8 @@ fn resolve(app: &tauri::AppHandle, request: &Request, window: &str) -> Result<Pr
         workspace_id: captured.workspace.clone(),
         agent_id: captured.agent.clone(),
         run_id: captured.run,
+        mission_id: captured.mission.as_ref().map(|(id, _)| id.clone()),
+        execution_generation: captured.mission.as_ref().map(|(_, generation)| *generation),
         task_id: originals.meta["run"]["peerTaskId"]
             .as_str()
             .map(str::to_string),
@@ -624,6 +1052,8 @@ fn resolve(app: &tauri::AppHandle, request: &Request, window: &str) -> Result<Pr
         transitions: vec![("awaiting-approval".into(), now())],
         confinement: None,
         mcp: mcp.as_ref().map(|m| m.provenance.clone()),
+        native_build: None,
+        native_file: None,
         function: if matches!(definition.binding, Binding::Wasi { .. }) {
             Some(definition.binding.clone())
         } else {
@@ -731,6 +1161,7 @@ async fn execute_io(
     app: &tauri::AppHandle,
     prepared: &Prepared,
     cancelled: Arc<AtomicBool>,
+    lease: &Lease,
 ) -> Result<Value> {
     let limit = (prepared.definition.output_bytes as usize).min(MAX_OUTPUT);
     match &prepared.definition.binding {
@@ -789,19 +1220,25 @@ async fn execute_io(
         }
         Binding::Mcp { .. } => {
             let captured = prepared.mcp.as_ref().ok_or("mcp-unavailable")?;
-            mcp::invoke(app, captured, &prepared.arguments, || {
-                edit_record(app, &prepared.record.id, |record| {
-                    recheck(app, prepared)?;
-                    same_capture(record, &prepared.record)?;
-                    if record.state != "running" {
-                        return Err("cancelled".into());
-                    }
-                    // Even a tool annotated read-only may mutate a remote service.
-                    record.effect = "possible".into();
+            let dispatch_check = || {
+                if lease.cancelled() {
+                    return Err("cancelled".into());
+                }
+                recheck(app, prepared)
+            };
+            mcp::invoke(
+                app,
+                captured,
+                &prepared.arguments,
+                || {
+                    edit_record(app, &prepared.record.id, |record| {
+                        dispatch_check()?;
+                        mark_mcp_dispatch(record, &prepared.record)
+                    })?;
                     Ok(())
-                })?;
-                Ok(())
-            })
+                },
+                dispatch_check,
+            )
             .await
         }
         _ => Err("unsupported-kind".into()),
@@ -862,7 +1299,7 @@ async fn run(app: &tauri::AppHandle, prepared: &Prepared, lease: Lease) -> Resul
     let result = monitor(
         &lease,
         prepared.definition.timeout_ms,
-        execute_io(app, prepared, cancelled.clone()),
+        execute_io(app, prepared, cancelled.clone(), &lease),
         || recheck(app, prepared),
     )
     .await;

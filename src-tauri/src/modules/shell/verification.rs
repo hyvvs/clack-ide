@@ -20,27 +20,46 @@ pub struct WorkspaceWitness {
     pub reason: Option<String>,
 }
 
+fn checked_metadata(path: &Path) -> Result<fs::Metadata, String> {
+    let meta = fs::symlink_metadata(path).map_err(|_| "unreadable metadata")?;
+    #[cfg(windows)]
+    let reparse = {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0
+    };
+    #[cfg(not(windows))]
+    let reparse = false;
+    if reparse || meta.file_type().is_symlink() {
+        return Err("symbolic link or reparse point: full coverage unavailable".into());
+    }
+    if !meta.is_dir() && !meta.is_file() {
+        return Err("unsupported filesystem entry".into());
+    }
+    if fs::canonicalize(path).ok().as_deref() != Some(path) {
+        return Err("source path identity changed".into());
+    }
+    Ok(meta)
+}
+
 fn digest_tree(root: &Path) -> Result<String, String> {
+    let root = fs::canonicalize(root).map_err(|_| "unreadable root")?;
     let mut stack = vec![root.to_path_buf()];
     let mut records: Vec<(String, bool, PathBuf)> = vec![];
     while let Some(dir) = stack.pop() {
+        if !checked_metadata(&dir)?.is_dir() {
+            return Err("directory identity changed".into());
+        }
         let children = fs::read_dir(&dir).map_err(|_| "unreadable directory")?;
         for entry in children {
             let entry = entry.map_err(|_| "unreadable directory entry")?;
             let path = entry.path();
-            let relative = path.strip_prefix(root).map_err(|_| "path escaped root")?;
+            let relative = path.strip_prefix(&root).map_err(|_| "path escaped root")?;
             // Repository metadata is deliberately not a source revision. Every
             // other file, including ignored and untracked files, is included.
             if relative.components().count() == 1 && entry.file_name() == ".git" {
                 continue;
             }
-            let meta = fs::symlink_metadata(&path).map_err(|_| "unreadable metadata")?;
-            if meta.file_type().is_symlink() {
-                return Err("symbolic link or junction: full coverage unavailable".into());
-            }
-            if !meta.is_dir() && !meta.is_file() {
-                return Err("unsupported filesystem entry".into());
-            }
+            let meta = checked_metadata(&path)?;
             let rel = relative.to_str().ok_or("non-UTF8 path")?.replace('\\', "/");
             records.push((rel, meta.is_dir(), path.clone()));
             if records.len() > MAX_ENTRIES {
@@ -57,26 +76,37 @@ fn digest_tree(root: &Path) -> Result<String, String> {
     hash.update(root.to_string_lossy().as_bytes());
     let mut total = 0_u64;
     for (name, directory, path) in records {
+        let meta = checked_metadata(&path)?;
+        if meta.is_dir() != directory {
+            return Err("source entry type changed".into());
+        }
         hash.update(if directory { b"d" } else { b"f" });
         hash.update((name.len() as u64).to_le_bytes());
         hash.update(name.as_bytes());
         if !directory {
-            let meta = fs::symlink_metadata(&path).map_err(|_| "source disappeared")?;
             total = total.checked_add(meta.len()).ok_or("size overflow")?;
             if total > MAX_BYTES {
                 return Err("working tree exceeds byte bound".into());
             }
             let file = fs::File::open(&path).map_err(|_| "source unreadable")?;
+            let opened = file.metadata().map_err(|_| "source unreadable")?;
+            if !opened.is_file() || opened.len() != meta.len() {
+                return Err("source changed before reading".into());
+            }
             let mut content = vec![];
             file.take(MAX_BYTES + 1)
                 .read_to_end(&mut content)
                 .map_err(|_| "source read failed")?;
-            if content.len() as u64 != meta.len() {
+            let after = checked_metadata(&path)?;
+            if content.len() as u64 != meta.len() || !after.is_file() || after.len() != meta.len() {
                 return Err("source changed while reading".into());
             }
             hash.update((content.len() as u64).to_le_bytes());
             hash.update(&content);
         }
+    }
+    if !checked_metadata(&root)?.is_dir() {
+        return Err("root identity changed".into());
     }
     Ok(format!("{:x}", hash.finalize()))
 }

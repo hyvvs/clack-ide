@@ -26,6 +26,7 @@
     "analyze:bundle": "ANALYZE=true vite build",
     "analyze:eager": "node scripts/eager-graph.mjs src/main.tsx && node scripts/eager-graph.mjs src/settings/main.tsx",
     "size": "size-limit",
+    "size:report": "node scripts/emitted-js-budget.mjs snapshot --dist dist",
     "knip": "knip"
   },
   "dependencies": {
@@ -104,11 +105,11 @@
     "react-dom": "^19.2.7",
     "react-resizable-panels": "^4.11.2",
     "sonner": "^2.0.7",
-    "streamdown": "^2.5.0",
+    "streamdown": "2.6.0",
     "tailwind-merge": "^3.6.0",
     "tokenlens": "^1.3.1",
     "use-stick-to-bottom": "^1.1.6",
-    "zod": "^4.4.3",
+    "zod": "4.6.6",
     "zustand": "^5.0.14"
   },
   "devDependencies": {
@@ -135,5 +136,8 @@
     "vite": "^8.0.16",
     "vite-plugin-inspect": "^11.4.1",
     "vitest": "^4.1.7"
+  },
+  "overrides": {
+    "@ai-sdk/provider-utils": "4.0.33"
   }
 }

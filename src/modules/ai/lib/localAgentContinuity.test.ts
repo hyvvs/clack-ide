@@ -154,7 +154,7 @@ describe("independent local-agent operational continuity", () => {
     expect(consumeAutoContinuation(budget)).toBeNull();
   });
 
-  it("keeps the most recent accepted task plan and its source pair verbatim", () => {
+  it("keeps every accepted task plan and rejected plan source pair verbatim", () => {
     const plan = (id: string, ok = true): CompactionUnit => ({
       messageId: id,
       role: "assistant",
@@ -199,7 +199,7 @@ describe("independent local-agent operational continuity", () => {
       plan("current"),
       plan("rejected", false),
     ]);
-    expect(groups.map((group) => group.protected)).toEqual([false, true, true]);
+    expect(groups.map((group) => group.protected)).toEqual([true, true, true]);
   });
 });
 

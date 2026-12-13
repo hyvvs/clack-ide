@@ -44,6 +44,22 @@ export function buildTodoTools(ctx: ToolContext) {
         const sessionId = ctx.getSessionId();
         if (!sessionId)
           return { error: "no active session; cannot persist todos" };
+        const captured = {
+          run: ctx.getRunId?.(),
+          mission: ctx.getMissionId?.(),
+          generation: ctx.getExecutionGeneration?.(),
+          agent: ctx.getAgentId(),
+          workspace: ctx.getWorkspaceId?.(),
+        };
+        if (ctx.getRunId && (!Number.isSafeInteger(captured.run) || !captured.run))
+          return { error: "todo-run-owner-stale" };
+        const ownerCurrent = () =>
+          ctx.getSessionId() === sessionId &&
+          ctx.getRunId?.() === captured.run &&
+          ctx.getMissionId?.() === captured.mission &&
+          ctx.getExecutionGeneration?.() === captured.generation &&
+          ctx.getAgentId() === captured.agent &&
+          ctx.getWorkspaceId?.() === captured.workspace;
 
         const normalized: Todo[] = todos.map((t) => ({
           id: t.id ?? newTodoId(),
@@ -58,9 +74,15 @@ export function buildTodoTools(ctx: ToolContext) {
         const err = validateTodos(normalized);
         if (err) return { error: err };
 
-        const planError = useTodosStore
+        const planError = await useTodosStore
           .getState()
-          .reconcilePlan(sessionId, normalized);
+          .reconcilePlan(sessionId, normalized, ownerCurrent, captured.mission,
+            captured.run === undefined ? undefined : {
+              runStartedAt: captured.run,
+              executionGeneration: captured.generation,
+              agentId: captured.agent,
+              workspaceId: captured.workspace ?? null,
+            });
         if (planError) return { error: planError };
 
         return {

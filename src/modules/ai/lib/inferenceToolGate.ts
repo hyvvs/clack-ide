@@ -25,6 +25,10 @@ export function gateInferenceTools(
         ...tool,
         ...(tool.execute ? {
           execute: async (...args: Parameters<NonNullable<typeof tool.execute>>) => {
+            // Approval is not a transferable execution grant. A delayed SDK
+            // callback must not borrow a newer generation's live context.
+            if (signal?.aborted || !scope.isCurrent())
+              throw new InferenceTransportError("cancelled");
             const [input, context] = args;
             if (completed?.ids.has(context.toolCallId) ||
                 completed?.operations.has(`${name}:${canonicalJson(input)}`))

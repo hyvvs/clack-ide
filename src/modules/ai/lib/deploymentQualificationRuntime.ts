@@ -35,11 +35,11 @@ import {
   evaluateInstructionAdherence, instructionAdherenceReceipt,
 } from "@/modules/ai/lib/instructionAdherenceQualification";
 import { observedManagedFabric } from "@/modules/ai/lib/deploymentQualificationView";
-import { chats, useChatStore } from "@/modules/ai/store/chatStore";
+import { chats, persistCompactionSource, useChatStore } from "@/modules/ai/store/chatStore";
 import {
   getOrCreateChat, prepareSessionChat, sendMessageToSession,
 } from "@/modules/ai/store/chatRuntime";
-import { awaitSessionWrites, saveMessages } from "@/modules/ai/lib/sessions";
+import { awaitSessionWrites } from "@/modules/ai/lib/sessions";
 import { usePreferencesStore } from "@/modules/settings/preferences";
 import { updateQualifiedSelfHostedProfiles } from "@/modules/settings/store";
 import {
@@ -498,7 +498,7 @@ async function executeManagedChatQualification(
       throw new Error("The qualification Chat selection or captured Agent changed");
     const messages = getOrCreateChat(sessionId).messages;
     // A detached bridge must not lose qualification evidence on exit.
-    await budget.within(() => saveMessages(sessionId!, messages));
+    await budget.within(() => persistCompactionSource(sessionId!, messages));
     await budget.within(() => awaitSessionWrites(sessionId!));
     phase = "persisted-chat-evidence";
     if (import.meta.env.VITE_CLACK_LM11_ACCEPTANCE === "1")

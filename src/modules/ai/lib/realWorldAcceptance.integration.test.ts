@@ -26,6 +26,7 @@ import {
   usePeerTaskStore,
 } from "@/modules/ai/store/peerTaskStore";
 import { sendMessageToSession } from "@/modules/ai/store/chatRuntime";
+import { admitPeerExecutionFixture, completePeerExecutionFixture } from "@/test/peerExecutionFixture";
 import {
   requestPeerTask,
   dispatchPeerTask,
@@ -74,6 +75,7 @@ vi.mock("@/modules/ai/lib/peerTasks", async (original) => ({
 vi.mock("@/modules/ai/lib/sessions", async (original) => ({
   ...(await original<typeof import("@/modules/ai/lib/sessions")>()),
   saveSessionsList: (sessions: unknown) => persist("sessions.json", sessions),
+  saveMessages: (id: string, messages: unknown) => persist(`messages-${id}.json`, messages),
 }));
 
 const originalChat = useChatStore.getState();
@@ -395,6 +397,7 @@ beforeEach(async () => {
   baseURL = `http://127.0.0.1:${address.port}/v1`;
   vi.mocked(sendMessageToSession).mockImplementation(
     async (id, message, options) => {
+      await admitPeerExecutionFixture(id, message, options);
       const session = useChatStore.getState().sessions.find((s) => s.id === id);
       const profile = session?.profile;
       if (!profile) throw new Error("Fixture session has no profile");
@@ -422,26 +425,42 @@ beforeEach(async () => {
                 : { write_file: buildTools(context(id, options?.checkoutRoot)).write_file }),
             }
           : undefined;
-      const result = streamText({
+      const request = {
         model: createOpenAICompatible({ name: "acceptance", baseURL })(modelId),
         system: buildStableSystem(modelId, agent, undefined, null),
-        prompt,
         tools,
         stopWhen: stepCountIs(2),
         maxRetries: 0,
-      });
+      };
       try {
-        const text = await result.text;
-        const chat = chats.get(id);
-        if (!chat) throw new Error("Fixture chat disappeared");
-        chat.messages = [
-          ...chat.messages,
-          {
-            id: crypto.randomUUID(),
-            role: "assistant",
-            parts: [{ type: "text", text }],
-          },
-        ];
+        const result = streamText({ ...request, prompt });
+        let text = await result.text;
+        if (tools && "write_file" in tools) {
+          const approval = (await result.content).filter(part => part.type === "tool-approval-request");
+          expect(approval).toHaveLength(1);
+          const pending = required(approval[0]);
+          expect(pending.toolCall.toolName).toBe("write_file");
+          const checkout = required(options?.checkoutRoot);
+          const expectedPath = liveHandoff && prompt.includes("Create acceptance.txt containing hello.")
+            ? "acceptance.txt" : "README.acceptance.md";
+          const expectedContent = expectedPath === "acceptance.txt" ? "hello" :
+            prompt.includes("Correct the timeout") ? corrected : flawed;
+          expect(pending.toolCall.input).toEqual({ path: expectedPath, content: expectedContent });
+          const destination = owned(path.join(checkout, expectedPath));
+          await expect(fs.stat(destination)).rejects.toMatchObject({ code: "ENOENT" });
+          const resumed = streamText({
+            ...request,
+            messages: [
+              { role: "user", content: prompt },
+              ...(await result.response).messages,
+              { role: "tool", content: [{ type: "tool-approval-response", approvalId: pending.approvalId, approved: true }] },
+            ],
+          });
+          text += await resumed.text;
+          expect(await fs.readFile(destination, "utf8")).toBe(expectedContent);
+          expect(git(checkout, "status", "--porcelain").trim()).toBe(`?? ${expectedPath}`);
+        }
+        completePeerExecutionFixture(id, text);
       } finally {
         releaseWorkspaceWriteLeasesForSession(id);
       }

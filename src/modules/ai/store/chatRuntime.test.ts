@@ -42,8 +42,9 @@ import {
   persistCompactionSource,
   flushPersist,
   chargeCompactionCall,
+  awaitRunAdmission,
 } from "./chatStore";
-import { saveMessages } from "../lib/sessions";
+import { saveMessages, saveSessionsList } from "../lib/sessions";
 import { createRunBudget } from "../lib/runBudget";
 import {
   continueActiveRun,
@@ -125,6 +126,28 @@ describe("durable compaction runtime boundary", () => {
     chat.messages = [...old, { id: "new", role: "user", parts: [] }];
     flushPersist(SESSION_ID);
     expect(saveMessages).not.toHaveBeenCalled();
+    useChatStore.getState().persistMessages(SESSION_ID, chat.messages);
+    flushPersist(SESSION_ID);
+    expect(saveMessages).toHaveBeenCalledExactlyOnceWith(SESSION_ID, chat.messages);
+  });
+  it("does not enqueue incomplete or reordered accepted history through the debounce", () => {
+    const first: UIMessage = { id: "first", role: "user", parts: [] };
+    const second: UIMessage = { id: "second", role: "user", parts: [] };
+    const chat = { messages: [second] } as Chat<UIMessage>;
+    chats.set(SESSION_ID, chat);
+    useChatStore.setState({ sessions: [{
+      id: SESSION_ID, title: "Mission", createdAt: 1, updatedAt: 2,
+      missionHistory: [{ id: "previous", revision: 1, generation: 1, runStarts: [1], instructionIds: ["first"] }],
+      mission: { id: "current", revision: 1, generation: 2, runStarts: [2], instructionIds: ["second"] },
+    }] });
+    vi.mocked(saveMessages).mockClear();
+    for (const messages of [[second], [second, first], [first, first, second]]) {
+      chat.messages = messages;
+      useChatStore.getState().persistMessages(SESSION_ID, messages);
+      flushPersist(SESSION_ID);
+    }
+    expect(saveMessages).not.toHaveBeenCalled();
+    chat.messages = [first, second];
     useChatStore.getState().persistMessages(SESSION_ID, chat.messages);
     flushPersist(SESSION_ID);
     expect(saveMessages).toHaveBeenCalledExactlyOnceWith(SESSION_ID, chat.messages);
@@ -340,6 +363,24 @@ describe("durable Agent cancellation initiator", () => {
       source: "parent-signal", reason: "parent-abort",
     });
     expect(useChatStore.getState().sessions[0].run?.stop?.source).toBe("parent-signal");
+  });
+  it("does not attach an old parent signal to a recovered generation of the same logical run", () => {
+    seed(100);
+    const missionId = "11111111-1111-4111-8111-111111111111";
+    useChatStore.setState(s => ({ sessions: s.sessions.map(session => ({ ...session,
+      run: { ...session.run!, missionId, missionRevision: 1, executionGeneration: 1 },
+    })) }));
+    const old = inferenceScopeForSession(SESSION_ID);
+    useChatStore.setState(s => ({ sessions: s.sessions.map(session => ({ ...session,
+      run: { ...session.run!, executionGeneration: 2, recoveryAttempts: 1 },
+    })) }));
+    expect(old?.isCurrent()).toBe(false);
+    old?.onStop?.({ source: "parent-signal", reason: "parent-abort" });
+    expect(useChatStore.getState().sessions[0].run?.stop).toBeUndefined();
+    const current = inferenceScopeForSession(SESSION_ID);
+    expect(current?.isCurrent()).toBe(true);
+    current?.onStop?.({ source: "explicit-user", reason: "user-stop" });
+    expect(useChatStore.getState().sessions[0].run?.stop?.source).toBe("explicit-user");
   });
   it("marks beforeunload-origin abort distinctly, through the production registry", () => {
     const scope = seed();
@@ -954,7 +995,7 @@ describe("active todo lifecycle", () => {
     expect(useChatStore.getState().sessions[0].run?.state).toBe(terminalState);
   });
 
-  it("starts a fresh todo list instead of resurrecting terminal work", () => {
+  it("starts a fresh todo list only after acknowledging the new run", async () => {
     useChatStore.setState({
       activeSessionId: SESSION_ID,
       sessions: [
@@ -976,8 +1017,17 @@ describe("active todo lifecycle", () => {
       .getState()
       .setTodos(SESSION_ID, [{ id: "old", title: "Old", status: "completed" }]);
 
+    let acknowledge!: () => void;
+    vi.mocked(saveSessionsList).mockReturnValueOnce(new Promise<void>((resolve) => {
+      acknowledge = resolve;
+    }));
     useChatStore.getState().beginRun(SESSION_ID, "builtin:coder");
-
+    const startedAt = useChatStore.getState().sessions[0].run!.startedAt;
+    expect(useTodosStore.getState().bySession[SESSION_ID]).toEqual([
+      { id: "old", title: "Old", status: "completed" },
+    ]);
+    acknowledge();
+    await awaitRunAdmission(SESSION_ID, startedAt);
     expect(useTodosStore.getState().bySession[SESSION_ID]).toEqual([]);
     useTodosStore
       .getState()
@@ -987,6 +1037,49 @@ describe("active todo lifecycle", () => {
     expect(useTodosStore.getState().bySession[SESSION_ID]).toEqual([
       { id: "new", title: "New", status: "in_progress" },
     ]);
+  });
+
+  it("retains accepted todos if a stale renderer cannot commit its new run", async () => {
+    useChatStore.setState({
+      activeSessionId: SESSION_ID,
+      sessions: [{ id: SESSION_ID, title: "Run", createdAt: 1, updatedAt: 1 }],
+    });
+    const accepted = [{ id: "obligation", title: "Unresolved", status: "in_progress" as const }];
+    useTodosStore.getState().setTodos(SESSION_ID, accepted);
+    vi.mocked(saveSessionsList).mockRejectedValueOnce(new Error("stale_session_source"));
+    expect(useChatStore.getState().beginRun(SESSION_ID, "builtin:coder").ok).toBe(true);
+    await expect(awaitRunAdmission(SESSION_ID, useChatStore.getState().sessions[0].run!.startedAt))
+      .rejects.toThrow("stale_session_source");
+    expect(useTodosStore.getState().bySession[SESSION_ID]).toEqual(accepted);
+  });
+
+  it("admits a follow-up only for the exact mission revision and retains prior mission lineage", async () => {
+    const state = useChatStore.getState();
+    useChatStore.setState({
+      activeSessionId: SESSION_ID,
+      sessions: [{ id: SESSION_ID, title: "Run", createdAt: 1, updatedAt: 1 }],
+    });
+    const current = () => useChatStore.getState().sessions[0];
+    expect(state.beginRun(SESSION_ID).ok).toBe(true);
+    const first = current().mission;
+    if (!first || !current().run) throw new Error("Missing first mission");
+    await awaitRunAdmission(SESSION_ID, current().run?.startedAt ?? 0);
+    state.finishRun(SESSION_ID, "interrupted");
+    expect(state.beginRun(SESSION_ID, undefined, { missionIntent: {
+      kind: "follow-up", id: first.id, revision: first.revision,
+    }}).ok).toBe(true);
+    await awaitRunAdmission(SESSION_ID, current().run?.startedAt ?? 0);
+    const follow = current().mission;
+    expect(follow).toMatchObject({ id: first.id, revision: 2, generation: 2 });
+    state.finishRun(SESSION_ID, "completed");
+    expect(state.beginRun(SESSION_ID, undefined, { missionIntent: {
+      kind: "follow-up", id: first.id, revision: first.revision,
+    }}).ok).toBe(false);
+    expect(state.beginRun(SESSION_ID).ok).toBe(true);
+    await awaitRunAdmission(SESSION_ID, current().run?.startedAt ?? 0);
+    expect(current().mission).toMatchObject({ revision: 1, generation: 3 });
+    expect(current().mission?.id).not.toBe(first.id);
+    expect(current().missionHistory).toEqual([follow]);
   });
 });
 
@@ -1143,7 +1236,8 @@ describe("sendMessageToSession", () => {
 
   it("sends to the existing conversation without opening the transcript", async () => {
     const sendMessage = vi.fn().mockResolvedValue(undefined);
-    chats.set(SESSION_ID, { sendMessage } as unknown as Chat<UIMessage>);
+    const chat = { sendMessage, messages: [] as UIMessage[] };
+    chats.set(SESSION_ID, chat as unknown as Chat<UIMessage>);
     useChatStore.setState({
       activeSessionId: SESSION_ID,
       mini: { open: false, minimized: false },
@@ -1162,9 +1256,101 @@ describe("sendMessageToSession", () => {
     await sendMessageToSession(SESSION_ID, message);
 
     expect(sendMessage).toHaveBeenCalledOnce();
-    expect(sendMessage).toHaveBeenCalledWith(message);
+    expect(sendMessage).toHaveBeenCalledWith();
+    const sent = chat.messages[0];
+    expect(sent).toMatchObject(message);
+    expect(sent.id).toEqual(expect.any(String));
+    expect(saveSessionsList).toHaveBeenCalledWith(
+      expect.arrayContaining([expect.objectContaining({ mission: expect.objectContaining({ instructionIds: [sent.id] }) })]),
+      expect.any(Array),
+      { sessionId: SESSION_ID, message: sent },
+    );
     expect(useChatStore.getState().activeSessionId).toBe(SESSION_ID);
     expect(useChatStore.getState().mini.open).toBe(false);
+  });
+
+  it("does not dispatch or publish an instruction before its durable acknowledgement, even when Stop wins", async () => {
+    let release!: () => void;
+    vi.mocked(saveSessionsList).mockReturnValueOnce(new Promise<void>((resolve) => { release = resolve; }));
+    const chat = { messages: [] as UIMessage[], sendMessage: vi.fn().mockResolvedValue(undefined), stop: vi.fn().mockResolvedValue(undefined) };
+    chats.set(SESSION_ID, chat as unknown as Chat<UIMessage>);
+    useChatStore.setState({
+      sessions: [sessionMeta()],
+      apiKeys: { ...ORIGINAL_API_KEYS, openai: "test-key" },
+    });
+    vi.mocked(saveMessages).mockClear();
+    const sending = sendMessageToSession(SESSION_ID, { text: "Retain the accepted objective" });
+    const rejected = expect(sending).rejects.toThrow();
+    expect(chat.messages).toEqual([]);
+    expect(chat.sendMessage).not.toHaveBeenCalled();
+    const stopping = cancelRun(SESSION_ID);
+    release();
+    await Promise.all([stopping, rejected]);
+    expect(chat.sendMessage).not.toHaveBeenCalled();
+    expect(chat.messages).toHaveLength(1);
+    expect(chat.messages[0].parts).toEqual([{ type: "text", text: "Retain the accepted objective" }]);
+    expect(useChatStore.getState().sessions[0].mission?.instructionIds).toEqual([chat.messages[0].id]);
+    expect(useChatStore.getState().sessions[0].run?.state).toBe("cancelled");
+    const run = useChatStore.getState().sessions[0].run!;
+    expect(saveMessages).toHaveBeenCalledWith(SESSION_ID, chat.messages, {
+      missionId: run.missionId, missionRevision: run.missionRevision,
+      executionGeneration: run.executionGeneration, startedAt: run.startedAt,
+    });
+  });
+
+  it("does not publish an optimistic original or dispatch after a rejected admission", async () => {
+    vi.mocked(saveSessionsList).mockRejectedValueOnce(new Error("disk full"));
+    const chat = { messages: [] as UIMessage[], sendMessage: vi.fn().mockResolvedValue(undefined) };
+    chats.set(SESSION_ID, chat as unknown as Chat<UIMessage>);
+    useChatStore.setState({
+      sessions: [sessionMeta()],
+      apiKeys: { ...ORIGINAL_API_KEYS, openai: "test-key" },
+    });
+    await expect(sendMessageToSession(SESSION_ID, { text: "Not acknowledged" })).rejects.toThrow("disk full");
+    expect(chat.messages).toEqual([]);
+    expect(chat.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("waits for durable peer admission and fences cancellation before actual SDK submission", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const onPeerAdmission = vi.fn(async () => gate);
+    const chat = { messages: [] as UIMessage[], sendMessage: vi.fn().mockResolvedValue(undefined), stop: vi.fn().mockResolvedValue(undefined) };
+    chats.set(SESSION_ID, chat as unknown as Chat<UIMessage>);
+    useChatStore.setState({
+      sessions: [{ ...sessionMeta(), profile: { ...sessionMeta().profile, workspaceId: "local:c:/work/clack", workspaceRoot: "C:/work/clack" } }],
+      apiKeys: { ...ORIGINAL_API_KEYS, openai: "test-key" },
+    });
+    const sending = sendMessageToSession(SESSION_ID, {
+      id: "peer-handoff:task", role: "user", parts: [{ type: "text", text: "Delegated task" }],
+    }, { peerTaskId: "task", onPeerAdmission });
+    const rejected = expect(sending).rejects.toThrow("Peer execution changed");
+    try {
+      await vi.waitFor(() => expect(onPeerAdmission).toHaveBeenCalledOnce());
+      expect(onPeerAdmission).toHaveBeenCalledWith(expect.objectContaining({
+        peerTaskId: "task", missionId: expect.any(String), executionGeneration: 1,
+      }));
+      expect(chat.messages[0]?.id).toBe("peer-handoff:task");
+      expect(chat.sendMessage).not.toHaveBeenCalled();
+      await cancelRun(SESSION_ID);
+    } finally { release(); }
+    await rejected;
+    expect(chat.sendMessage).not.toHaveBeenCalled();
+    expect(useChatStore.getState().sessions[0].run?.state).toBe("cancelled");
+  });
+
+  it("does not submit a peer run if its execution binding is not durably acknowledged", async () => {
+    const chat = { messages: [] as UIMessage[], sendMessage: vi.fn().mockResolvedValue(undefined) };
+    chats.set(SESSION_ID, chat as unknown as Chat<UIMessage>);
+    useChatStore.setState({
+      sessions: [{ ...sessionMeta(), profile: { ...sessionMeta().profile, workspaceId: "local:c:/work/clack", workspaceRoot: "C:/work/clack" } }],
+      apiKeys: { ...ORIGINAL_API_KEYS, openai: "test-key" },
+    });
+    await expect(sendMessageToSession(SESSION_ID, {
+      id: "peer-handoff:task", role: "user", parts: [{ type: "text", text: "Delegated task" }],
+    }, { peerTaskId: "task", onPeerAdmission: async () => { throw new Error("peer ledger write failed"); } })).rejects.toThrow("peer ledger write failed");
+    expect(chat.sendMessage).not.toHaveBeenCalled();
+    expect(useChatStore.getState().sessions[0].run?.state).toBe("failed");
   });
 
   it("keeps compact submission free of transcript visibility actions", () => {

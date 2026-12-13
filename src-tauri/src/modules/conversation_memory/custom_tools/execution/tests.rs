@@ -40,6 +40,8 @@ pub(super) fn record() -> Record {
         workspace_id: "local:/work".into(),
         agent_id: "builtin:coder".into(),
         run_id: Some(1),
+        mission_id: None,
+        execution_generation: None,
         task_id: None,
         tool: Reference {
             id: "tool".into(),
@@ -63,8 +65,124 @@ pub(super) fn record() -> Record {
         confinement: None,
         function: None,
         mcp: None,
+        native_build: None,
+        native_file: None,
     }
 }
+
+#[test]
+fn mission_effect_recovery_rejects_substituted_durable_source() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("tools.json");
+    let store = session_file::SessionFile::default();
+    let mut previous = record();
+    previous.epoch = "old-process".into();
+    let original = json!({"version":1,"records":[previous]});
+    store
+        .set(&path, "executions", Some(original.clone()))
+        .unwrap();
+    let original_bytes = std::fs::read(&path).unwrap();
+    let mut added = record();
+    added.id = "another-effect".into();
+    let replacement = json!({"executions":{"version":1,"records":[previous,added]}});
+    let replacement_bytes = serde_json::to_vec(&replacement).unwrap();
+    std::fs::write(&path, &replacement_bytes).unwrap();
+    let meta = json!({"id":"chat","mission":{"id":"11111111-1111-4111-8111-111111111111","runStarts":[1]}});
+    // The review path formerly recovered the stale cached ledger before
+    // checking it, silently overwriting the changed disk source.
+    assert!(mission_effects_from_store(&store, &path, &meta, &[]).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), replacement_bytes);
+    assert!(read_ledger(&store, &path).is_err());
+    assert_eq!(store.get(&path, "executions").unwrap(), Some(original));
+    std::fs::write(&path, original_bytes).unwrap();
+    let (_, unattributed) = mission_effects_from_store(&store, &path, &meta, &[]).unwrap();
+    assert_eq!(unattributed[0]["state"], "interrupted");
+    assert_eq!(unattributed[0]["effect"], "unknown");
+    assert_eq!(
+        unattributed,
+        mission_effects_from_store(&session_file::SessionFile::default(), &path, &meta, &[])
+            .unwrap()
+            .1
+    );
+    // Once recovery is settled, an active snapshot still cannot return a
+    // stale cached effect merely because no further recovery write is needed.
+    let recovered_bytes = std::fs::read(&path).unwrap();
+    std::fs::write(&path, &replacement_bytes).unwrap();
+    assert!(mission_effects_from_store(&store, &path, &meta, &[]).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), replacement_bytes);
+    std::fs::write(&path, recovered_bytes).unwrap();
+    assert_eq!(
+        unattributed,
+        mission_effects_from_store(&store, &path, &meta, &[])
+            .unwrap()
+            .1
+    );
+}
+#[test]
+fn canonical_request_and_approval_cannot_cross_execution_generation() {
+    let mission_id = "11111111-1111-4111-8111-111111111111";
+    let mut access = owner();
+    access.mission = Some((mission_id.into(), 2));
+    let mut request: Request = serde_json::from_value(json!({
+        "sessionId":"chat","runId":1,"missionId":mission_id,"executionGeneration":2,
+        "callId":"call","tool":{"id":"tool","version":1,"hash":"a".repeat(64)},
+        "arguments":{},"test":false
+    }))
+    .unwrap();
+    guard_request(&access, &request).unwrap();
+    request.execution_generation = Some(1);
+    assert!(guard_request(&access, &request).is_err());
+    request.execution_generation = None;
+    assert!(guard_request(&access, &request).is_err());
+    request.mission_id = None;
+    assert!(guard_request(&access, &request).is_err());
+    guard_request(&owner(), &request).unwrap();
+    request.execution_generation = Some(2);
+    request.mission_id = Some("22222222-2222-4222-8222-222222222222".into());
+    assert!(guard_request(&access, &request).is_err());
+    request.mission_id = Some(mission_id.into());
+    assert!(guard_request(&owner(), &request).is_err());
+
+    let mut captured = record();
+    captured.mission_id = Some(mission_id.into());
+    captured.execution_generation = Some(1);
+    captured.state = "awaiting-approval".into();
+    captured.native_id = None;
+    let mut replacement = captured.clone();
+    replacement.execution_generation = Some(2);
+    assert!(same_capture(&captured, &replacement).is_err());
+    assert!(consume(&mut captured, &replacement, "replacement-lease".into()).is_err());
+    assert!(captured.native_id.is_none());
+    assert_eq!(captured.state, "awaiting-approval");
+    let mut previous = access.clone();
+    previous.mission = Some((mission_id.into(), 1));
+    assert_ne!(previous, access);
+}
+
+#[test]
+fn durable_execution_provenance_preserves_legacy_and_rejects_partial_identity() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("clack-ai-tools.json");
+    let store = session_file::SessionFile::default();
+    let legacy = record();
+    let mut canonical = record();
+    canonical.id = "canonical".into();
+    canonical.mission_id = Some("11111111-1111-4111-8111-111111111111".into());
+    canonical.execution_generation = Some(2);
+    let mut ledger = Ledger {
+        version: 1,
+        records: vec![legacy, canonical],
+    };
+    write_ledger(&store, &path, &ledger).unwrap();
+    let reopened = read_ledger(&session_file::SessionFile::default(), &path).unwrap();
+    assert!(reopened.records[0].mission_id.is_none());
+    assert_eq!(reopened.records[1].mission_id, ledger.records[1].mission_id);
+    assert_eq!(reopened.records[1].execution_generation, Some(2));
+    ledger.records[1].execution_generation = None;
+    write_ledger(&store, &path, &ledger).unwrap();
+    assert!(read_ledger(&session_file::SessionFile::default(), &path).is_err());
+}
+
 #[test]
 fn arguments_validate_types_contract_size_and_untrusted_approval_fields() {
     let definition = definition();
@@ -125,6 +243,28 @@ fn mcp_exact_approval_binds_destination_revision_credential_and_arguments() {
     assert_eq!(active.state, "running");
 }
 #[test]
+fn mcp_dispatch_boundary_consumes_exact_approval_only_once() {
+    let mut captured = mcp_record();
+    captured.native_id = None;
+    let mut active = captured.clone();
+    assert!(mark_mcp_dispatch(&mut active, &captured).is_err());
+    assert!(consume(&mut active, &captured, "native-dispatch".into()).unwrap());
+    assert!(!consume(&mut active, &captured, "duplicate".into()).unwrap());
+    assert!(mark_mcp_dispatch(&mut active, &captured).is_err());
+    approve(&mut active, &captured, true).unwrap();
+    let mut stale = captured.clone();
+    stale.arguments_hash = "f".repeat(64);
+    assert!(mark_mcp_dispatch(&mut active, &stale).is_err());
+    assert_eq!(active.effect, "none");
+    mark_mcp_dispatch(&mut active, &captured).unwrap();
+    assert_eq!(active.effect, "possible");
+    assert!(mark_mcp_dispatch(&mut active, &captured).is_err());
+    settle(&mut active, Err("tool-revoked".into()));
+    assert_eq!(active.effect, "unknown");
+    assert!(mark_mcp_dispatch(&mut active, &captured).is_err());
+    assert!(!consume(&mut active, &captured, "replay".into()).unwrap());
+}
+#[test]
 fn mcp_restart_interrupted_effects_are_unknown_and_never_replayed() {
     let captured = mcp_record();
     let mut active = captured.clone();
@@ -148,12 +288,141 @@ fn mcp_restart_interrupted_effects_are_unknown_and_never_replayed() {
     let interrupted = &loaded.records[0];
     assert_eq!(interrupted.state, "interrupted");
     assert_eq!(interrupted.effect, "unknown");
+    // Unknown remote effects must survive ledger pressure as evidence; an old
+    // epoch or missing conversation cannot make this effect safe to prune.
+    assert!(!prunable(interrupted, Err("owner-unavailable".into())));
+    assert!(!prunable(
+        interrupted,
+        Ok(Access {
+            session: "chat".into(),
+            workspace: "local:/work".into(),
+            agent: "builtin:coder".into(),
+            run: Some(2),
+            mission: None,
+        })
+    ));
     assert_eq!(interrupted.mcp, captured.mcp);
     assert!(!consume(&mut interrupted.clone(), interrupted, "replay".into()).unwrap());
+    // The pre-restart cache cannot overwrite the acknowledged recovery
+    // performed by the replacement store. Reopen to inspect it instead.
+    assert!(read_ledger(&store, &path).is_err());
     assert_eq!(
-        read_ledger(&store, &path).unwrap().records[0].state,
+        read_ledger(&session_file::SessionFile::default(), &path)
+            .unwrap()
+            .records[0]
+            .state,
         "interrupted"
     );
+}
+
+#[test]
+fn mcp_unknown_effects_block_capacity_eviction_but_verified_terminal_rows_can_expire() {
+    let mut ledger = Ledger {
+        version: 1,
+        records: Vec::new(),
+    };
+    for index in 0..MAX_RECORDS {
+        let mut row = mcp_record();
+        row.id = format!("mcp-uncertain-{index}");
+        let captured = row.clone();
+        consume(&mut row, &captured, format!("lease-{index}")).unwrap();
+        approve(&mut row, &captured, true).unwrap();
+        row.effect = "possible".into();
+        row.epoch = "previous-process".into();
+        ledger.records.push(row);
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("tools.json");
+    let store = session_file::SessionFile::default();
+    write_ledger(&store, &path, &ledger).unwrap();
+    // Load through the real durable T2 reader, not merely an in-memory
+    // projection, so the existing schema, recovery and atomic persistence all
+    // have to agree about every unique uncertain MCP invocation.
+    let ledger = read_ledger(&session_file::SessionFile::default(), &path).unwrap();
+    assert!(ledger.records.iter().all(|row| {
+        row.state == "interrupted"
+            && row.effect == "unknown"
+            && row.error.as_deref() == Some("interrupted-no-replay")
+            && !prunable(row, Err("owner-unavailable".into()))
+    }));
+    // custom_tool_prepare's normal capacity path must find no evictable row.
+    assert!(ledger
+        .records
+        .iter()
+        .position(|row| prunable(row, Err("owner-unavailable".into())))
+        .is_none());
+
+    // A definitive terminal record can still be cleaned up on old-epoch
+    // rollover; do not make all MCP history immutable in a bounded ledger.
+    let mut finished = mcp_record();
+    finished.state = "succeeded".into();
+    finished.effect = "reported".into();
+    finished.epoch = "previous-process".into();
+    assert!(prunable(&finished, Err("owner-unavailable".into())));
+}
+
+#[test]
+fn grouped_case11_native_browser_ledger_recovers_unknown_and_blocks_duplicate_and_pruning() {
+    let owner = Access {
+        session: "chat".into(),
+        workspace: "local:/work".into(),
+        agent: "builtin:coder".into(),
+        run: Some(1),
+        mission: None,
+    };
+    let token = "fixture-consumed-approval";
+    let mut record = native_browser_effect_record(owner.clone(), token);
+    record.epoch = "old-process".into();
+    let id = record.id.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tools.json");
+    let store = session_file::SessionFile::default();
+    let mut ledger = Ledger {
+        version: 1,
+        records: vec![],
+    };
+    append_native_browser_effect(&mut ledger, record, |_| Ok(owner.clone())).unwrap();
+    write_ledger(&store, &path, &ledger).unwrap();
+    let disk = fs::read_to_string(&path).unwrap();
+    assert!(!disk.contains(token));
+    assert_eq!(ledger.records[0].effect, "possible");
+    let mut reopened = read_ledger(&session_file::SessionFile::default(), &path).unwrap();
+    let interrupted = &reopened.records[0];
+    assert_eq!(interrupted.id, id);
+    assert_eq!(interrupted.state, "interrupted");
+    assert_eq!(interrupted.effect, "unknown");
+    assert_eq!(interrupted.error.as_deref(), Some("interrupted-no-replay"));
+    assert!(!prunable(interrupted, Err("owner-unavailable".into())));
+    assert!(!prunable(interrupted, Ok(owner.clone())));
+    assert!(append_native_browser_effect(
+        &mut reopened,
+        native_browser_effect_record(owner.clone(), token),
+        |_| Ok(owner.clone())
+    )
+    .is_err());
+    assert_eq!(reopened.records.len(), 1);
+    assert_eq!(
+        read_ledger(&session_file::SessionFile::default(), &path)
+            .unwrap()
+            .records[0]
+            .effect,
+        "unknown"
+    );
+    // A full ledger of unresolved effects must deny new dispatch rather than
+    // remove the only durable uncertainty record.
+    for i in 1..MAX_RECORDS {
+        let mut row = native_browser_effect_record(owner.clone(), &format!("fixture-{i}"));
+        row.epoch = "old-process".into();
+        append_native_browser_effect(&mut reopened, row, |_| Ok(owner.clone())).unwrap();
+    }
+    recover(&mut reopened, &MEMORY_EPOCH);
+    assert!(append_native_browser_effect(
+        &mut reopened,
+        native_browser_effect_record(owner.clone(), "new"),
+        |_| Ok(owner.clone())
+    )
+    .is_err());
+    assert_eq!(reopened.records.len(), MAX_RECORDS);
 }
 
 #[tokio::test]
@@ -277,29 +546,33 @@ fn output_schema_is_deterministic_and_bounded() {
 fn real_file_read_is_bounded_and_rejects_traversal_secrets_and_other_workspace() {
     let root = tempfile::tempdir().unwrap();
     let other = tempfile::tempdir().unwrap();
+    let workspace = root.path().canonicalize().unwrap();
     fs::write(root.path().join("ok.txt"), "actual input").unwrap();
     fs::write(root.path().join(".env"), "ENV_CANARY").unwrap();
     fs::write(other.path().join("private.txt"), "OTHER_CANARY").unwrap();
     let cancel = AtomicBool::new(false);
-    assert_eq!(
-        io::read_file(root.path(), "ok.txt", 100, &cancel).unwrap(),
-        json!("actual input")
-    );
+    let read = io::read_file(&workspace, "ok.txt", 100, &cancel);
+    #[cfg(any(windows, target_os = "linux"))]
+    assert_eq!(read.unwrap(), json!("actual input"));
+    // macOS has no open-handle path verifier for this native operation yet.
+    #[cfg(target_os = "macos")]
+    assert_eq!(read.unwrap_err(), "unsupported-platform");
     for path in [
         "../private.txt".to_string(),
         ".env".into(),
         other.path().join("private.txt").to_string_lossy().into(),
     ] {
-        assert!(io::read_file(root.path(), &path, 100, &cancel).is_err());
+        assert!(io::read_file(&workspace, &path, 100, &cancel).is_err());
     }
-    assert!(io::read_file(root.path(), "ok.txt", 2, &cancel).is_err());
+    assert!(io::read_file(&workspace, "ok.txt", 2, &cancel).is_err());
     fs::write(root.path().join("binary"), [255, 0]).unwrap();
-    assert!(io::read_file(root.path(), "binary", 100, &cancel).is_err());
+    assert!(io::read_file(&workspace, "binary", 100, &cancel).is_err());
     cancel.store(true, Ordering::Release);
-    assert_eq!(
-        io::read_file(root.path(), "ok.txt", 100, &cancel).unwrap_err(),
-        "cancelled"
-    );
+    let interrupted = io::read_file(&workspace, "ok.txt", 100, &cancel);
+    #[cfg(any(windows, target_os = "linux"))]
+    assert_eq!(interrupted.unwrap_err(), "cancelled");
+    #[cfg(target_os = "macos")]
+    assert_eq!(interrupted.unwrap_err(), "unsupported-platform");
 }
 #[test]
 fn file_symlink_escape_is_denied() {
@@ -618,6 +891,7 @@ fn owner() -> Access {
         workspace: "local:/work".into(),
         agent: "builtin:coder".into(),
         run: Some(1),
+        mission: None,
     }
 }
 fn authorized() -> Registry {
@@ -656,13 +930,20 @@ fn reference(registry: &Registry) -> Reference {
 fn registry_to_real_native_execution_keeps_recipient_scope_and_version() {
     let registry = authorized();
     let reference = reference(&registry);
-    let version = authorized_version(&registry, &owner(), &reference).unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("result.txt"), "verified output").unwrap();
-    let args = json!({"path":"result.txt"});
-    schema::arguments(&version.definition, &args).unwrap();
-    let value = io::read_file(dir.path(), "result.txt", 1024, &AtomicBool::new(false)).unwrap();
-    schema::value_matches(&version.definition.output_schema, &value, 0).unwrap();
+    let version = authorized_version(&registry, &owner(), &reference);
+    #[cfg(any(windows, target_os = "linux"))]
+    assert!(version.is_ok());
+    #[cfg(target_os = "macos")]
+    assert!(matches!(&version, Err(error) if error == "tool-revoked"));
+    if let Ok(version) = version {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("result.txt"), "verified output").unwrap();
+        let args = json!({"path":"result.txt"});
+        schema::arguments(&version.definition, &args).unwrap();
+        let workspace = dir.path().canonicalize().unwrap();
+        let value = io::read_file(&workspace, "result.txt", 1024, &AtomicBool::new(false)).unwrap();
+        schema::value_matches(&version.definition.output_schema, &value, 0).unwrap();
+    }
     for access in [
         Access {
             agent: "builtin:reviewer".into(),
@@ -731,21 +1012,28 @@ fn source_qualified_index_identity_resolves_to_real_guarded_native_read() {
         version: latest(resolved).version,
         hash: latest(resolved).hash.clone(),
     };
-    let selected = authorized_version(&registry, &owner(), &reference).unwrap();
-    assert_eq!(
-        selected.definition.binding,
-        Binding::Native {
-            operation: "read_file".into()
-        }
-    );
-    let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("capability.txt"), "native index fixture").unwrap();
-    let arguments = json!({"path":"capability.txt"});
-    schema::arguments(&selected.definition, &arguments).unwrap();
-    let output =
-        io::read_file(dir.path(), "capability.txt", 8192, &AtomicBool::new(false)).unwrap();
-    schema::value_matches(&selected.definition.output_schema, &output, 0).unwrap();
-    assert_eq!(output, json!("native index fixture"));
+    let selected = authorized_version(&registry, &owner(), &reference);
+    #[cfg(any(windows, target_os = "linux"))]
+    assert!(selected.is_ok());
+    #[cfg(target_os = "macos")]
+    assert!(matches!(&selected, Err(error) if error == "tool-revoked"));
+    if let Ok(selected) = selected {
+        assert_eq!(
+            selected.definition.binding,
+            Binding::Native {
+                operation: "read_file".into()
+            }
+        );
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("capability.txt"), "native index fixture").unwrap();
+        let arguments = json!({"path":"capability.txt"});
+        schema::arguments(&selected.definition, &arguments).unwrap();
+        let workspace = dir.path().canonicalize().unwrap();
+        let output =
+            io::read_file(&workspace, "capability.txt", 8192, &AtomicBool::new(false)).unwrap();
+        schema::value_matches(&selected.definition.output_schema, &output, 0).unwrap();
+        assert_eq!(output, json!("native index fixture"));
+    }
     let revoked = apply(
         &registry,
         &owner(),
@@ -1043,6 +1331,224 @@ fn confinement_platform_evidence_persists_but_never_grants_execution() {
         .unwrap()
         .platform_report
         .is_none());
+}
+
+#[test]
+fn reconstructed_effects_follow_exact_mission_and_nested_target_executions() {
+    const A: &str = "11111111-1111-4111-8111-111111111111";
+    const B: &str = "22222222-2222-4222-8222-222222222222";
+    const C: &str = "33333333-3333-4333-8333-333333333333";
+    const D: &str = "44444444-4444-4444-8444-444444444444";
+    let meta = json!({"id":"chat", "mission":{"id":A,"revision":2,"generation":3,"runStarts":[10,20],"instructionIds":["one","two"],"recoveryStarts":[10]},
+        "missionHistory":[], "run":{"state":"running","missionId":A,"missionRevision":2,"executionGeneration":3,"startedAt":20}});
+    let tasks = json!([
+        {"id":"child","targetSessionId":"worker","targetAgentId":"builtin:coder","targetExecution":{"missionId":B,"missionRevision":1,"executionGeneration":1,"startedAt":30}},
+        {"id":"nested","targetSessionId":"nested-worker","targetExecution":{"missionId":C,"missionRevision":1,"executionGeneration":1,"startedAt":40}}
+    ]);
+    let tasks = tasks.as_array().unwrap();
+    let bind = |mut row: Record, id: &str, session: &str, mission: &str, run, generation| {
+        row.id = id.into();
+        row.session_id = session.into();
+        row.mission_id = Some(mission.into());
+        row.run_id = Some(run);
+        row.execution_generation = Some(generation);
+        row
+    };
+    let mut previous = bind(record(), "a-previous", "chat", A, 10, 2);
+    previous.epoch = "previous-process".into();
+    let mut pending = bind(record(), "b-pending", "chat", A, 20, 3);
+    pending.effect = "none".into();
+    pending.approval = None;
+    transition(&mut pending, "awaiting-approval", None);
+    let mut reported = bind(mcp_record(), "c-reported", "chat", A, 20, 3);
+    let captured = reported.clone();
+    assert!(consume(&mut reported, &captured, "mcp-native-id".into()).unwrap());
+    approve(&mut reported, &captured, true).unwrap();
+    mark_mcp_dispatch(&mut reported, &captured).unwrap();
+    settle(
+        &mut reported,
+        Ok(json!({"text":"external-untrusted-output"})),
+    );
+    let mut child = bind(record(), "d-child", "worker", B, 30, 1);
+    child.task_id = Some("child".into());
+    settle(&mut child, Err("network-failed".into()));
+    let nested = native_browser_effect_record(
+        Access {
+            session: "nested-worker".into(),
+            mission: Some((C.into(), 1)),
+            run: Some(40),
+            ..owner()
+        },
+        "nested-consent",
+    );
+    let nested_id = nested.id.clone();
+    let mut stale = child.clone();
+    stale.id = "e-stale-child".into();
+    stale.execution_generation = Some(2);
+    let mut other = bind(record(), "f-other-mission", "chat", D, 1, 1);
+    settle(&mut other, Err("network-failed".into()));
+    let mut legacy = record();
+    legacy.id = "g-legacy".into();
+    settle(&mut legacy, Err("network-failed".into()));
+    let mut test = legacy.clone();
+    test.id = "h-test".into();
+    test.test = true;
+    test.run_id = None;
+    let mut foreign_target = bind(record(), "i-unrelated-target", "worker", D, 60, 2);
+    settle(&mut foreign_target, Err("network-failed".into()));
+    let mut foreign_session = child.clone();
+    foreign_session.id = "j-unrelated-session".into();
+    foreign_session.session_id = "unrelated".into();
+    let mut old_reported = bind(record(), "k-unrelated-definitive", "chat", D, 1, 1);
+    settle(&mut old_reported, Ok(json!("unrelated result")));
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tools.json");
+    write_ledger(
+        &session_file::SessionFile::default(),
+        &path,
+        &Ledger {
+            version: 1,
+            records: vec![
+                foreign_session,
+                stale,
+                pending,
+                old_reported,
+                child,
+                previous,
+                foreign_target,
+                reported,
+                other,
+                legacy,
+                test,
+                nested,
+            ],
+        },
+    )
+    .unwrap();
+    let mut restored = read_ledger(&session_file::SessionFile::default(), &path).unwrap();
+    let (selected, unknown) = project_mission_effects(&restored, &meta, tasks).unwrap();
+    let ids = |rows: &[Value]| {
+        rows.iter()
+            .map(|row| row["id"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        ids(&selected),
+        [
+            "a-previous",
+            "b-pending",
+            "c-reported",
+            "d-child",
+            nested_id.as_str()
+        ]
+    );
+    assert_eq!(
+        ids(&unknown),
+        ["e-stale-child", "f-other-mission", "g-legacy", "h-test"]
+    );
+    assert_eq!(selected[0]["state"], "interrupted");
+    assert_eq!(selected[0]["effect"], "unknown");
+    assert_eq!(selected[0]["executionGeneration"], 2);
+    assert_eq!(selected[1]["state"], "awaiting-approval");
+    assert_eq!(selected[1]["approval"], Value::Null);
+    assert_eq!(selected[2]["effect"], "reported");
+    assert_eq!(
+        selected[2]["resultDigest"],
+        hash(&json!({"text":"external-untrusted-output"})).unwrap()
+    );
+    assert_eq!(selected[3]["attributedTaskId"], "child");
+    assert_eq!(selected[4]["attributedTaskId"], "nested");
+    assert_eq!(selected[4]["taskId"], Value::Null); // Do not invent a recorded task ID.
+    assert_eq!(unknown[0]["attribution"], "unmatched-delegated-execution");
+    assert_eq!(unknown[1]["attribution"], "other-mission");
+    assert_eq!(unknown[2]["attribution"], "historical-unknown");
+    assert!(unknown[2].get("missionId").is_none());
+    assert_eq!(unknown[3]["attribution"], "test-unattributed");
+    let packet = serde_json::to_string(&selected).unwrap();
+    for secret in [
+        "external-untrusted-output",
+        "https://example.com/mcp",
+        "credentialRef",
+        "nativeId",
+        "nested-consent",
+    ] {
+        assert!(!packet.contains(secret), "{secret}");
+    }
+    assert_eq!(selected[2]["mcp"]["tool"], "echo");
+    assert!(selected.iter().all(|row| row["receiptDigest"]
+        .as_str()
+        .is_some_and(super::super::super::valid_hash)));
+    assert_eq!(
+        (selected.clone(), unknown.clone()),
+        project_mission_effects(
+            &read_ledger(&session_file::SessionFile::default(), &path).unwrap(),
+            &meta,
+            tasks
+        )
+        .unwrap()
+    );
+    restored.records.reverse();
+    assert_eq!(
+        (selected, unknown),
+        project_mission_effects(&restored, &meta, tasks).unwrap()
+    );
+    let previous = restored
+        .records
+        .iter_mut()
+        .find(|row| row.id == "a-previous")
+        .unwrap();
+    previous.execution_generation = Some(3);
+    assert!(project_mission_effects(&restored, &meta, tasks).is_err());
+    restored
+        .records
+        .iter_mut()
+        .find(|row| row.id == "a-previous")
+        .unwrap()
+        .execution_generation = Some(2);
+    let child = restored
+        .records
+        .iter_mut()
+        .find(|row| row.id == "d-child")
+        .unwrap();
+    child.task_id = Some("unrelated".into());
+    assert!(project_mission_effects(&restored, &meta, tasks).is_err());
+}
+
+#[test]
+fn http_uncertainty_survives_restart_and_capacity_pressure() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tools.json");
+    let mut ledger = Ledger {
+        version: 1,
+        records: vec![],
+    };
+    for index in 0..MAX_RECORDS {
+        let mut row = record();
+        row.id = format!("http-{index}");
+        row.epoch = "old-process".into();
+        if index % 2 == 0 {
+            settle(&mut row, Err("network-failed".into()));
+        }
+        ledger.records.push(row);
+    }
+    write_ledger(&session_file::SessionFile::default(), &path, &ledger).unwrap();
+    let mut reopened = read_ledger(&session_file::SessionFile::default(), &path).unwrap();
+    assert!(reopened
+        .records
+        .iter()
+        .all(|row| row.effect == "unknown" && terminal(&row.state)));
+    assert!(reopened
+        .records
+        .iter()
+        .all(|row| !prunable(row, Err("owner-unavailable".into()))));
+    assert!(append_native_browser_effect(
+        &mut reopened,
+        native_browser_effect_record(owner(), "new"),
+        |_| Ok(owner())
+    )
+    .is_err());
+    assert_eq!(reopened.records.len(), MAX_RECORDS);
 }
 
 #[test]

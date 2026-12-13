@@ -120,17 +120,17 @@ describe("durable conversation compaction coordinator", () => {
     await expect(compactor.prepare(refusedShellHistory())).rejects.toThrow();
     expect(f.call).not.toHaveBeenCalled();
   });
-  it("projects only superseded acknowledged plans through the coordinator without rewriting originals or committing memory", async () => {
+  it.each(["identical", "changed-progress", "unbound"])("projects only proven redundant acknowledged plans through the coordinator (%s)", async variant => {
     const f = fixture([textMessage("mission", "user", "Build ForgeBoard. Keep port 4317, page size 50, title max 120, debounce 750ms, SSE, persistence and no cloud.")]);
     const before = JSON.stringify(f.originals);
     const extra: import("ai").ModelMessage[] = ["first", "current"].flatMap((id, index) => [
-      { role: "assistant" as const, content: [{ type: "tool-call" as const, toolName: "todo_write", toolCallId: id, input: { todos: [{ title: "Implement and verify", status: index ? "in_progress" : "pending" }] } }] },
+      { role: "assistant" as const, content: [{ type: "tool-call" as const, toolName: "todo_write", toolCallId: id, input: { todos: [{ ...(variant === "unbound" ? {} : { id: "implement-verify" }), title: "Implement and verify", status: index && variant === "changed-progress" ? "in_progress" : "pending" }] } }] },
       { role: "tool" as const, content: [{ type: "tool-result" as const, toolName: "todo_write", toolCallId: id, output: { type: "json" as const, value: { ok: true, count: 1 } } }] },
     ]);
     const source = JSON.stringify(extra);
     const compactor = await f.start({ limits: async () => ({ deployed: 32768 }), alwaysLoad: true });
     const output = JSON.stringify(await compactor.prepare(extra));
-    expect(output).not.toContain('"toolCallId":"first"');
+    expect(output.includes('"toolCallId":"first"')).toBe(variant !== "identical");
     expect(output).toContain('"toolCallId":"current"');
     expect(output).toContain("Keep port 4317");
     expect(f.memory.commit).not.toHaveBeenCalled();

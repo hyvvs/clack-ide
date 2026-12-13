@@ -41,6 +41,7 @@ import { useInferenceLifecycle } from "@/modules/ai/hooks/useInferenceLifecycle"
 import { useSnippetsStore } from "../store/snippetsStore";
 import { resolveModelSelectionInfo } from "./savedProviderModels";
 import { useSelfHostedSnapshot } from "@/modules/ai/hooks/useSelfHostedSnapshot";
+import type { MissionIntent } from "./missionIdentity";
 
 type MessagePart = { type: "text"; text: string } | AttachmentMessagePart;
 
@@ -75,6 +76,9 @@ type ComposerCtx = {
   canSend: boolean;
   modelLabel: string;
   attachmentCapabilities: Readonly<Record<string, AttachmentCapabilityStatus>>;
+  hasMission: boolean;
+  missionIntent: MissionIntent;
+  selectFollowUp: (followUp: boolean) => void;
 };
 
 const Ctx = createContext<ComposerCtx | null>(null);
@@ -106,6 +110,11 @@ export function AiComposerProvider({
   const runState = useChatStore(
     (s) => s.sessions.find((session) => session.id === sessionId)?.run?.state,
   );
+  const mission = useChatStore((s) => s.sessions.find((session) => session.id === sessionId)?.mission);
+  const [selectedMission, setSelectedMission] = useState<{ sessionId: string; id: string; revision: number } | null>(null);
+  const missionIntent: MissionIntent = selectedMission?.sessionId === sessionId
+    ? { kind: "follow-up", id: selectedMission.id, revision: selectedMission.revision }
+    : { kind: "new" };
   const inference = useInferenceLifecycle(sessionId);
   const isBusy =
     inference !== null ||
@@ -477,6 +486,11 @@ export function AiComposerProvider({
     }
 
     if (!sessionId) return;
+    if (missionIntent.kind === "follow-up" &&
+        (mission?.id !== missionIntent.id || mission.revision !== missionIntent.revision)) {
+      toast.warning("Mission changed. Choose the mission again before sending.");
+      return;
+    }
     const sentFiles = [...filesRef.current];
     const store = useChatStore.getState();
     store.patchAgentMeta(sessionId, {
@@ -486,7 +500,9 @@ export function AiComposerProvider({
     void (async () => {
       try {
         const { sendMessageToSession } = await import("../store/chatRuntime");
-        await sendMessageToSession(sessionId, { role: "user", parts });
+        await sendMessageToSession(sessionId, { role: "user", parts }, { missionIntent });
+      } catch (error) {
+        toast.error(String(error));
       } finally {
         for (const file of sentFiles) {
           releaseAttachmentRecordContent(file);
@@ -494,6 +510,7 @@ export function AiComposerProvider({
       }
     })();
     setValue("");
+    setSelectedMission(null);
     for (const file of filesRef.current) releaseAttachmentPreview(file);
     filesRef.current = [];
     setFiles([]);
@@ -548,6 +565,10 @@ export function AiComposerProvider({
     canSend,
     modelLabel,
     attachmentCapabilities,
+    hasMission: !!mission,
+    missionIntent,
+    selectFollowUp: (followUp) => setSelectedMission(followUp && mission && sessionId
+      ? { sessionId, id: mission.id, revision: mission.revision } : null),
   };
 
   return <Ctx.Provider value={ctx}>{children}</Ctx.Provider>;

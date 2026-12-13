@@ -30,6 +30,7 @@ vi.mock("@/modules/ai/lib/sessions", async (original) => ({
   ...(await original<typeof import("@/modules/ai/lib/sessions")>()),
   loadMessages: vi.fn().mockResolvedValue([]),
   saveSessionsList: vi.fn().mockResolvedValue(undefined),
+  saveMessages: vi.fn().mockResolvedValue(undefined),
   awaitSessionWrites: vi.fn().mockResolvedValue(undefined),
 }));
 vi.mock("@/modules/ai/lib/conversationMemory", async original => ({
@@ -76,6 +77,7 @@ import { captureEffort } from "@/modules/ai/lib/reasoningEffort";
 import { resolveModelTransportIdentity } from "@/modules/ai/lib/savedProviderModels";
 import { buildConfiguredLanguageModel } from "@/modules/ai/lib/agent";
 import { sendMessageToSession } from "@/modules/ai/store/chatRuntime";
+import { admitPeerExecutionFixture, completePeerExecutionFixture } from "@/test/peerExecutionFixture";
 import { loadConversationMemory, type MemoryView } from "@/modules/ai/lib/conversationMemory";
 import {
   PEER_TASK_SCHEMA_VERSION,
@@ -223,8 +225,9 @@ beforeEach(() => {
   vi.mocked(projectMemoryClient).mockReturnValue(
     client as unknown as ReturnType<typeof projectMemoryClient>,
   );
-  vi.mocked(sendMessageToSession).mockImplementation(async () => {
-    chats.set("coder", makeChat("Implemented v1 compatible API"));
+  vi.mocked(sendMessageToSession).mockImplementation(async (id, message, options) => {
+    await admitPeerExecutionFixture(id, message, options);
+    completePeerExecutionFixture(id, "Implemented v1 compatible API");
   });
 });
 afterEach(() => {
@@ -428,7 +431,10 @@ it("required-context overflow fails without truncating instructions", async () =
 });
 
 it("empty provider output cannot share a previous private assistant message as the result", async () => {
-  vi.mocked(sendMessageToSession).mockResolvedValue(undefined);
+  vi.mocked(sendMessageToSession).mockImplementationOnce(async (id, message, options) => {
+    await admitPeerExecutionFixture(id, message, options);
+    completePeerExecutionFixture(id);
+  });
   chats.set("coder", makeChat("PRIVATE PREVIOUS ANSWER"));
   usePeerTaskStore.setState({ tasks: [{ ...task, status: "queued" }] });
   await dispatchPeerTask(task.id);
@@ -468,15 +474,11 @@ it("completed Coder to Reviewer to returned correction retains graph and result 
       },
     ],
   }));
-  vi.mocked(sendMessageToSession).mockImplementation(async (id) => {
-    chats.set(
-      id,
-      makeChat(
-        id === "reviewer"
-          ? "MUST api.ts:4 preserve authentication"
-          : "Corrected authentication",
-      ),
-    );
+  vi.mocked(sendMessageToSession).mockImplementation(async (id, message, options) => {
+    if (!chats.has(id)) chats.set(id, makeChat(""));
+    await admitPeerExecutionFixture(id, message, options);
+    completePeerExecutionFixture(id, id === "reviewer"
+      ? "MUST api.ts:4 preserve authentication" : "Corrected authentication");
   });
   const review = await requestPeerTask({
     sourceSessionId: "investigator",

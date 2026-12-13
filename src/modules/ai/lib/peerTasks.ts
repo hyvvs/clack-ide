@@ -10,6 +10,7 @@ import {
   communicationDigest,
   communicationPayload,
   parsePeerCommunication,
+  pendingPeerQuestion,
   reconcilePeerCommunication,
   type PeerCommunicationEvent,
 } from "@/modules/ai/lib/peerCommunication";
@@ -24,7 +25,8 @@ import {
   CLACK_ATTACHMENT_PART_TYPE,
   isAttachmentMessagePart,
 } from "./attachmentMessages";
-import { workspaceEnvironmentFromId } from "./sessions";
+import { workspaceEnvironmentFromId, type TranscriptExecution } from "./sessions";
+import { validRequirementIds } from "./todos";
 
 export const PEER_TASK_SCHEMA_VERSION = 7;
 export const PEER_TASK_MAX_HOPS = 3;
@@ -131,6 +133,8 @@ export type PeerTaskArtifact = {
 
 export type PeerTaskResult = {
   summary: string;
+  /** Exact original assistant message, or null for a response without visible text. */
+  responseMessageId?: string | null;
   targetSessionId: string;
   targetAgentId: string;
   targetModelId: string;
@@ -184,6 +188,14 @@ export type PeerTask = {
   schemaVersion: typeof PEER_TASK_SCHEMA_VERSION;
   id: string;
   sourceSessionId: string;
+  /** Exact requesting execution; absent for legacy or idle-source tasks. */
+  sourceExecution?: TranscriptExecution;
+  /** Requesting PeerTask execution, not a workflow retry/review predecessor. Null means a direct canonical source; absent means unknown. */
+  sourceParentTaskId?: string | null;
+  /** Declared contribution to requirements in the exact requesting mission, not proof of fulfillment. */
+  requirementIds?: string[];
+  /** Canonical execution admitted for this handoff, before inference dispatch. */
+  targetExecution?: TranscriptExecution;
   targetSessionId: string;
   sourceAgentId: string;
   sourceModelId: string;
@@ -230,17 +242,21 @@ export function newPeerTaskId(): string {
   return `pt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 9)}`;
 }
 
-export async function loadPeerTasks(): Promise<PeerTask[]> {
+async function readPeerTaskSnapshot(): Promise<{ revision: number; tasks: PeerTask[] }> {
   const ledger = await invoke<{ revision: number; tasks: unknown[] }>(
     "peer_ledger_read",
   );
-  ledgerRevision = ledger.revision;
-  ledgerWrites = Promise.resolve();
-  const tasks = ledger.tasks.flatMap((value) => {
+  if (!ledger || !Number.isSafeInteger(ledger.revision) || ledger.revision < 0 || !Array.isArray(ledger.tasks) || ledger.tasks.length > PEER_TASK_MAX_STORED) {
+    throw new Error("peer_ledger_invalid_snapshot");
+  }
+  const ids = new Set<string>();
+  const tasks = ledger.tasks.map((value) => {
     const task = normalizePeerTask(value);
     if (!task && value && typeof value === "object" && "communication" in value)
       throw new Error("peer_communication_schema_unsupported");
-    return task ? [task] : [];
+    if (!task || ids.has(task.id)) throw new Error("peer_ledger_invalid_task");
+    ids.add(task.id);
+    return task;
   });
   for (const task of tasks) {
     for (const event of task.communication ?? []) {
@@ -255,7 +271,25 @@ export async function loadPeerTasks(): Promise<PeerTask[]> {
       }
     }
   }
-  return tasks;
+  return { revision: ledger.revision, tasks };
+}
+
+// Reference collection observes the ledger but never adopts its write revision.
+export async function readPeerTasks(): Promise<PeerTask[]> {
+  return (await readPeerTaskSnapshot()).tasks;
+}
+
+export async function loadPeerTasks(): Promise<PeerTask[]> {
+  // Only deliberate recovery/hydration may replace the local CAS base. Do not
+  // reset a writer while a concurrent mutation still depends on that base.
+  const observed = ledgerWrites;
+  await observed.catch(() => undefined);
+  if (observed !== ledgerWrites) throw new Error("peer_ledger_writer_changed");
+  const snapshot = await readPeerTaskSnapshot();
+  if (observed !== ledgerWrites) throw new Error("peer_ledger_writer_changed");
+  ledgerRevision = snapshot.revision;
+  ledgerWrites = Promise.resolve();
+  return snapshot.tasks;
 }
 
 export function peerLedgerRevision(): number {
@@ -283,6 +317,10 @@ export function compactPeerTasks(tasks: readonly PeerTask[]): PeerTask[] {
           task.status === "waiting" ||
           task.status === "queued" ||
           task.status === "running" ||
+          Boolean(task.sourceExecution) ||
+          Boolean(task.targetExecution) ||
+          Boolean(task.recovery) ||
+          Boolean(pendingPeerQuestion(task)) ||
           Boolean(task.worktree) ||
           Boolean(task.changeSet?.patch && !task.changeSet.appliedAt),
       )
@@ -296,6 +334,9 @@ export function compactPeerTasks(tasks: readonly PeerTask[]): PeerTask[] {
   const retained = tasks
     .filter((task) => protectedIds.has(task.id))
     .sort((left, right) => right.updatedAt - left.updatedAt);
+  if (retained.length > PEER_TASK_MAX_STORED) {
+    throw new Error("peer_ledger_protected_capacity");
+  }
   const remaining = tasks
     .filter((task) => !protectedIds.has(task.id))
     .sort((left, right) => right.updatedAt - left.updatedAt);
@@ -344,6 +385,7 @@ export function peerTaskFingerprint(input: {
   prompt: string;
   artifactRefs?: readonly Pick<PeerTaskArtifact, "contentRef">[];
   dependsOn?: readonly string[];
+  requirementIds?: readonly string[];
 }): string {
   const artifactHashes = (input.artifactRefs ?? [])
     .map((artifact) => artifact.contentRef.contentHash)
@@ -357,6 +399,7 @@ export function peerTaskFingerprint(input: {
     input.prompt.trim().replace(/\s+/g, " ").toLowerCase(),
     artifactHashes,
     [...(input.dependsOn ?? [])].sort().join(","),
+    ...(input.requirementIds ? [JSON.stringify([...input.requirementIds].sort())] : []),
   ].join("|");
 }
 
@@ -389,7 +432,18 @@ export function normalizePeerTask(value: unknown): PeerTask | null {
     !nonEmpty(task.workspaceRoot) ||
     !nonEmpty(task.prompt) ||
     !isKind(task.kind) ||
-    !isStatus(task.status)
+    !isStatus(task.status) ||
+    (task.sourceExecution !== undefined &&
+      (task.schemaVersion !== PEER_TASK_SCHEMA_VERSION || !validSourceExecution(task.sourceExecution))) ||
+    (task.sourceParentTaskId !== undefined && (!task.sourceExecution ||
+      (task.sourceParentTaskId !== null && (!nonEmpty(task.sourceParentTaskId) || task.sourceParentTaskId === task.id)))) ||
+    (task.requirementIds !== undefined && (!task.sourceExecution || !validRequirementIds(task.requirementIds))) ||
+    (task.targetExecution !== undefined &&
+      (task.schemaVersion !== PEER_TASK_SCHEMA_VERSION || !validSourceExecution(task.targetExecution) ||
+        !["running", "completed", "failed", "cancelled"].includes(task.status) ||
+        (task.status !== "completed" && task.result != null) ||
+        (task.status === "completed" && (!task.result ||
+          (task.result.responseMessageId !== null && !nonEmpty(task.result.responseMessageId))))))
   ) {
     return null;
   }
@@ -399,6 +453,7 @@ export function normalizePeerTask(value: unknown): PeerTask | null {
     task.result,
     normalizeArtifacts(task.result?.artifacts),
   );
+  if (task.targetExecution && task.status === "completed" && !result) return null;
   return {
     ...(task as PeerTask),
     schemaVersion: PEER_TASK_SCHEMA_VERSION,
@@ -432,6 +487,16 @@ export function normalizePeerTask(value: unknown): PeerTask | null {
         ? undefined
         : parsePeerCommunication(task.communication),
   };
+}
+
+function validSourceExecution(value: unknown): value is TranscriptExecution {
+  if (!value || typeof value !== "object" || Object.keys(value).length !== 4) return false;
+  const owner = value as TranscriptExecution;
+  return typeof owner.missionId === "string" &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(owner.missionId) &&
+    Number.isSafeInteger(owner.missionRevision) && owner.missionRevision > 0 &&
+    Number.isSafeInteger(owner.executionGeneration) && owner.executionGeneration > 0 &&
+    Number.isSafeInteger(owner.startedAt) && owner.startedAt >= 0;
 }
 
 export type PeerTaskContentReference = {
@@ -625,6 +690,8 @@ function normalizeResult(
   }
   return {
     summary: value.summary,
+    ...(value.responseMessageId === null || nonEmpty(value.responseMessageId)
+      ? { responseMessageId: value.responseMessageId } : {}),
     targetSessionId: value.targetSessionId,
     targetAgentId: value.targetAgentId,
     targetModelId: value.targetModelId,

@@ -75,8 +75,19 @@ export function buildShellTools(ctx: ToolContext) {
             error: "verification Todo identity is not accepted in this session",
           };
         const runStartedAt = ctx.getRunId?.();
+        const missionId = ctx.getMissionId?.();
+        const executionGeneration = ctx.getExecutionGeneration?.();
         const userTurnCount = ctx.getUserTurnCount?.();
         const workspaceId = ctx.getWorkspaceId?.();
+        const agentId = ctx.getAgentId();
+        const ownerCurrent = () =>
+          ctx.getSessionId() === sid &&
+          ctx.getRunId?.() === runStartedAt &&
+          ctx.getMissionId?.() === missionId &&
+          ctx.getExecutionGeneration?.() === executionGeneration &&
+          ctx.getUserTurnCount?.() === userTurnCount &&
+          ctx.getWorkspaceId?.() === workspaceId &&
+          ctx.getAgentId() === agentId;
         const root = ctx.getWorkspaceRoot();
         const env = ctx.getWorkspaceEnv?.();
         const startedAt = Date.now();
@@ -89,7 +100,7 @@ export function buildShellTools(ctx: ToolContext) {
           }
         };
         const before = safety.ok ? await witness() : null;
-        const record = (
+        const record = async (
           status: NativeTodoCheck["status"],
           exitCode: number | null,
           after: Awaited<ReturnType<typeof witness>>,
@@ -111,6 +122,7 @@ export function buildShellTools(ctx: ToolContext) {
             ),
             command: command.slice(0, 240),
             sessionId: sid,
+            ...(missionId ? { missionId, executionGeneration } : {}),
             workspaceId,
             runStartedAt,
             userTurnCount,
@@ -126,17 +138,27 @@ export function buildShellTools(ctx: ToolContext) {
                 : "unavailable",
             ...(reason ? { reason: reason.slice(0, 200) } : {}),
           };
-          return useTodosStore
-            .getState()
-            .recordNativeCheck(sid, verify_todo_id, receipt)
-            ? receipt.id
-            : null;
+          try {
+            return (await useTodosStore
+              .getState()
+              .recordNativeCheck(sid, verify_todo_id, receipt, ownerCurrent, agentId))
+              ? receipt.id
+              : null;
+          } catch {
+            return null;
+          }
         };
+        const evidence = (id: string | null) =>
+          id
+            ? { nativeCheckEvidenceId: id }
+            : verify_todo_id
+              ? { nativeCheckEvidenceError: "Native check receipt not acknowledged; command outcome is separate." }
+              : {};
         if (!safety.ok) {
-          const evidenceId = record("blocked", null, null, safety.reason);
+          const evidenceId = await record("blocked", null, null, safety.reason);
           return {
             error: safety.reason,
-            ...(evidenceId ? { nativeCheckEvidenceId: evidenceId } : {}),
+            ...evidence(evidenceId),
           };
         }
         try {
@@ -155,7 +177,7 @@ export function buildShellTools(ctx: ToolContext) {
             workspace,
           );
           const after = await witness();
-          const evidenceId = record(
+          const evidenceId = await record(
             r.timed_out
               ? "timed-out"
               : r.exit_code === 0
@@ -177,11 +199,11 @@ export function buildShellTools(ctx: ToolContext) {
             timed_out: r.timed_out,
             truncated: r.truncated,
             cwd_after: r.cwd_after,
-            ...(evidenceId ? { nativeCheckEvidenceId: evidenceId } : {}),
+            ...evidence(evidenceId),
           };
         } catch (e) {
           const cancelled = String(e).includes("Foreground shell command cancelled");
-          const evidenceId = record(
+          const evidenceId = await record(
             cancelled ? "cancelled" : "not-started",
             null,
             await witness(),
@@ -190,7 +212,7 @@ export function buildShellTools(ctx: ToolContext) {
           return {
             error: String(e),
             ...(cancelled ? { cancelled: true } : {}),
-            ...(evidenceId ? { nativeCheckEvidenceId: evidenceId } : {}),
+            ...evidence(evidenceId),
           };
         }
       },

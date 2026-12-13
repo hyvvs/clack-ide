@@ -86,5 +86,6 @@ export function unresolvedExecution(
   runId: number,
 ): boolean {
   // Even a completed read must not be replayed by a retry of its original task.
-  return records.some((record) => record.runId === runId);
+  return !Array.isArray(records) || records.some((record) =>
+    !record || !Number.isSafeInteger(record.runId) || record.runId === runId);
 }

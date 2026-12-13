@@ -11,6 +11,8 @@ import {
   type MemoryPreparation,
 } from "@/modules/ai/lib/conversationMemory";
 import {
+  adoptTranscriptSource,
+  awaitSessionWrites,
   deleteSessionData,
   loadAll,
   loadMessages,
@@ -38,7 +40,7 @@ vi.mock("@/modules/ai/lib/attachmentStore", () => ({
   storeAttachmentContent: vi.fn(),
 }));
 vi.mock("@/modules/ai/lib/peerTasks", () => ({
-  loadPeerTasks: vi.fn().mockResolvedValue([]),
+  readPeerTasks: vi.fn().mockResolvedValue([]),
   collectPeerTaskContentIds: vi.fn().mockReturnValue([]),
 }));
 
@@ -187,7 +189,7 @@ describe("existing session persistence integration", () => {
     await saveMessages("chat-a", [message]);
     expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith(
       "conversation_source_set",
-      { key: "messages:chat-a", value: [message] },
+      { key: "messages:chat-a", value: [message], expected: { revision: 0 } },
     );
     expect(JSON.stringify(message)).toBe(before);
   });
@@ -196,11 +198,103 @@ describe("existing session persistence integration", () => {
     const sessions = [
       { id: "chat-a", title: "Renamed", createdAt: 1, updatedAt: 2 },
     ];
-    await saveSessionsList(sessions);
+    const previous = [{ ...sessions[0], title: "Original", updatedAt: 1 }];
+    await saveSessionsList(sessions, previous);
     expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith(
       "conversation_source_set",
-      { key: "sessions", value: sessions },
+      { key: "sessions", value: sessions, expected: previous },
     );
+  });
+
+  it("keeps rejected metadata acknowledgement observable after the write settles", async () => {
+    const previous = [{ id: "chat-a", title: "Original", createdAt: 1, updatedAt: 1 }];
+    const next = [{ ...previous[0], title: "Changed", updatedAt: 2 }];
+    mocks.invoke.mockRejectedValueOnce("session_source_stale");
+    await expect(saveSessionsList(next, previous)).rejects.toBe("session_source_stale");
+    await expect(awaitSessionWrites("chat-a")).rejects.toThrow("session_source_stale");
+    await saveSessionsList(next, previous);
+    await expect(awaitSessionWrites("chat-a")).resolves.toBeUndefined();
+  });
+
+  it("captures each metadata predecessor at enqueue time", async () => {
+    let release!: () => void;
+    mocks.invoke.mockImplementationOnce(() => new Promise<void>((resolve) => {
+      release = resolve;
+    }));
+    const base = [{ id: "chat-a", title: "Original", createdAt: 1, updatedAt: 1 }];
+    const first = [{ ...base[0], title: "First" }];
+    const second = [{ ...base[0], title: "Second" }];
+    const one = saveSessionsList(first, base);
+    const two = saveSessionsList(second, first);
+    first[0].title = "Mutated";
+    second[0].title = "Mutated again";
+    await vi.waitFor(() => expect(mocks.invoke).toHaveBeenCalledTimes(1));
+    release();
+    await Promise.all([one, two]);
+    expect(mocks.invoke).toHaveBeenNthCalledWith(2, "conversation_source_set", {
+      key: "sessions",
+      expected: [{ ...base[0], title: "First" }],
+      value: [{ ...base[0], title: "Second" }],
+    });
+  });
+
+  it("queues atomic admission behind the preceding transcript and freezes its original", async () => {
+    let release!: () => void;
+    mocks.invoke.mockImplementationOnce(() => new Promise<void>((resolve) => { release = resolve; }));
+    const prior = [{ id: "admission", title: "Original", createdAt: 1, updatedAt: 1 }];
+    const next = [{ ...prior[0], updatedAt: 2 }];
+    const original: UIMessage = { id: "new", role: "user", parts: [{ type: "text", text: "Accepted objective" }] };
+    const preceding = saveMessages("admission", [message]);
+    const committing = saveSessionsList(next, prior, { sessionId: "admission", message: original });
+    original.parts = [{ type: "text", text: "Late mutation" }];
+    await vi.waitFor(() => expect(mocks.invoke).toHaveBeenCalledTimes(1));
+    release();
+    await Promise.all([preceding, committing]);
+    expect(mocks.invoke).toHaveBeenNthCalledWith(2, "conversation_source_set", {
+      key: "sessions", value: next, expected: prior,
+      admission: { sessionId: "admission", expectedTranscriptRevision: 1, message: { ...original, parts: [{ type: "text", text: "Accepted objective" }] } },
+    });
+  });
+
+  it("requests terminal review only after the captured final transcript is acknowledged", async () => {
+    let release!: () => void;
+    const receipt = { outcome: "unverified" };
+    mocks.invoke.mockImplementationOnce(() => new Promise<void>(resolve => { release = resolve; }))
+      .mockResolvedValueOnce(receipt);
+    const id = "completion-review";
+    const prior = [{ id, title: "Mission", createdAt: 1, updatedAt: 1 }];
+    const next = [{ ...prior[0], updatedAt: 2 }];
+    const onReview = vi.fn();
+    const tail = saveMessages(id, [message]);
+    const terminal = saveSessionsList(next, prior, undefined, {
+      sessionId: id, ready: tail.then(() => true, () => false), onReview,
+    });
+    await vi.waitFor(() => expect(mocks.invoke).toHaveBeenCalledTimes(1));
+    expect(onReview).not.toHaveBeenCalled();
+    release();
+    await Promise.all([tail, terminal]);
+    expect(mocks.invoke).toHaveBeenNthCalledWith(2, "conversation_source_set", {
+      key: "sessions", value: next, expected: prior,
+      completion: { sessionId: id, transcriptRevision: 1 },
+    });
+    expect(onReview).toHaveBeenCalledExactlyOnceWith(receipt);
+  });
+
+  it("settles transport without review when final transcript persistence fails", async () => {
+    const id = "failed-completion-tail";
+    const prior = [{ id, title: "Mission", createdAt: 1, updatedAt: 1 }];
+    const next = [{ ...prior[0], updatedAt: 2 }];
+    const onReview = vi.fn();
+    mocks.invoke.mockRejectedValueOnce("disk unavailable");
+    const tail = saveMessages(id, [message]);
+    await saveSessionsList(next, prior, undefined, {
+      sessionId: id, ready: tail.then(() => true, () => false), onReview,
+    });
+    expect(mocks.invoke).toHaveBeenLastCalledWith("conversation_source_set", {
+      key: "sessions", value: next, expected: prior,
+    });
+    expect(onReview).toHaveBeenCalledExactlyOnceWith(null);
+    await expect(awaitSessionWrites(id)).rejects.toThrow("disk unavailable");
   });
 
   it("keeps same-chat write order while unrelated chats persist independently", async () => {
@@ -222,6 +316,7 @@ describe("existing session persistence integration", () => {
     expect(mocks.invoke).toHaveBeenLastCalledWith("conversation_source_set", {
       key: "messages:ordered",
       value: [{ ...message, id: "later" }],
+      expected: { revision: 1 },
     });
   });
 
@@ -232,6 +327,58 @@ describe("existing session persistence integration", () => {
     );
     await saveMessages("retry", [message]);
     expect(mocks.invoke).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not authorize a writer merely by observing a newer native revision", async () => {
+    const id = "observed-source";
+    mocks.get.mockResolvedValueOnce({ revision: 7, messages: [message] });
+    const hydrated = await loadMessages(id, true);
+    mocks.invoke.mockRejectedValueOnce("transcript_source_stale");
+    await expect(saveMessages(id, [message])).rejects.toBe("transcript_source_stale");
+    expect(mocks.invoke).toHaveBeenLastCalledWith("conversation_source_set", {
+      key: `messages:${id}`, value: [message], expected: { revision: 0 },
+    });
+    await expect(awaitSessionWrites(id)).rejects.toThrow("Transcript was not acknowledged");
+    adoptTranscriptSource(id, hydrated ?? undefined);
+    const execution = { missionId: "mission-a", missionRevision: 2, executionGeneration: 3, startedAt: 4 };
+    await saveMessages(id, [message], execution);
+    expect(mocks.invoke).toHaveBeenLastCalledWith("conversation_source_set", {
+      key: `messages:${id}`, value: [message], expected: { revision: 7, execution },
+    });
+    await expect(awaitSessionWrites(id)).resolves.toBeUndefined();
+  });
+
+  it("never dispatches a queued successor after its predecessor is rejected", async () => {
+    let reject!: (error: Error) => void;
+    mocks.invoke.mockImplementationOnce(() => new Promise<void>((_, fail) => { reject = fail; }));
+    const first = saveMessages("failed-chain", [message]);
+    const second = saveMessages("failed-chain", [{ ...message, id: "later" }]);
+    const outcomes = Promise.allSettled([first, second]);
+    await vi.waitFor(() => expect(mocks.invoke).toHaveBeenCalledTimes(1));
+    reject(new Error("disk full"));
+    expect((await outcomes).map(({ status }) => status)).toEqual(["rejected", "rejected"]);
+    expect(mocks.invoke).toHaveBeenCalledTimes(1);
+    await expect(awaitSessionWrites("failed-chain")).rejects.toThrow("disk full");
+    await saveMessages("failed-chain", [message]);
+    expect(mocks.invoke).toHaveBeenLastCalledWith("conversation_source_set", {
+      key: "messages:failed-chain", value: [message], expected: { revision: 0 },
+    });
+  });
+
+  it("freezes the exact legacy base before renderer mutation", async () => {
+    const original = structuredClone(message);
+    mocks.get.mockResolvedValueOnce({ revision: 0, messages: [original] });
+    const hydrated = await loadMessages("legacy-writer", true);
+    if (!hydrated) throw new Error("Missing hydrated source");
+    adoptTranscriptSource("legacy-writer", hydrated);
+    hydrated[0].id = "changed";
+    const pending = saveMessages("legacy-writer", hydrated);
+    hydrated[0].id = "later mutation";
+    await pending;
+    expect(mocks.invoke).toHaveBeenLastCalledWith("conversation_source_set", {
+      key: "messages:legacy-writer", value: [{ ...message, id: "changed" }],
+      expected: { revision: 0, legacyMessages: [message] },
+    });
   });
 
   it("invalidates durable memory before reconciling attachment deletion", async () => {
@@ -245,6 +392,17 @@ describe("existing session persistence integration", () => {
     expect(mocks.invoke.mock.invocationCallOrder[0]).toBeLessThan(
       mocks.reconcile.mock.invocationCallOrder[0],
     );
+  });
+
+  it("does not migrate a file part inside a mission-bound original", async () => {
+    const original: UIMessage = { id: "bound", role: "user", parts: [{ type: "file", mediaType: "text/plain", url: "data:text/plain;base64,SGVsbG8=" }] };
+    mocks.get.mockResolvedValueOnce({ revision: 1, messages: [original] }).mockResolvedValueOnce([
+      { id: "chat-a", mission: { instructionIds: ["bound"] } },
+    ]);
+    expect(await loadMessages("chat-a", true)).toEqual([original]);
+    expect(mocks.invoke.mock.calls.map(([command]) => command)).toEqual([
+      "conversation_session_get", "conversation_session_get",
+    ]);
   });
 
   it("loads legacy sessions without creating memory or changing original messages", async () => {

@@ -56,6 +56,8 @@ import {
   awaitSessionWrites,
   recoverInterruptedSessions,
 } from "@/modules/ai/lib/sessions";
+import { loadTodos, saveTodos, type Todo } from "@/modules/ai/lib/todos";
+import { flushTodoPersistence, useTodosStore } from "./todoStore";
 
 const id = "recovery",
   partial =
@@ -80,7 +82,11 @@ function run() {
   if (!current) throw new Error("Expected an existing run");
   return current;
 }
-beforeEach(() => {
+beforeEach(async () => {
+  await flushTodoPersistence();
+  useTodosStore.setState({ bySession: {}, hydrated: new Set() });
+  vi.mocked(loadTodos).mockReset().mockResolvedValue([]);
+  vi.mocked(saveTodos).mockReset().mockResolvedValue(undefined);
   calls = 0;
   disk.clear();
   chats.clear();
@@ -91,8 +97,24 @@ beforeEach(() => {
     if (command === "shell_identity")
       return { name: "/bin/sh", syntax: "POSIX sh" };
     if (command === "conversation_source_set") {
+      if (args.key.startsWith("messages:") || args.admission) {
+        const id = args.admission?.sessionId ?? args.key.slice("messages:".length);
+        const revisionKey = `transcript-revision:${id}`;
+        const revision = Number(disk.get(revisionKey) ?? 0);
+        if ((args.admission?.expectedTranscriptRevision ?? args.expected?.revision) !== revision)
+          throw new Error("transcript_source_stale");
+        if (args.admission) disk.set(`messages:${id}`, [
+          ...((disk.get(`messages:${id}`) ?? []) as unknown[]), structuredClone(args.admission.message),
+        ]);
+        disk.set(revisionKey, revision + 1);
+      }
       disk.set(args.key, structuredClone(args.value));
       return;
+    }
+    if (command === "conversation_session_get" && args.key.startsWith("transcript:")) {
+      const id = args.key.slice("transcript:".length);
+      return structuredClone({ revision: disk.get(`transcript-revision:${id}`) ?? 0,
+        messages: disk.get(`messages:${id}`) ?? null });
     }
     if (command === "conversation_session_get")
       return structuredClone(disk.get(args.key) ?? null);
@@ -214,6 +236,81 @@ async function interrupt() {
   return chat;
 }
 describe("D3 actual Chat, transport, run store and persistence boundary", () => {
+  const accepted: Todo[] = [{ id: "accepted", title: "Preserve the accepted obligation", status: "pending" }];
+
+  it("durably advances canonical execution generation without revising the accepted instruction", async () => {
+    const mission = { id: "11111111-1111-4111-8111-111111111111", revision: 1, generation: 1, runStarts: [1] };
+    useChatStore.setState(s => ({ sessions: s.sessions.map(session => ({ ...session,
+      mission, missionHistory: [], run: { ...session.run!, missionId: mission.id,
+        missionRevision: 1, executionGeneration: 1 },
+    })) }));
+    await interrupt();
+    expect(await retryInterruptedRun(id)).toBe(true);
+    await awaitSessionWrites(id);
+    expect(run()).toMatchObject({ startedAt: 1, missionId: mission.id, missionRevision: 1,
+      executionGeneration: 2, recoveryAttempts: 1 });
+    expect(useChatStore.getState().sessions[0].mission).toEqual({ ...mission, generation: 2, recoveryStarts: [1] });
+    const recovered = invoke.mock.calls.find(([command, args]) => command === "conversation_source_set" &&
+      args.key === "sessions" && args.value[0].run?.recoveryAttempts === 1 && args.value[0].run?.state === "running");
+    expect(recovered?.[1].expected[0].mission).toEqual(mission);
+    expect(recovered?.[1].value[0].mission).toEqual({ ...mission, generation: 2, recoveryStarts: [1] });
+    expect(calls).toBe(2);
+  });
+
+  it("terminalizing an unhydrated run cannot overwrite the durable plan with an empty snapshot", async () => {
+    vi.mocked(loadTodos).mockResolvedValue(accepted);
+    await interrupt();
+    await flushTodoPersistence();
+    expect(saveTodos).not.toHaveBeenCalled();
+    expect(useTodosStore.getState().hydrated.has(id)).toBe(false);
+    await useTodosStore.getState().hydrate(id);
+    expect(useTodosStore.getState().bySession[id]).toEqual(accepted);
+  });
+
+  it("manual recovery waits for the accepted Todo snapshot to commit before effect-ledger admission", async () => {
+    await interrupt();
+    await flushTodoPersistence();
+    let release = () => {};
+    let entered = false;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    vi.mocked(saveTodos).mockImplementationOnce(async () => {
+      entered = true;
+      await gate;
+    });
+    useTodosStore.getState().setTodos(id, accepted);
+    let retry: Promise<boolean> | undefined;
+    try {
+      await vi.waitFor(() => expect(entered).toBe(true));
+      retry = retryInterruptedRun(id);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(history).not.toHaveBeenCalled();
+      expect(calls).toBe(1);
+    } finally {
+      release();
+      await retry;
+      await flushTodoPersistence();
+    }
+    expect(await retry).toBe(true);
+    expect(calls).toBe(2);
+    expect(useTodosStore.getState().bySession[id]).toEqual(accepted);
+  });
+
+  it("manual recovery fails closed after a rejected Todo persistence operation", async () => {
+    await interrupt();
+    await flushTodoPersistence();
+    vi.mocked(saveTodos).mockRejectedValueOnce(new Error("injected Todo write failure"));
+    useTodosStore.getState().setTodos(id, accepted);
+    try {
+      await expect(flushTodoPersistence()).rejects.toThrow("todo-persistence-failed");
+      expect(await retryInterruptedRun(id)).toBe(false);
+      expect(calls).toBe(1);
+      expect(history).not.toHaveBeenCalled();
+    } finally {
+      useTodosStore.getState().setTodos(id, accepted);
+      await flushTodoPersistence();
+    }
+  });
+
   it("F2 persists the stopped run and partial output across restart without recovery or tool replay", async () => {
     plans = [[...text(partial + " ".repeat(8200)), finish]];
     const chat = getOrCreateChat(id);
@@ -267,7 +364,8 @@ describe("D3 actual Chat, transport, run store and persistence boundary", () => 
         answerParts(chat.messages[1]).filter((p) => p.type === "text"),
       ).toMatchObject([{ text: `${partial} Finished.` }]);
       expect(readAnswer(chat.messages[1])?.segments).toHaveLength(2);
-      expect(history).toHaveBeenCalledExactlyOnceWith(id);
+      // Check the existing native effect ledger at preparation and dispatch.
+      expect(history.mock.calls).toEqual([[id], [id]]);
     } finally {
       useAgentsStore.setState(agents, true);
       usePreferencesStore.setState({ customInstructions: instructions });

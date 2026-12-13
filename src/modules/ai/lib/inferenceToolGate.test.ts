@@ -22,6 +22,16 @@ function approve(tools: ToolSet) {
 afterEach(() => clearWorkspaceWriteLeasesForTests());
 
 describe("inference/tool lock ordering", () => {
+  it("rejects execution after the approved execution generation becomes stale", async () => {
+    let current = true;
+    const execute = vi.fn(async () => "effect");
+    const tools = gateInferenceTools({ work: tool({ inputSchema: z.object({}), execute }) },
+      { ...scope, isCurrent: () => current });
+    expect(await approve(tools)).toBe(false);
+    current = false;
+    await expect(tools.work.execute?.({}, options)).rejects.toMatchObject({ code: "cancelled" });
+    expect(execute).not.toHaveBeenCalled();
+  });
   it("does not run a streamed tool call after failed native settlement", async () => {
     const attempt = beginInference(scope, vi.fn());
     const decision = vi.fn(() => false);

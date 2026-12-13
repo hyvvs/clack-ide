@@ -1,4 +1,6 @@
 import type { UIMessage } from "@ai-sdk/react";
+import { boundInstructionIds, type MissionIdentity } from "./missionIdentity";
+import { canonicalJson } from "./canonicalJson";
 import { invoke } from "@tauri-apps/api/core";
 import type { NormalizedAiError } from "@/modules/ai/lib/errors";
 import type { RunBudgetState } from "@/modules/ai/lib/runBudget";
@@ -26,6 +28,8 @@ export type ConversationProfile = {
 };
 
 export type SessionMeta = {
+  mission?: MissionIdentity;
+  missionHistory?: MissionIdentity[];
   fallback?: import("@/modules/ai/lib/inferenceFallback").FallbackPolicy;
   effortPreferences?: import("@/modules/ai/lib/reasoningEffort").EffortPreferences;
   modelRevision?: number;
@@ -52,6 +56,9 @@ export type RunMutationMode =
   | "isolated-worktree";
 
 export type SessionRun = {
+  missionId?: string;
+  missionRevision?: number;
+  executionGeneration?: number;
   customTools?: {
     revision: number | null;
     versions: import("@/modules/ai/lib/customTools").CapturedToolVersion[];
@@ -91,10 +98,109 @@ const KEY_ACTIVE = "activeId";
 const messagesKey = (id: string) => `messages:${id}`;
 
 const sourceWrites = new Map<string, Promise<void>>();
+let metadataWriteFailure: Error | undefined;
+
+export type TranscriptExecution = {
+  missionId: string;
+  missionRevision: number;
+  executionGeneration: number;
+  startedAt: number;
+};
+export function transcriptExecution(run: SessionRun | undefined): TranscriptExecution | undefined {
+  if (!run?.missionId) return undefined;
+  if (run.missionRevision === undefined || run.executionGeneration === undefined)
+    throw new Error("Transcript execution identity is incomplete.");
+  return { missionId: run.missionId, missionRevision: run.missionRevision,
+    executionGeneration: run.executionGeneration, startedAt: run.startedAt };
+}
+type TranscriptBase = { revision: number; legacyMessages?: UIMessage[] };
+type TranscriptWriter = {
+  base: TranscriptBase;
+  tail?: { base: TranscriptBase; ready: Promise<void> };
+  failure?: Error;
+};
+const transcriptWriters = new Map<string, TranscriptWriter>();
+// An observation may carry its native source, but only the Chat consuming
+// that exact hydrated array adopts it as its write base.
+const transcriptSources = new WeakMap<UIMessage[], TranscriptBase>();
+export function adoptTranscriptSource(id: string, messages: UIMessage[] | undefined): void {
+  if (transcriptWriters.get(id)?.tail)
+    throw new Error("Previous transcript publication is still pending.");
+  transcriptWriters.set(id, { base: (messages && transcriptSources.get(messages)) ?? { revision: 0 } });
+}
+
+/** Observe an independently reread native source only at our already owned
+ * revision. Never promote a newer observation to the writer's predecessor. */
+export async function loadOwnedRestorationSource(session: SessionMeta): Promise<{
+  messages: UIMessage[];
+  assertCurrent: () => void;
+}> {
+  const writer = transcriptWriters.get(session.id);
+  if (!writer || writer.tail || writer.failure || session.run?.state !== "running" || !session.mission)
+    throw new Error("No acknowledged owned transcript for instruction restoration.");
+  const base = writer.base;
+  const assertCurrent = () => {
+    if (transcriptWriters.get(session.id) !== writer || writer.base !== base || writer.tail || writer.failure)
+      throw new Error("Instruction restoration source changed or belongs to another execution.");
+  };
+  const snapshot = await invoke<{
+    sessionId: string; mission: SessionMeta["mission"]; missionHistory: SessionMeta["missionHistory"];
+    execution: TranscriptExecution; revision: number; messages: UIMessage[];
+  }>("conversation_session_get", { key: `mission-restoration:${session.id}` });
+  assertCurrent();
+  if (snapshot?.sessionId !== session.id || snapshot.revision !== base.revision ||
+      canonicalJson(snapshot.mission) !== canonicalJson(session.mission) ||
+      canonicalJson(snapshot.missionHistory ?? []) !== canonicalJson(session.missionHistory ?? []) ||
+      canonicalJson(snapshot.execution) !== canonicalJson(transcriptExecution(session.run)) ||
+      !Array.isArray(snapshot.messages))
+    throw new Error("Instruction restoration source changed or belongs to another execution.");
+  return { messages: snapshot.messages, assertCurrent };
+}
+
+function commitTranscript(
+  id: string,
+  write: (expected: TranscriptBase, preceding: Promise<void> | undefined) => Promise<void>,
+): Promise<void> {
+  let writer = transcriptWriters.get(id);
+  if (!writer) {
+    writer = { base: { revision: 0 } };
+    transcriptWriters.set(id, writer);
+  }
+  const expected = writer.tail?.base ?? writer.base;
+  if (!Number.isSafeInteger(expected.revision + 1))
+    return Promise.reject(new Error("Transcript revision exhausted."));
+  const base = { revision: expected.revision + 1 };
+  const current = writer;
+  const ready = write(expected, writer.tail?.ready).then(() => {
+    current.base = base;
+    current.failure = undefined;
+  }).catch((error) => {
+    current.failure = new Error(`Transcript was not acknowledged: ${String(error)}`);
+    throw error;
+  }).finally(() => {
+    if (current.tail?.ready === ready) current.tail = undefined;
+  });
+  writer.tail = { base, ready };
+  return ready;
+}
 
 export async function awaitSessionWrites(id: string): Promise<void> {
-  await sourceWrites.get(KEY_SESSIONS);
-  await sourceWrites.get(messagesKey(id));
+  // Drain writes appended while a previous IPC is settling. A settled rejected
+  // metadata write must not become an apparently successful admission fence.
+  for (;;) {
+    const metadata = sourceWrites.get(KEY_SESSIONS);
+    const messages = sourceWrites.get(messagesKey(id));
+    const transcript = transcriptWriters.get(id)?.tail?.ready;
+    await metadata;
+    await messages;
+    await transcript;
+    if ((!sourceWrites.has(KEY_SESSIONS) || sourceWrites.get(KEY_SESSIONS) === metadata) &&
+        (!sourceWrites.has(messagesKey(id)) || sourceWrites.get(messagesKey(id)) === messages) &&
+        (!transcriptWriters.get(id)?.tail || transcriptWriters.get(id)?.tail?.ready === transcript)) break;
+  }
+  if (metadataWriteFailure) throw metadataWriteFailure;
+  const failure = transcriptWriters.get(id)?.failure;
+  if (failure) throw failure;
 }
 
 function writeSource(key: string, write: () => Promise<void>): Promise<void> {
@@ -277,22 +383,78 @@ export function recoverInterruptedSessions(
   return { sessions: recovered, interruptedIds };
 }
 
-export async function loadMessages(id: string): Promise<UIMessage[] | null> {
-  const messages = await invoke<UIMessage[] | null>(
+/** Unmodified native session-source JSON for a LIVE same-run checkpoint, before
+ * the restart-only interrupted-answer projection. This is the native session
+ * store's write-through cached value, not an independent disk attestation.
+ * The owned Chat's checkpoint hash must not cover a transformed restart view. */
+export async function loadExactStoredMessages(id: string): Promise<UIMessage[] | null> {
+  return invoke<UIMessage[] | null>(
     "conversation_session_get",
     { key: messagesKey(id) },
   );
-  if (!messages) return null;
-  const migrated = await migrateLegacyDataUrlAttachments(messages);
-  if (migrated.changed) await saveMessages(id, migrated.messages);
-  const { recoverAnswerMessages } = await import("@/modules/ai/lib/answerContinuation");
-  return recoverAnswerMessages(migrated.messages);
 }
 
-export async function saveSessionsList(sessions: SessionMeta[]): Promise<void> {
-  await writeSource(KEY_SESSIONS, () =>
-    invoke("conversation_source_set", { key: KEY_SESSIONS, value: sessions }),
-  );
+export async function loadMessages(id: string, forChat = false): Promise<UIMessage[] | null> {
+  if (forChat) await transcriptWriters.get(id)?.tail?.ready.catch(() => undefined);
+  const source = forChat
+    ? await invoke<{ revision: number; messages: UIMessage[] | null }>("conversation_session_get", { key: `transcript:${id}` })
+    : undefined;
+  if (forChat && (!source || !Number.isSafeInteger(source.revision) || source.revision < 0 ||
+      (source.messages !== null && !Array.isArray(source.messages)) ||
+      (source.revision !== 0 && source.messages === null)))
+    throw new Error("Invalid native transcript snapshot.");
+  const messages = source ? source.messages : await loadExactStoredMessages(id);
+  if (!messages) return null;
+  // Migration is a legacy representation rewrite, not authority to change
+  // a mission-bound original. Only read metadata when legacy files exist.
+  const hasLegacyFiles = forChat && messages.some((message) => message.parts.some((part) =>
+    part.type === "file" && part.url.startsWith("data:")));
+  const meta = hasLegacyFiles
+    ? (await invoke<SessionMeta[] | null>("conversation_session_get", { key: KEY_SESSIONS }))
+        ?.find((session) => session.id === id)
+    : undefined;
+  const migrated = hasLegacyFiles ? await migrateLegacyDataUrlAttachments(messages, undefined,
+    new Set(boundInstructionIds(meta?.mission, meta?.missionHistory))) : { messages };
+  const { recoverAnswerMessages } = await import("@/modules/ai/lib/answerContinuation");
+  const restored = recoverAnswerMessages(migrated.messages);
+  if (source) transcriptSources.set(restored, { revision: source.revision,
+    ...(source.revision === 0 ? { legacyMessages: structuredClone(messages) } : {}) });
+  return restored;
+}
+
+export function saveSessionsList(sessions: SessionMeta[], expected: SessionMeta[],
+  admission?: { sessionId: string; message: UIMessage },
+  completion?: { sessionId: string; ready: Promise<boolean>; onReview: (value: unknown) => void }): Promise<void> {
+  // Capture the caller's actual pre-mutation source, not a later observation
+  // of native state. Both values are frozen at enqueue, not dispatch time.
+  const value = structuredClone(sessions);
+  const base = structuredClone(expected);
+  const source = admission && structuredClone(admission);
+  const completionWriter = completion && transcriptWriters.get(completion.sessionId);
+  const completionBase = completionWriter?.tail?.base ?? completionWriter?.base;
+  const write = (expectedTranscript?: TranscriptBase, precedingMessages?: Promise<void>) => writeSource(KEY_SESSIONS, async () => {
+    let result: unknown = null;
+    try {
+      await precedingMessages;
+      const requestReview = completion && !source && await completion.ready.catch(() => false) &&
+        completionWriter && completionBase && transcriptWriters.get(completion.sessionId) === completionWriter &&
+        completionWriter.base === completionBase && !completionWriter.tail && !completionWriter.failure;
+      const review = await invoke<unknown>("conversation_source_set", { key: KEY_SESSIONS, value, expected: base,
+        ...(source && expectedTranscript ? { admission: { ...source,
+          expectedTranscriptRevision: expectedTranscript.revision,
+          ...(expectedTranscript.legacyMessages ? { expectedLegacyMessages: expectedTranscript.legacyMessages } : {}),
+        } } : {}),
+        ...(requestReview ? { completion: { sessionId: completion.sessionId, transcriptRevision: completionBase.revision } } : {}) });
+      metadataWriteFailure = undefined;
+      result = requestReview ? review : null;
+    } catch (error) {
+      metadataWriteFailure = new Error(`Session metadata was not acknowledged: ${String(error)}`);
+      throw error;
+    }
+    // A renderer consumer cannot undo an already acknowledged native write.
+    completion?.onReview(result);
+  });
+  return source ? commitTranscript(source.sessionId, write) : write();
 }
 
 export async function saveActiveId(id: string | null): Promise<void> {
@@ -304,19 +466,27 @@ export async function saveActiveId(id: string | null): Promise<void> {
 export async function saveMessages(
   id: string,
   messages: UIMessage[],
+  execution?: TranscriptExecution,
 ): Promise<void> {
-  await writeSource(messagesKey(id), () =>
-    invoke("conversation_source_set", {
+  const value = structuredClone(messages);
+  const owner = execution && structuredClone(execution);
+  const metadata = sourceWrites.get(KEY_SESSIONS);
+  await commitTranscript(id, (expected, preceding) => writeSource(messagesKey(id), async () => {
+    await preceding;
+    await metadata;
+    await invoke("conversation_source_set", {
       key: messagesKey(id),
-      value: messages,
-    }),
-  );
+      value,
+      expected: { ...expected, ...(owner ? { execution: owner } : {}) },
+    });
+  }));
 }
 
 export async function deleteSessionData(id: string): Promise<void> {
   await writeSource(messagesKey(id), () =>
     invoke("conversation_source_delete", { sessionId: id }),
   );
+  transcriptWriters.delete(id);
   await reconcilePersistedAttachmentContent();
 }
 
@@ -334,10 +504,10 @@ export async function reconcilePersistedAttachmentContent(
   if (additionalRetainIds) {
     for (const id of additionalRetainIds) retained.add(id);
   } else {
-    const { collectPeerTaskContentIds, loadPeerTasks } = await import(
+    const { collectPeerTaskContentIds, readPeerTasks } = await import(
       "./peerTasks"
     );
-    for (const id of collectPeerTaskContentIds(await loadPeerTasks())) {
+    for (const id of collectPeerTaskContentIds(await readPeerTasks())) {
       retained.add(id);
     }
   }

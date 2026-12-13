@@ -58,8 +58,10 @@ import {
   PEER_TASK_MAX_ACTIVE,
   PEER_TASK_MAX_HOPS,
   PEER_TASK_MAX_PER_ROOT,
+  PEER_TASK_MAX_STORED,
   PEER_TASK_SCHEMA_VERSION,
   recoverInterruptedPeerTasks,
+  savePeerTasks,
   type PeerTask,
   type PeerTaskArtifact,
 } from "./peerTasks";
@@ -76,17 +78,19 @@ import { normalizePeerTask } from "@/modules/ai/lib/peerTasks";
 import { executionHistory } from "@/modules/ai/lib/customToolExecution";
 import { loadAttachmentContent } from "@/modules/ai/lib/attachmentStore";
 import { createRunBudget } from "@/modules/ai/lib/runBudget";
+import { admitPeerExecutionFixture, completePeerExecutionFixture } from "@/test/peerExecutionFixture";
 
 const SOURCE = "chat-source";
 const TARGET = "chat-target";
 
 beforeEach(() => {
+  vi.mocked(savePeerTasks).mockReset().mockResolvedValue(undefined);
   vi.mocked(executionHistory).mockResolvedValue([]);
   vi.spyOn(native, "gitStatus").mockResolvedValue({ repoRoot: "C:/workspace", branch: "main", upstream: null, ahead: 0, behind: 0, isDetached: false, truncated: false, changedFiles: [] });
   vi.mocked(sendMessageToSession).mockClear();
-  vi.mocked(sendMessageToSession).mockImplementation(async () => {
-    const chat = chats.get(TARGET);
-    if (chat) chat.messages = chat.messages.map((message) => ({ ...message, id: crypto.randomUUID() }));
+  vi.mocked(sendMessageToSession).mockImplementation(async (id, message, options) => {
+    await admitPeerExecutionFixture(id, message, options);
+    completePeerExecutionFixture(id, "Independent review result");
   });
   chats.clear();
   chats.set(TARGET, {
@@ -135,12 +139,104 @@ afterEach(() => {
 });
 
 describe("peer task coordination", () => {
+  it("does not accept an unrelated replacement run's assistant answer as the delegated result", async () => {
+    const pending = task({ id: "replaced-worker" });
+    usePeerTaskStore.setState({ tasks: [pending] });
+    vi.mocked(sendMessageToSession).mockImplementationOnce(async (id, message, options) => {
+      await admitPeerExecutionFixture(id, message, options);
+      useChatStore.setState(state => ({ sessions: state.sessions.map(session => session.id === TARGET ? {
+        ...session, run: { state: "completed", startedAt: 20, peerTaskId: "unrelated-task",
+          missionId: "11111111-1111-4111-8111-111111111111", missionRevision: 1, executionGeneration: 2 },
+      } : session) }));
+      const chat = chats.get(TARGET)!;
+      chat.messages = [{ id: "unrelated-answer", role: "assistant", parts: [{ type: "text", text: "Unrelated success" }] }];
+    });
+    await dispatchPeerTask(pending.id);
+    expect(usePeerTaskStore.getState().tasks.find(t => t.id === pending.id)).toMatchObject({ status: "failed" });
+    expect(usePeerTaskStore.getState().tasks.find(t => t.id === pending.id)?.result).toBeUndefined();
+  });
+  it("rejects a recovered target generation even when its task and logical run are unchanged", async () => {
+    const pending = task({ id: "recovered-worker" });
+    usePeerTaskStore.setState({ tasks: [pending] });
+    vi.mocked(sendMessageToSession).mockImplementationOnce(async (id, message, options) => {
+      const admitted = await admitPeerExecutionFixture(id, message, options);
+      completePeerExecutionFixture(id, "Result from another generation");
+      useChatStore.setState(state => ({ sessions: state.sessions.map(session => session.id === TARGET && session.run ? {
+        ...session, run: { ...session.run, executionGeneration: admitted.executionGeneration! + 1, recoveryAttempts: 1 },
+      } : session) }));
+    });
+    await dispatchPeerTask(pending.id);
+    expect(usePeerTaskStore.getState().tasks.find(t => t.id === pending.id)).toMatchObject({ status: "failed", targetExecution: { executionGeneration: 1 } });
+    expect(usePeerTaskStore.getState().tasks.find(t => t.id === pending.id)?.result).toBeUndefined();
+  });
+  it("binds a queued delegation to the actual requesting mission execution", async () => {
+    const execution = { missionId: "11111111-1111-4111-8111-111111111111", missionRevision: 1, executionGeneration: 2, startedAt: 10 };
+    useChatStore.setState(state => ({ sessions: state.sessions.map(item => item.id === SOURCE
+      ? { ...item, run: { state: "running", ...execution } }
+      : { ...item, run: { state: "running", startedAt: 11 } }) }));
+    const result = await requestPeerTask({ sourceSessionId: SOURCE, targetSessionId: TARGET,
+      kind: "delegate", prompt: "Preserve the accepted source identity.", requirementIds: ["verify"] });
+    expect(result.ok).toBe(true);
+    if (!result.ok) throw new Error(result.message);
+    expect(result.task.sourceExecution).toEqual(execution);
+    expect(result.task.sourceParentTaskId).toBeNull();
+    expect(result.task).toMatchObject({ requirementIds: ["verify"] });
+    expect(vi.mocked(savePeerTasks)).toHaveBeenLastCalledWith(expect.arrayContaining([
+      expect.objectContaining({ id: result.task.id, sourceExecution: execution, requirementIds: ["verify"] }),
+    ]));
+  });
+
+  it("rejects a delegation if recovery replaces its source generation during preparation", async () => {
+    const execution = { missionId: "11111111-1111-4111-8111-111111111111", missionRevision: 1, executionGeneration: 1, startedAt: 10 };
+    useChatStore.setState(state => ({ sessions: state.sessions.map(item => item.id === SOURCE
+      ? { ...item, run: { state: "running", ...execution } }
+      : { ...item, run: { state: "running", startedAt: 11 } }) }));
+    const requested = requestPeerTask({ sourceSessionId: SOURCE, targetSessionId: TARGET,
+      kind: "delegate", prompt: "Do not borrow a newer execution." });
+    useChatStore.setState(state => ({ sessions: state.sessions.map(item => item.id === SOURCE
+      ? { ...item, run: { state: "running", ...execution, executionGeneration: 2 } } : item) }));
+    expect(await requested).toMatchObject({ ok: false, code: "peer_request_stale" });
+    expect(savePeerTasks).not.toHaveBeenCalled();
+  });
+  it("refuses requirement links without an active source execution or with duplicate IDs", async () => {
+    const request = { sourceSessionId: SOURCE, targetSessionId: TARGET, kind: "delegate" as const, prompt: "Link explicitly", requirementIds: ["verify"] };
+    expect(await requestPeerTask(request)).toMatchObject({ ok: false, code: "peer_requirement_links_invalid" });
+    const execution = { missionId: "11111111-1111-4111-8111-111111111111", missionRevision: 1, executionGeneration: 1, startedAt: 10 };
+    useChatStore.setState(state => ({ sessions: state.sessions.map(item => item.id === SOURCE ? { ...item, run: { state: "running", ...execution } } : item) }));
+    expect(await requestPeerTask({ ...request, requirementIds: ["verify", "verify"] })).toMatchObject({ ok: false, code: "peer_requirement_links_invalid" });
+    expect(savePeerTasks).not.toHaveBeenCalled();
+    expect(sendMessageToSession).not.toHaveBeenCalled();
+  });
+  it("rejects nested delegation from a replacement generation of its parent task", async () => {
+    const execution = { missionId: "11111111-1111-4111-8111-111111111111", missionRevision: 1, executionGeneration: 1, startedAt: 10 };
+    const parent = task({ id: "parent", rootTaskId: "parent", targetSessionId: SOURCE, targetAgentId: "agent-a", targetModelId: "model-a", status: "running", targetExecution: execution });
+    usePeerTaskStore.setState({ tasks: [parent] });
+    useChatStore.setState(state => ({ sessions: state.sessions.map(item => item.id === SOURCE
+      ? { ...item, run: { state: "running", ...execution, executionGeneration: 2, peerTaskId: parent.id } }
+      : item) }));
+    expect(await requestPeerTask({ sourceSessionId: SOURCE, targetSessionId: TARGET, kind: "delegate", prompt: "Do not borrow a replaced parent.", awaitCompletion: false })).toMatchObject({ ok: false, code: "peer_request_stale" });
+    expect(savePeerTasks).not.toHaveBeenCalled();
+    expect(sendMessageToSession).not.toHaveBeenCalled();
+  });
+  it("retains the requesting execution separately from an explicit review predecessor", async () => {
+    const execution = { missionId: "11111111-1111-4111-8111-111111111111", missionRevision: 1, executionGeneration: 1, startedAt: 10 };
+    const parent = task({ id: "parent", rootTaskId: "parent", targetSessionId: SOURCE, targetAgentId: "agent-a", targetModelId: "model-a", status: "running", targetExecution: execution });
+    const review = task({ id: "review", rootTaskId: "review", status: "completed" });
+    usePeerTaskStore.setState({ tasks: [parent, review] });
+    useChatStore.setState(state => ({ sessions: state.sessions.map(item => item.id === SOURCE
+      ? { ...item, run: { state: "running", ...execution, peerTaskId: parent.id } }
+      : { ...item, run: { state: "running", startedAt: 11 } }) }));
+    const result = await requestPeerTask({ sourceSessionId: SOURCE, targetSessionId: TARGET, kind: "review", prompt: "Check the prior review.", followUpTo: review.id, awaitCompletion: false });
+    expect(result).toMatchObject({ ok: true, task: { sourceExecution: execution, sourceParentTaskId: parent.id, parentTaskId: review.id, rootTaskId: review.id } });
+    expect(savePeerTasks).toHaveBeenLastCalledWith(expect.arrayContaining([expect.objectContaining({ sourceParentTaskId: parent.id, parentTaskId: review.id })]));
+  });
   it.each(["soft-limit", "hard-limit"] as const)("does not publish a Completed result when a worker stops at %s with unfinished work", async phase => {
     const pending = task({ id: "unfinished-worker" });
     usePeerTaskStore.setState({ tasks: [pending] });
-    vi.mocked(sendMessageToSession).mockImplementationOnce(async () => {
+    vi.mocked(sendMessageToSession).mockImplementationOnce(async (id, message, options) => {
+      const admitted = await admitPeerExecutionFixture(id, message, options);
       useChatStore.setState(state => ({ sessions: state.sessions.map(session => session.id === TARGET ? {
-        ...session, run: { state: "running", startedAt: 10, budget: { ...createRunBudget("full-access"), phase, stopReason: "unfinished-work", lastFinishReason: "stop" } },
+        ...session, run: { ...admitted, budget: { ...createRunBudget("full-access"), phase, stopReason: "unfinished-work", lastFinishReason: "stop" } },
       } : session) }));
     });
     await dispatchPeerTask(pending.id);
@@ -163,12 +259,14 @@ describe("peer task coordination", () => {
     usePeerTaskStore.setState({ tasks: [completed, ready] });
     let finish!: () => void;
     const waiting = new Promise<void>((resolve) => { finish = resolve; });
-    vi.mocked(sendMessageToSession).mockImplementationOnce(async () => {
+    vi.mocked(sendMessageToSession).mockImplementationOnce(async (id, message, options) => {
+      await admitPeerExecutionFixture(id, message, options);
       const attempt = beginInference({ sessionId: TARGET, runId: "peer-run", label: "AI Server", isCurrent: () => true }, () => {});
       attempt.update("queued");
       await waiting;
       attempt.update("completed");
       attempt.settle();
+      completePeerExecutionFixture(id, "Independent review result");
     });
     const dispatch = dispatchPeerTask(ready.id);
     await vi.waitFor(() => expect(sessionInference(TARGET)?.phase).toBe("queued"));
@@ -286,6 +384,114 @@ describe("peer task coordination", () => {
     ).toBe(10);
   });
 
+  it("acknowledges queued work only after its durable save", async () => {
+    useChatStore.setState(state => ({ sessions: state.sessions.map(item => item.id === TARGET ? { ...item, run: { state: "running", startedAt: 10 } } : item) }));
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    vi.mocked(savePeerTasks).mockImplementationOnce(() => gate);
+    const pending = requestPeerTask({ sourceSessionId: SOURCE, targetSessionId: TARGET, kind: "question", prompt: "Wait for durable acceptance." });
+    try {
+      await vi.waitFor(() => expect(savePeerTasks).toHaveBeenCalled());
+      expect(await Promise.race([pending.then(() => true), new Promise(resolve => setTimeout(() => resolve(false), 0))])).toBe(false);
+      expect(sendMessageToSession).not.toHaveBeenCalled();
+    } finally { release(); await pending; }
+    expect(await pending).toMatchObject({ ok: true, task: { status: "queued" } });
+  });
+
+  it("does not acknowledge queued work when the durable save fails", async () => {
+    useChatStore.setState(state => ({ sessions: state.sessions.map(item => item.id === TARGET ? { ...item, run: { state: "running", startedAt: 10 } } : item) }));
+    vi.mocked(savePeerTasks).mockRejectedValueOnce(new Error("disk unavailable"));
+    expect(await requestPeerTask({ sourceSessionId: SOURCE, targetSessionId: TARGET, kind: "question", prompt: "Persist this task." })).toMatchObject({ ok: false, code: "peer_task_persistence_failed" });
+    expect(usePeerTaskStore.getState().recoveryReady).toBe(false);
+    expect(sendMessageToSession).not.toHaveBeenCalled();
+  });
+
+  it("does not acknowledge a completed result after its durable save fails", async () => {
+    vi.mocked(savePeerTasks).mockImplementation(async tasks => {
+      if (tasks.some(item => item.status === "completed")) throw new Error("terminal save unavailable");
+    });
+    expect(await requestPeerTask({ sourceSessionId: SOURCE, targetSessionId: TARGET, kind: "question", prompt: "Return independently verified work." })).toMatchObject({ ok: false, code: "peer_task_persistence_failed" });
+    expect(sendMessageToSession).toHaveBeenCalledTimes(1);
+    expect(usePeerTaskStore.getState().recoveryReady).toBe(false);
+    expect(usePeerTaskStore.getState().tasks[0]).toMatchObject({ status: "running" });
+    expect(usePeerTaskStore.getState().tasks[0]?.result).toBeUndefined();
+  });
+
+  it("does not expose completion or release its dependent tasks before the durable result acknowledgement", async () => {
+    const root = task({ id: "parent", rootTaskId: "parent", status: "running" });
+    const dependent = task({ id: "dependent", rootTaskId: root.id, parentTaskId: root.id, status: "waiting", dependsOn: [root.id] });
+    usePeerTaskStore.setState({ tasks: [root, dependent] });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    vi.mocked(savePeerTasks).mockImplementationOnce(() => gate);
+    const completed = usePeerTaskStore.getState().complete(root.id, { summary: "Verified source", targetSessionId: root.targetSessionId, targetAgentId: root.targetAgentId, targetModelId: root.targetModelId, completedAt: 10, artifacts: [] });
+    try {
+      expect(usePeerTaskStore.getState().tasks.find(t => t.id === root.id)).toMatchObject({ status: "running" });
+      expect(usePeerTaskStore.getState().tasks.find(t => t.id === root.id)?.result).toBeUndefined();
+      expect(usePeerTaskStore.getState().tasks.find(t => t.id === dependent.id)?.status).toBe("waiting");
+      expect(savePeerTasks).toHaveBeenLastCalledWith(expect.arrayContaining([expect.objectContaining({ id: root.id, status: "completed" }), expect.objectContaining({ id: dependent.id, status: "queued" })]));
+    } finally { release(); await completed; }
+    expect(usePeerTaskStore.getState().tasks.find(t => t.id === root.id)).toMatchObject({ status: "completed", result: { summary: "Verified source" } });
+    expect(usePeerTaskStore.getState().tasks.find(t => t.id === dependent.id)?.status).toBe("queued");
+  });
+  it("preserves a staged completion in concurrent cancellation snapshots without exposing it early", async () => {
+    const root = task({ id: "parent", rootTaskId: "parent", status: "running" });
+    const dependent = task({ id: "dependent", rootTaskId: root.id, parentTaskId: root.id, status: "waiting", dependsOn: [root.id] });
+    usePeerTaskStore.setState({ tasks: [root, dependent] });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    vi.mocked(savePeerTasks).mockImplementation(() => gate);
+    const completed = usePeerTaskStore.getState().complete(root.id, { summary: "Verified source", targetSessionId: root.targetSessionId, targetAgentId: root.targetAgentId, targetModelId: root.targetModelId, completedAt: 10, artifacts: [] });
+    const cancelled = cancelPeerTask(root.id, { cascade: true });
+    try {
+      expect(usePeerTaskStore.getState().tasks.find(t => t.id === root.id)).toMatchObject({ status: "running" });
+      expect(usePeerTaskStore.getState().tasks.find(t => t.id === dependent.id)?.status).toBe("cancelled");
+      expect(savePeerTasks).toHaveBeenLastCalledWith(expect.arrayContaining([expect.objectContaining({ id: root.id, status: "completed", result: { summary: "Verified source", targetSessionId: root.targetSessionId, targetAgentId: root.targetAgentId, targetModelId: root.targetModelId, completedAt: 10, artifacts: [] } }), expect.objectContaining({ id: dependent.id, status: "cancelled" })]));
+    } finally { release(); await Promise.all([completed, cancelled]); }
+    expect(await cancelled).toMatchObject({ ok: true, cancelledTaskIds: [dependent.id], cancelledDescendantCount: 1 });
+    expect(usePeerTaskStore.getState().tasks.find(t => t.id === root.id)?.status).toBe("completed");
+    expect(usePeerTaskStore.getState().tasks.find(t => t.id === dependent.id)?.status).toBe("cancelled");
+  });
+  it("keeps independent pending completions invisible until their individual acknowledgements", async () => {
+    const first = task({ id: "first", rootTaskId: "first", status: "running" });
+    const second = task({ id: "second", rootTaskId: "second", status: "running" });
+    usePeerTaskStore.setState({ tasks: [first, second] });
+    let releaseFirst!: () => void;
+    let releaseSecond!: () => void;
+    vi.mocked(savePeerTasks).mockImplementationOnce(() => new Promise<void>(resolve => { releaseFirst = resolve; }))
+      .mockImplementationOnce(() => new Promise<void>(resolve => { releaseSecond = resolve; }));
+    const result = (t: PeerTask) => ({ summary: t.id, targetSessionId: t.targetSessionId, targetAgentId: t.targetAgentId, targetModelId: t.targetModelId, completedAt: 10, artifacts: [] });
+    const a = usePeerTaskStore.getState().complete(first.id, result(first));
+    const b = usePeerTaskStore.getState().complete(second.id, result(second));
+    try {
+      expect(usePeerTaskStore.getState().tasks.map(t => t.status)).toEqual(["running", "running"]);
+      expect(savePeerTasks).toHaveBeenLastCalledWith(expect.arrayContaining([expect.objectContaining({ id: first.id, status: "completed" }), expect.objectContaining({ id: second.id, status: "completed" })]));
+      releaseFirst(); await a;
+      expect(usePeerTaskStore.getState().tasks.map(t => t.status)).toEqual(["completed", "running"]);
+    } finally { releaseFirst(); releaseSecond(); await Promise.all([a, b]); }
+    expect(usePeerTaskStore.getState().tasks.map(t => t.status)).toEqual(["completed", "completed"]);
+  });
+  it("keeps dependent work waiting when completion acknowledgement fails", async () => {
+    const root = task({ id: "parent", rootTaskId: "parent", status: "running" });
+    const dependent = task({ id: "dependent", rootTaskId: root.id, parentTaskId: root.id, status: "waiting", dependsOn: [root.id] });
+    usePeerTaskStore.setState({ tasks: [root, dependent] });
+    vi.mocked(savePeerTasks).mockRejectedValueOnce(new Error("completion commit uncertain"));
+    await expect(usePeerTaskStore.getState().complete(root.id, { summary: "Unacknowledged result", targetSessionId: root.targetSessionId, targetAgentId: root.targetAgentId, targetModelId: root.targetModelId, completedAt: 10, artifacts: [] })).rejects.toThrow("completion commit uncertain");
+    expect(usePeerTaskStore.getState().tasks).toEqual([root, dependent]);
+    expect(usePeerTaskStore.getState().recoveryReady).toBe(false);
+    await dispatchPeerTask(dependent.id);
+    expect(sendMessageToSession).not.toHaveBeenCalled();
+  });
+
+  it("rejects admission without evicting protected work when the ledger is full", async () => {
+    const protectedTasks = Array.from({ length: PEER_TASK_MAX_STORED }, (_, index) => task({ id: `protected-${index}`, rootTaskId: `protected-${index}`, status: "completed", worktree: { checkoutRoot: `C:/cache/worktree-${index}`, baseSha: "c".repeat(40) } }));
+    usePeerTaskStore.setState({ tasks: protectedTasks });
+    expect(await requestPeerTask({ sourceSessionId: SOURCE, targetSessionId: TARGET, kind: "question", prompt: "Do not evict durable work." })).toMatchObject({ ok: false, code: "peer_ledger_protected_capacity" });
+    expect(usePeerTaskStore.getState().tasks).toEqual(protectedTasks);
+    expect(savePeerTasks).not.toHaveBeenCalled();
+    expect(sendMessageToSession).not.toHaveBeenCalled();
+  });
+
   it("waits for prerequisites, then dispatches through the existing target path", async () => {
     const root = task({
       id: "root",
@@ -331,7 +537,7 @@ describe("peer task coordination", () => {
     expect(requested.task.artifactRefs).toHaveLength(1);
     expect(sendMessageToSession).not.toHaveBeenCalled();
 
-    usePeerTaskStore.getState().complete(prerequisite.id, {
+    await usePeerTaskStore.getState().complete(prerequisite.id, {
       summary: "Investigation complete.",
       targetSessionId: prerequisite.targetSessionId,
       targetAgentId: prerequisite.targetAgentId,
@@ -892,6 +1098,51 @@ describe("peer task coordination", () => {
     ).toBe("running");
   });
 
+  it("does not acknowledge cancellation before its durable save", async () => {
+    usePeerTaskStore.setState({ tasks: [task()] });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    vi.mocked(savePeerTasks).mockImplementationOnce(() => gate);
+    const pending = cancelPeerTask("task");
+    try {
+      expect(usePeerTaskStore.getState().tasks[0].status).toBe("cancelled");
+      expect(await Promise.race([pending.then(() => true), new Promise(resolve => setTimeout(() => resolve(false), 0))])).toBe(false);
+    } finally { release(); await pending; }
+    expect(await pending).toMatchObject({ ok: true, cancelledTaskIds: ["task"] });
+  });
+
+  it("does not acknowledge failed cancellation persistence even on repeated cancellation", async () => {
+    usePeerTaskStore.setState({ tasks: [task()] });
+    vi.mocked(savePeerTasks).mockRejectedValueOnce(new Error("disk unavailable"));
+    await expect(cancelPeerTask("task")).resolves.toMatchObject({ ok: false, code: "peer_cancellation_persistence_failed" });
+    await expect(cancelPeerTask("task")).resolves.toMatchObject({ ok: false, code: "peer_cancellation_persistence_failed" });
+    expect(sendMessageToSession).not.toHaveBeenCalled();
+  });
+
+  it.each(["claim", "status"] as const)("cancellation during held %s never creates an isolated worktree", async stage => {
+    usePeerTaskStore.setState({ tasks: [task({ executionMode: "isolated-worktree" })] });
+    vi.spyOn(native, "gitResolveRepo").mockResolvedValue({ repoRoot: "C:/workspace", branch: "main", upstream: null, isDetached: false });
+    const create = vi.spyOn(native, "gitAgentWorktreeCreate").mockResolvedValue({ checkoutRoot: "C:/tmp/peer", baseSha: "a".repeat(40) });
+    let release!: () => void;
+    let start!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const started = new Promise<void>(resolve => { start = resolve; });
+    if (stage === "claim") vi.mocked(savePeerTasks).mockImplementationOnce(async () => { start(); await gate; });
+    else vi.mocked(native.gitStatus).mockImplementationOnce(async () => {
+      start(); await gate;
+      return { repoRoot: "C:/workspace", branch: "main", upstream: null, ahead: 0, behind: 0, isDetached: false, truncated: false, changedFiles: [] };
+    });
+    const dispatch = dispatchPeerTask("task");
+    await started;
+    const cancellation = cancelPeerTask("task");
+    release();
+    await cancellation;
+    await dispatch;
+    expect(create).not.toHaveBeenCalled();
+    expect(sendMessageToSession).not.toHaveBeenCalled();
+    expect(usePeerTaskStore.getState().tasks[0]).toMatchObject({ status: "cancelled" });
+  });
+
   it("preserves a cancelled isolated worktree for explicit recovery", async () => {
     const stop = vi.fn().mockResolvedValue(undefined);
     chats.set(TARGET, { stop, messages: [] } as unknown as Chat<UIMessage>);
@@ -1135,6 +1386,20 @@ describe("peer task persistence recovery", () => {
     usePeerTaskStore.setState({ tasks: [failed] });
     await expect(requestPeerTask({ sourceSessionId: SOURCE, targetSessionId: TARGET, kind: failed.kind, prompt: "Different task", retryOfTaskId: failed.id })).resolves.toMatchObject({ ok: false, code: "peer_retry_denied" });
     expect(sendMessageToSession).not.toHaveBeenCalled();
+  });
+  it.each(["same", "other", "idle"] as const)("preserves retry history without borrowing requirement IDs in a %s mission", async scope => {
+    const execution = { missionId: "11111111-1111-4111-8111-111111111111", missionRevision: 1, executionGeneration: 1, startedAt: 10 };
+    const original = task({ status: "failed", preRunFailure: true, sourceExecution: execution, sourceParentTaskId: null, requirementIds: ["verify"] });
+    usePeerTaskStore.setState({ tasks: [original] });
+    if (scope !== "idle")
+      useChatStore.setState(state => ({ sessions: state.sessions.map(item => item.id === SOURCE ? {
+        ...item, run: { state: "running", ...execution, missionId: scope === "same" ? execution.missionId : "22222222-2222-4222-8222-222222222222" },
+      } : item) }));
+    const retry = await retryTaskWithoutEffects(original.id, SOURCE);
+    expect(retry.retryOfTaskId).toBe(original.id);
+    expect(retry.requirementIds).toEqual(scope === "same" ? ["verify"] : undefined);
+    expect(usePeerTaskStore.getState().tasks.find(item => item.id === original.id)?.requirementIds).toEqual(["verify"]);
+    await vi.waitFor(() => expect(sendMessageToSession).toHaveBeenCalledTimes(1));
   });
   it("creates exactly one linked retry through the real coordinator, preserving intent, artifacts, dependencies and restart history", async () => {
     const bytes = new TextEncoder().encode("immutable");

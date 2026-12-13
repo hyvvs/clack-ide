@@ -11,6 +11,64 @@ import {
 } from "./peerTasks";
 
 describe("peer task retention", () => {
+  it("preserves completed mission-bound tasks and their legacy ancestors under capacity pressure", () => {
+    const root = task("root", 0);
+    const child = task("child", 1, {
+      rootTaskId: root.id, parentTaskId: root.id,
+      sourceExecution: { missionId: "11111111-1111-4111-8111-111111111111",
+        missionRevision: 1, executionGeneration: 2, startedAt: 10 },
+    });
+    const unrelated = Array.from({ length: PEER_TASK_MAX_STORED }, (_, index) => task(`unrelated-${index}`, index + 10));
+    const compacted = compactPeerTasks([root, child, ...unrelated]);
+    expect(compacted).toHaveLength(PEER_TASK_MAX_STORED);
+    expect(compacted).toContain(root);
+    expect(compacted).toContain(child);
+    expect(normalizePeerTask(child)?.sourceExecution).toEqual(child.sourceExecution);
+    expect(normalizePeerTask(root)?.sourceExecution).toBeUndefined();
+    expect(normalizePeerTask({ ...child, sourceExecution: { ...child.sourceExecution, executionGeneration: 0 } })).toBeNull();
+    expect(normalizePeerTask({ ...child, sourceExecution: null })).toBeNull();
+    expect(normalizePeerTask(child)?.sourceParentTaskId).toBeUndefined();
+    expect(normalizePeerTask({ ...child, sourceParentTaskId: null })?.sourceParentTaskId).toBeNull();
+    expect(normalizePeerTask({ ...child, sourceParentTaskId: root.id })?.sourceParentTaskId).toBe(root.id);
+    expect(normalizePeerTask({ ...child, sourceParentTaskId: child.id })).toBeNull();
+    expect(normalizePeerTask({ ...root, sourceParentTaskId: child.id })).toBeNull();
+    const linked = { ...child, requirementIds: ["requirement-1"] };
+    expect(normalizePeerTask(JSON.parse(JSON.stringify(linked)))?.requirementIds).toEqual(["requirement-1"]);
+    for (const requirementIds of [[], ["duplicate", "duplicate"], [" "], null, ["x".repeat(129)]])
+      expect(normalizePeerTask({ ...child, requirementIds })).toBeNull();
+    expect(normalizePeerTask({ ...root, requirementIds: ["requirement-1"] })).toBeNull();
+    expect(peerTaskFingerprint(linked)).not.toBe(peerTaskFingerprint(child));
+    expect(peerTaskFingerprint({ ...linked, requirementIds: ["one", "two"] })).toBe(peerTaskFingerprint({ ...linked, requirementIds: ["two", "one"] }));
+  });
+
+  it("retains target-bound results and rejects malformed provenance", () => {
+    const root = task("root", 0);
+    const child = task("child", 1, {
+      rootTaskId: root.id, parentTaskId: root.id, status: "completed",
+      targetExecution: { missionId: "11111111-1111-4111-8111-111111111111", missionRevision: 1, executionGeneration: 1, startedAt: 10 },
+      result: { summary: "Done", responseMessageId: "answer", targetSessionId: "target", targetAgentId: "agent-b", targetModelId: "model-b", completedAt: 12, artifacts: [] },
+    });
+    const unrelated = Array.from({ length: PEER_TASK_MAX_STORED }, (_, index) => task(`unrelated-${index}`, index + 10));
+    expect(compactPeerTasks([root, child, ...unrelated])).toEqual(expect.arrayContaining([root, child]));
+    expect(normalizePeerTask(child)?.targetExecution).toEqual(child.targetExecution);
+    expect(normalizePeerTask(child)?.result?.responseMessageId).toBe("answer");
+    expect(normalizePeerTask({ ...child, result: { ...child.result, responseMessageId: undefined } })).toBeNull();
+    expect(normalizePeerTask({ ...child, result: { ...child.result, targetAgentId: "" } })).toBeNull();
+    expect(normalizePeerTask({ ...child, status: "queued" })).toBeNull();
+  });
+
+  it("refuses overflow rather than evicting protected worktree lineages", () => {
+    const protectedTasks = Array.from({ length: PEER_TASK_MAX_STORED }, (_, index) => task(`worktree-${index}`, index, {
+      worktree: { checkoutRoot: `C:/cache/worktree-${index}`, baseSha: "c".repeat(40) },
+    }));
+    expect(() => compactPeerTasks([...protectedTasks, task("new", 300, { status: "queued" })])).toThrow("peer_ledger_protected_capacity");
+  });
+
+  it("retains interrupted task evidence when ordinary history exceeds capacity", () => {
+    const interrupted = task("interrupted", 0, { status: "failed", recovery: { interruption: { cause: "app-restart", detectedAt: 1 } } });
+    const ordinary = Array.from({ length: PEER_TASK_MAX_STORED }, (_, index) => task(`ordinary-${index}`, index + 10));
+    expect(compactPeerTasks([interrupted, ...ordinary])).toContain(interrupted);
+  });
   it("keeps the ledger bounded to the newest durable tasks", () => {
     const tasks = Array.from(
       { length: PEER_TASK_MAX_STORED + 20 },

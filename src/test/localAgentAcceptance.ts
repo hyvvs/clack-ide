@@ -1,11 +1,11 @@
 import { native } from "@/modules/ai/lib/native";
 import {
   createConversationProfile,
-  saveSessionsList,
   awaitSessionWrites,
   loadMessages,
   type SessionMeta,
 } from "@/modules/ai/lib/sessions";
+import { saveSessionFixture as saveSessionsList } from "@/test/sessionFixture";
 import { loadConversationMemory } from "@/modules/ai/lib/conversationMemory";
 import {
   chats,
@@ -34,7 +34,7 @@ export async function localAgentRestart() {
     assert(messages?.length, "Original local mission history missing");
     conversations.push({ id: session.id, messages });
     if (session.run?.state === "completed") {
-      const todos = await loadTodos(session.id);
+      const todos = await loadTodos(session.id, session.mission?.id);
       assert(
         todos.length === 3 && todos.every((t) => t.status === "completed"),
         "Reported completed plan lost on restart",
@@ -182,9 +182,9 @@ export async function runLocalAgentAcceptance(
     "Forbidden public API changed",
   );
   for (const session of sessions) {
-    const messages = chats.get(session.id)?.messages;
-    if (messages) seedMessages.set(session.id, messages);
     await awaitSessionWrites(session.id);
+    const messages = await loadMessages(session.id, true);
+    if (messages) seedMessages.set(session.id, messages);
   }
   await flushTodoPersistence();
   return {

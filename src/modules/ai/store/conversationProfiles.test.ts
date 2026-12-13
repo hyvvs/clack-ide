@@ -41,7 +41,7 @@ import {
 } from "../lib/savedProviderModels";
 import { usePreferencesStore } from "@/modules/settings/preferences";
 import { useAgentsStore } from "./agentsStore";
-import { chats, seedMessages, useChatStore } from "./chatStore";
+import { chats, seedMessages, useChatStore, isObservedRun, persistCompactionSource, interruptAllRunsForShutdown, cancelRun } from "./chatStore";
 
 const originalChatState = useChatStore.getState();
 const originalAgentId = useAgentsStore.getState().activeId;
@@ -115,6 +115,8 @@ describe("conversation-owned profiles", () => {
     expect(committed[1].profile?.modelId).toBe("claude-sonnet-4-6");
     expect(vi.mocked(saveSessionsList)).toHaveBeenCalledWith(expect.arrayContaining([
       expect.objectContaining({ id: "chat-a", profile: expect.objectContaining({ modelId: selection }) }),
+    ]), expect.arrayContaining([
+      expect.objectContaining({ id: "chat-a", profile: expect.objectContaining({ modelId: "gpt-5.4-mini" }) }),
     ]));
     const reloaded = structuredClone(committed);
     reloaded[0].title = "New chat"; // real hydration reuses the persisted placeholder
@@ -166,6 +168,31 @@ describe("conversation-owned profiles", () => {
       agentId: "builtin:security",
       modelId: "claude-opus-4-7",
     });
+  });
+
+  it("does not interpret a second renderer hydration as a native process restart", async () => {
+    const sessions = useChatStore.getState().sessions.map((session) =>
+      session.id === "chat-a"
+        ? { ...session, run: { state: "running" as const, startedAt: 12 } }
+        : session,
+    );
+    vi.mocked(loadAll).mockResolvedValueOnce({
+      sessions, activeId: "chat-a", attachmentContentIds: [],
+    });
+    vi.mocked(saveSessionsList).mockClear();
+    useChatStore.setState({ sessionsHydrated: false, sessions: [], activeSessionId: null });
+    await useChatStore.getState().hydrateSessions();
+    expect(useChatStore.getState().sessions).toEqual(sessions);
+    expect(useChatStore.getState().activeSessionId).toBe("chat-a");
+    expect(saveSessionsList).not.toHaveBeenCalled();
+    expect(isObservedRun("chat-a")).toBe(true);
+    useChatStore.getState().finishRun("chat-a", "completed");
+    useChatStore.getState().persistMessages("chat-a", []);
+    await expect(persistCompactionSource("chat-a", [])).rejects.toThrow("another renderer");
+    await cancelRun("chat-a");
+    await interruptAllRunsForShutdown();
+    expect(useChatStore.getState().sessions).toEqual(sessions);
+    expect(saveSessionsList).not.toHaveBeenCalled();
   });
 
   it("keeps a running chat's captured identity immutable", () => {

@@ -7,6 +7,8 @@ import {
 import {
   normalizePeerTask,
   loadPeerTasks,
+  peerLedgerRevision,
+  savePeerTasks,
   collectPeerTaskContentIds,
   type PeerTask,
 } from "@/modules/ai/lib/peerTasks";
@@ -85,6 +87,8 @@ beforeEach(async () => {
       return durable.revision;
     }
     if (command === "git_agent_worktree_cleanup") return { preservedCount: 0 };
+    if (command === "conversation_session_entries") return [];
+    if (command === "attachment_store_reconcile") return { issues: [] };
     return null;
   });
   await loadPeerTasks();
@@ -355,6 +359,54 @@ it("interrupted peer tasks still commit the real recovery through native CAS", a
   expect(vi.mocked(invoke).mock.calls.filter(([command]) =>
     command === "peer_ledger_commit")).toHaveLength(1);
 });
+it("attachment reconciliation cannot adopt another window's write revision", async () => {
+  const actual = await vi.importActual<typeof import("./sessions")>("./sessions");
+  const foreign = task("foreign-window");
+  durable = { revision: 1, tasks: [foreign] };
+  await actual.reconcilePersistedAttachmentContent();
+  const observed = peerLedgerRevision();
+  await expect(savePeerTasks([task("stale-local")])).rejects.toThrow("stale revision");
+  expect(observed).toBe(0);
+  expect(durable).toEqual({ revision: 1, tasks: [foreign] });
+});
+
+it("rejects malformed peer history without adopting its revision or collecting attachments", async () => {
+  const actual = await vi.importActual<typeof import("./sessions")>("./sessions");
+  durable = { revision: 7, tasks: [task("valid"), { ...task("corrupt"), schemaVersion: 999 } as unknown as PeerTask] };
+  await expect(actual.reconcilePersistedAttachmentContent()).rejects.toThrow("peer_ledger_invalid_task");
+  await expect(loadPeerTasks()).rejects.toThrow("peer_ledger_invalid_task");
+  expect(peerLedgerRevision()).toBe(0);
+  expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === "attachment_store_reconcile" || command === "peer_ledger_commit")).toHaveLength(0);
+});
+
+it("rejects duplicate durable identities rather than accepting an ambiguous graph", async () => {
+  durable = { revision: 9, tasks: [task("duplicate"), task("duplicate", { prompt: "Different task" })] };
+  await expect(loadPeerTasks()).rejects.toThrow("peer_ledger_invalid_task");
+  expect(peerLedgerRevision()).toBe(0);
+});
+
+it("does not reset a CAS writer when deliberate hydration races a new commit", async () => {
+  const stale = structuredClone(durable);
+  let release!: () => void;
+  let started!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const reading = new Promise<void>(resolve => { started = resolve; });
+  vi.mocked(invoke).mockImplementationOnce(async () => {
+    started();
+    await gate;
+    return stale;
+  });
+  const hydration = loadPeerTasks();
+  const rejected = expect(hydration).rejects.toThrow("peer_ledger_writer_changed");
+  await reading;
+  try { await savePeerTasks([task("newly-committed")]); }
+  finally { release(); }
+  await rejected;
+  expect(peerLedgerRevision()).toBe(1);
+  await savePeerTasks([task("subsequent")]);
+  expect(durable).toEqual({ revision: 2, tasks: [task("subsequent")] });
+});
+
 it("archived prerequisites still resolve results and dependencies", () => {
   const prerequisite = task("before", {
     archivedAt: 3,

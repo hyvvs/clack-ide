@@ -15,12 +15,15 @@ import {
   sameAgentRequestOwner,
 } from "@/modules/ai/lib/agentRequestRecovery";
 import { contextDigest } from "@/modules/ai/lib/targetContext";
-import { agentPermissionAuthoritySnapshot } from "@/modules/ai/lib/permissions";
+import { agentPermissionAuthoritySnapshot, resolveCurrentAgentPermission } from "@/modules/ai/lib/permissions";
 import { saveSessionsList } from "@/modules/ai/lib/sessions";
+import { recoverMission, sameExecution } from "@/modules/ai/lib/missionIdentity";
+import { loadMissionContext } from "@/modules/ai/lib/missionContext";
 import { waitForRecovery } from "@/modules/ai/lib/providerRetry";
 import { beginInference } from "@/modules/ai/lib/inferenceLifecycle";
 import { InferenceTransportError } from "@/modules/ai/lib/inferenceErrors";
 import {
+  convertFileListToFileUIParts,
   type ChatTransport,
   lastAssistantMessageIsCompleteWithApprovalResponses,
 } from "ai";
@@ -37,7 +40,7 @@ import { BUILTIN_AGENTS } from "../lib/agents";
 import { TERAX_CMD_RE } from "../lib/slashCommands";
 import { useAgentsStore } from "./agentsStore";
 import { usePlanStore } from "./planStore";
-import { flushTodoPersistence, getTodos } from "@/modules/ai/store/todoStore";
+import { flushTodoPersistence, getTodos, useTodosStore } from "@/modules/ai/store/todoStore";
 import { createContextAwareTransport } from "../lib/transport";
 import {
   describeAiErrorShape,
@@ -55,9 +58,12 @@ import {
 } from "@/modules/ai/lib/managedLocalModels";
 import { native } from "@/modules/ai/lib/native";
 import {
+  adoptTranscriptSource,
   loadMessages,
+  loadExactStoredMessages,
   workspaceEnvironmentFromId,
   awaitSessionWrites,
+  type SessionRun,
 } from "../lib/sessions";
 import type { ToolContext } from "../tools/tools";
 import {
@@ -73,7 +79,11 @@ import {
   touchChat,
   useChatStore,
   persistCompactionSource,
+  prepareOriginalCompactionSource,
   chargeCompactionCall,
+  awaitRunAdmission,
+  isObservedRun,
+  isModelSelectionLocked,
 } from "./chatStore";
 
 import {
@@ -97,6 +107,7 @@ export async function sendPeerCommunicationToSession(
     startedAt?: number;
   },
 ): Promise<void> {
+  if (isObservedRun(sessionId)) throw new Error("This run belongs to another renderer.");
   const state = useChatStore.getState();
   const session = state.sessions.find((item) => item.id === sessionId);
   const previous = session?.run;
@@ -121,6 +132,12 @@ export async function sendPeerCommunicationToSession(
   ) {
     throw new Error("The existing run has no authorized continuation budget.");
   }
+  if (!chats.has(sessionId) && !seedMessages.has(sessionId)) {
+    await prepareSessionChat(sessionId);
+    if (useChatStore.getState().sessions.find((item) => item.id === sessionId)?.run !== previous)
+      throw new Error("The communication recipient changed.");
+    return sendPeerCommunicationToSession(sessionId, text, replyOnly, expected);
+  }
   const chat = getOrCreateChat(sessionId);
   if (chat.status === "submitted" || chat.status === "streaming")
     throw new Error("The receiving chat is busy.");
@@ -128,15 +145,20 @@ export async function sendPeerCommunicationToSession(
     throw new Error(
       "Resolve pending tool approvals before continuing this task.",
     );
-  if (previous.state !== "running") {
+  const instruction: UIMessage = { id: crypto.randomUUID(), role: "user", parts: [{ type: "text", text }] };
+  const newAdmission = previous.state !== "running";
+  if (newAdmission) {
     if (!replyOnly) throw new Error("The child run is no longer active.");
     const started = state.beginRun(sessionId, undefined, {
       mutationMode: "read-only",
+      instruction,
+      ...(session?.mission ? { missionIntent: { kind: "follow-up" as const,
+        id: session.mission.id, revision: session.mission.revision } } : {}),
     });
     if (!started.ok) throw new Error(started.reason);
   }
-  useChatStore.setState((current) => ({
-    sessions: current.sessions.map((item) =>
+  const continuationBase = useChatStore.getState().sessions;
+  const continuation = continuationBase.map((item) =>
       item.id === sessionId && item.run
         ? {
             ...item,
@@ -144,19 +166,30 @@ export async function sendPeerCommunicationToSession(
               ...item.run,
               budget: {
                 ...budget,
-                phase: "running",
+                phase: "running" as const,
                 continuationCount: budget.continuationCount + 1,
                 continuationPromptPending: false,
               },
             },
           }
         : item,
-    ),
-  }));
+    );
+  useChatStore.setState({ sessions: continuation });
+  const continuationCommit = saveSessionsList(continuation, continuationBase);
   if (replyOnly) peerReplySessions.add(sessionId);
   peerWaitingSessions.delete(sessionId);
   try {
-    await chat.sendMessage({ role: "user", parts: [{ type: "text", text }] });
+    await continuationCommit;
+    const admitted = continuation.find((item) => item.id === sessionId)?.run;
+    if (admitted) await awaitRunAdmission(sessionId, admitted.startedAt);
+    const current = useChatStore.getState().sessions.find((item) => item.id === sessionId)?.run;
+    if (current?.state !== "running" || !sameExecution(current, admitted))
+      throw new Error("The communication recipient changed before dispatch.");
+    if (newAdmission) {
+      if (chat.messages[chat.messages.length - 1]?.id !== instruction.id)
+        throw new Error("Committed peer instruction is missing from the current chat.");
+      await chat.sendMessage();
+    } else await chat.sendMessage(instruction);
     if (chat.error) throw chat.error;
   } finally {
     if (replyOnly) peerReplySessions.delete(sessionId);
@@ -169,7 +202,7 @@ export function sessionToolContext(sessionId: string) {
     useChatStore
       .getState()
       .sessions.find((session) => session.id === sessionId);
-  const activeRun = () => owner()?.run?.state === "running" ? owner()?.run : undefined;
+  const activeRun = () => !isObservedRun(sessionId) && owner()?.run?.state === "running" ? owner()?.run : undefined;
   const ownerWorkspaceRoot = () =>
     activeRun()?.checkoutRoot ??
     activeRun()?.workspaceRoot ??
@@ -248,8 +281,9 @@ export function sessionToolContext(sessionId: string) {
       useChatStore.getState().live.readLeafBuffer(leafId),
     readCache,
     getSessionId: () => sessionId,
-    getRunId: () =>
-      owner()?.run?.state === "running" ? owner()?.run?.startedAt : undefined,
+    getRunId: () => activeRun()?.startedAt,
+    getMissionId: () => activeRun()?.missionId,
+    getExecutionGeneration: () => activeRun()?.executionGeneration,
     getUserTurnCount: () => chats.get(sessionId)?.messages.filter(m => m.role === "user").length,
     getCapturedToolVersions: () =>
       owner()?.run?.state === "running"
@@ -284,18 +318,37 @@ function makeChat(sessionId: string): Chat<UIMessage> {
       const run = session?.run;
       if (!session || !run || run.state !== "running")
         throw new Error("No active conversation run for context preparation.");
-      const originals = JSON.parse(JSON.stringify(messages)) as UIMessage[];
+      await awaitRunAdmission(sessionId, run.startedAt);
+      await awaitSessionWrites(sessionId);
+      if (owner()?.run?.state !== "running" || !sameExecution(owner()?.run, run))
+        throw new Error("Conversation run changed before context preparation.");
+      const capturedOriginals = JSON.parse(JSON.stringify(messages)) as UIMessage[];
       await captureSessionTools(sessionId, toolContext);
-      await persistCompactionSource(sessionId, originals);
+      if (owner()?.run?.state !== "running" || !sameExecution(owner()?.run, run))
+        throw new Error("Conversation execution changed during tool capture.");
+      const originals = await prepareOriginalCompactionSource(session, capturedOriginals);
       return {
         hasTargetContext: !!session.targetContext,
         owner: { sessionId, workspaceId: session.profile?.workspaceId ?? null },
         originals,
         ready: () => awaitSessionWrites(sessionId),
+        protectedInstructionIds: session.mission?.instructionIds?.filter((id): id is string => id !== null),
+        loadMissionContext: session.mission ? async () => {
+          await flushTodoPersistence();
+          await awaitSessionWrites(sessionId);
+          if (owner()?.run?.state !== "running" || !sameExecution(owner()?.run, run))
+            throw new Error("Conversation execution changed before mission reconstruction.");
+          const result = await loadMissionContext(session, originals, () =>
+            ["read_file", "request_conversation_evidence"].every(name =>
+              resolveCurrentAgentPermission(name, {}, toolContext).outcome === "allow"));
+          if (owner()?.run?.state !== "running" || !sameExecution(owner()?.run, run))
+            throw new Error("Conversation execution changed during mission reconstruction.");
+          return result;
+        } : undefined,
         prepareCheckpoint: async () => {
           const matches = () => {
             const current = owner()?.run;
-            return current?.state === "running" && current.startedAt === run.startedAt && current.workspaceId === run.workspaceId && current.modelId === run.modelId && current.agentId === run.agentId;
+            return current?.state === "running" && sameExecution(current, run) && current.workspaceId === run.workspaceId && current.modelId === run.modelId && current.agentId === run.agentId;
           };
           if (!matches()) return null;
           await persistCompactionSource(sessionId, chats.get(sessionId)?.messages ?? originals);
@@ -308,7 +361,7 @@ function makeChat(sessionId: string): Chat<UIMessage> {
         confirmWriteSources: async (candidates) => {
           const check = () => {
             const current = owner()?.run;
-            if (current?.state !== "running" || current.startedAt !== run.startedAt || current.workspaceId !== run.workspaceId || current.modelId !== run.modelId || current.agentId !== run.agentId)
+            if (current?.state !== "running" || !sameExecution(current, run) || current.workspaceId !== run.workspaceId || current.modelId !== run.modelId || current.agentId !== run.agentId)
               throw new Error("The captured conversation changed during write-source confirmation.");
           };
           return confirmWriteSources({
@@ -331,7 +384,7 @@ function makeChat(sessionId: string): Chat<UIMessage> {
         remainingCalls: () => {
           const current = owner()?.run;
           return current?.state === "running" &&
-            current.startedAt === run.startedAt &&
+            sameExecution(current, run) &&
             current.budget
             ? Math.max(
                 0,
@@ -339,7 +392,10 @@ function makeChat(sessionId: string): Chat<UIMessage> {
               )
             : 0;
         },
-        chargeCall: () => chargeCompactionCall(sessionId, run.startedAt),
+        chargeCall: () => {
+          if (!sameExecution(owner()?.run, run)) throw new Error("Conversation execution changed before charging preparation.");
+          return chargeCompactionCall(sessionId, run.startedAt);
+        },
       };
     },
     onOptimized: (optimized) => {
@@ -522,6 +578,7 @@ function makeChat(sessionId: string): Chat<UIMessage> {
   });
 
   const initialMessages = seedMessages.get(sessionId);
+  adoptTranscriptSource(sessionId, initialMessages);
   seedMessages.delete(sessionId);
 
   const chat = new Chat<UIMessage>({
@@ -543,8 +600,8 @@ function makeChat(sessionId: string): Chat<UIMessage> {
 
 export async function prepareSessionChat(sessionId: string): Promise<void> {
   if (!chats.has(sessionId) && !seedMessages.has(sessionId)) {
-    const messages = await loadMessages(sessionId);
-    if (messages && messages.length > 0 && !chats.has(sessionId)) {
+    const messages = await loadMessages(sessionId, true);
+    if (messages && !chats.has(sessionId)) {
       seedMessages.set(sessionId, messages);
     }
   }
@@ -591,7 +648,7 @@ function beginAgentRequestFailureRecovery(
       } }
     : item);
   useChatStore.setState({ sessions: next });
-  void saveSessionsList(next);
+  void saveSessionsList(next, state.sessions);
   state.patchAgentMeta(sessionId, {
     status: "retrying",
     step: "Checking the existing Agent mission before one fresh provider segment...",
@@ -684,17 +741,22 @@ async function resumeAgentAfterProviderFailure(
     };
     const checkpoint = await wait(captureAgentRequestCheckpoint(session, chat.messages, evidence));
     check("preparing");
-    const stored = await wait(loadMessages(sessionId));
+    // loadMessages() intentionally rewrites still-streaming answer metadata
+    // into an interrupted view for APPLICATION RESTART. During live same-run
+    // recovery that projection is *not* the saved transcript: compare the
+    // exact native source to the exact captured Chat/receipt digest instead.
+    const stored = await wait(loadExactStoredMessages(sessionId));
     if (!stored || await wait(contextDigest(stored)) !== checkpoint.transcriptDigest)
       throw new Error("Persisted mission transcript or immutable tool receipts changed.");
-    const updated = useChatStore.getState().sessions.map(item => item.id === sessionId && item.run?.agentRequestRecovery?.phase === "preparing"
+    const updatedBase = useChatStore.getState().sessions;
+    const updated = updatedBase.map(item => item.id === sessionId && item.run?.agentRequestRecovery?.phase === "preparing"
       ? { ...item, run: { ...item.run, agentRequestRecovery: {
           ...item.run.agentRequestRecovery, phase: "checkpointed" as const,
           checkpoint,
         } } }
       : item);
     useChatStore.setState({ sessions: updated });
-    await wait(saveSessionsList(updated));
+    await wait(saveSessionsList(updated, updatedBase));
     check("checkpointed");
     // Revalidate both durable owners and workspace effects immediately before
     // dispatch. Never mistake a stale file or a changed permission for consent.
@@ -717,13 +779,14 @@ async function resumeAgentAfterProviderFailure(
     if (!freshWorkspaceWitness.revision || freshWorkspaceWitness.revision !== checkpoint.workspaceRevision)
       throw new Error("Workspace tree revision changed before recovery dispatch.");
     check("checkpointed");
-    const dispatched = useChatStore.getState().sessions.map(item => item.id === sessionId && item.run?.agentRequestRecovery?.phase === "checkpointed"
+    const dispatchedBase = useChatStore.getState().sessions;
+    const dispatched = dispatchedBase.map(item => item.id === sessionId && item.run?.agentRequestRecovery?.phase === "checkpointed"
       ? { ...item, run: { ...item.run, agentRequestRecovery: {
           ...item.run.agentRequestRecovery, phase: "dispatched" as const,
         } } }
       : item);
     useChatStore.setState({ sessions: dispatched });
-    await wait(saveSessionsList(dispatched));
+    await wait(saveSessionsList(dispatched, dispatchedBase));
     const finalEnvironment = environment();
     if (await wait(contextDigest(finalEnvironment.permissions)) !== checkpoint.permissionsDigest ||
         await wait(contextDigest(finalEnvironment.todos)) !== checkpoint.todoDigest ||
@@ -759,6 +822,37 @@ async function resumeAgentAfterProviderFailure(
         useChatStore.getState().pendingApprovalsBySession[sessionId]?.length ||
         chat.status !== "error")
       throw new Error("Recovery owner or transcript became stale before dispatch.");
+    // A second native owner can persist messages while the dispatched phase
+    // write or workspace checks are settling, without modifying this Chat's
+    // in-memory transcript. Recheck the original session-store value at the
+    // last dispatch boundary too. This remains point-in-time, not a disk CAS.
+    const finalStored = await wait(loadExactStoredMessages(sessionId));
+    if (!finalStored || await wait(contextDigest(finalStored)) !== checkpoint.transcriptDigest)
+      throw new Error("Persisted Agent transcript changed before recovery dispatch.");
+    // The effect ledger and Todo writer can change while the dispatched
+    // checkpoint settles, even when the visible transcript is unchanged.
+    const admission = environment();
+    const admissionKey = JSON.stringify(admission);
+    const admissionBudget = current()?.run?.budget;
+    const admissionBudgetKey = JSON.stringify(admissionBudget);
+    if (await wait(contextDigest(admission.permissions)) !== checkpoint.permissionsDigest ||
+        await wait(contextDigest(admission.todos)) !== checkpoint.todoDigest ||
+        await wait(contextDigest(admission.plan)) !== checkpoint.planDigest ||
+        await wait(contextDigest(admissionBudget)) !== checkpoint.budgetDigest)
+      throw new Error("Recovery authorization changed during final transcript verification.");
+    await wait(flushTodoPersistence());
+    if (unresolvedExecution(await wait(executionHistory(sessionId)), startedAt))
+      throw new Error("Native custom tool effects require reconciliation; nothing was replayed.");
+    if (current()?.run?.state !== "running" ||
+        current()?.run?.agentRequestRecovery?.phase !== "dispatched" ||
+        current()?.run?.stop ||
+        !sameAgentRequestOwner(checkpoint, current()) ||
+        useChatStore.getState().pendingApprovalsBySession[sessionId]?.length ||
+        chat.status !== "error" ||
+        JSON.stringify(environment()) !== admissionKey ||
+        JSON.stringify(current()?.run?.budget) !== admissionBudgetKey ||
+        JSON.stringify(chat.messages) !== original)
+      throw new Error("Recovery owner changed during final transcript verification.");
     chat.clearError();
     clearTimeout(deadline);
     // A new provider segment, *not* an SDK regenerate() of old tool calls.
@@ -772,13 +866,14 @@ async function resumeAgentAfterProviderFailure(
     const recovered = afterSegment?.agentRequestRecovery;
     if (String(chat.status) === "ready" && afterSegment?.state === "running" &&
         afterSegment.startedAt === startedAt && recovered?.phase === "dispatched") {
-      const settled = useChatStore.getState().sessions.map(item => item.id === sessionId && item.run
+      const settledBase = useChatStore.getState().sessions;
+      const settled = settledBase.map(item => item.id === sessionId && item.run
         ? { ...item, run: { ...item.run, agentRequestRecovery: {
             ...recovered, phase: "finished" as const,
           } } }
         : item);
       useChatStore.setState({ sessions: settled });
-      await saveSessionsList(settled);
+      await saveSessionsList(settled, settledBase);
     }
   } catch (error) {
     const latest = current()?.run;
@@ -810,7 +905,7 @@ function recordTerminalAiFailure(
         } } }
       : session);
     useChatStore.setState({ sessions: next });
-    void saveSessionsList(next);
+    void saveSessionsList(next, state.sessions);
   }
   const runState = state.sessions.find((session) => session.id === sessionId)
     ?.run?.state;
@@ -943,10 +1038,31 @@ export function getOrCreateChat(sessionId: string): Chat<UIMessage> {
 
 export type SessionChatMessage = Parameters<Chat<UIMessage>["sendMessage"]>[0];
 
+/** Normalize once before admission; the SDK receives the same original ID and
+ * parts as the native transaction, including attachments and metadata. */
+function admissionMessage(message: SessionChatMessage): UIMessage | Promise<UIMessage> {
+  if (!message || message.messageId != null)
+    throw new Error("Mission admission requires a new user instruction.");
+  if ("text" in message || "files" in message) {
+    const text = "text" in message && message.text != null
+      ? [{ type: "text" as const, text: message.text }] : [];
+    const id = crypto.randomUUID();
+    const metadata = message.metadata;
+    const make = (files: UIMessage["parts"]): UIMessage =>
+      ({ id, role: "user", metadata, parts: [...files, ...text] });
+    if (!message.files || Array.isArray(message.files)) return make(message.files ?? []);
+    return convertFileListToFileUIParts(message.files).then(make);
+  }
+  if (message.role && message.role !== "user")
+    throw new Error("Mission admission requires a user instruction.");
+  return { ...message, id: message.id ?? crypto.randomUUID(), role: "user" };
+}
+
 export function shouldAutomaticallySendSession(
   sessionId: string,
   messages: UIMessage[],
 ): boolean {
+  if (isObservedRun(sessionId)) return false;
   if (peerWaitingSessions.has(sessionId) || peerReplySessions.has(sessionId))
     return false;
   const state = useChatStore.getState().sessions.find((s) => s.id === sessionId)
@@ -982,8 +1098,14 @@ export async function sendMessageToSession(
     checkoutRoot?: string;
     mutationMode?: "read-only" | "shared-write" | "isolated-worktree";
     workspaceEnvironment?: import("@/modules/workspace/env").WorkspaceEnv;
+    missionIntent?: import("@/modules/ai/lib/missionIdentity").MissionIntent;
+    onPeerAdmission?: (run: SessionRun) => Promise<void>;
   },
 ): Promise<void> {
+  const normalized = admissionMessage(message);
+  const instruction = structuredClone(normalized instanceof Promise ? await normalized : normalized);
+  if (!chats.has(sessionId) && !seedMessages.has(sessionId)) await prepareSessionChat(sessionId);
+  const chat = getOrCreateChat(sessionId);
   const store = useChatStore.getState();
   const profileModel = store.sessions.find(
     (session) => session.id === sessionId,
@@ -991,23 +1113,39 @@ export async function sendMessageToSession(
   if (!profileModel || !hasKeyForModel(profileModel)) {
     throw new Error("This chat's model is unavailable or not configured.");
   }
+  if (chat.messages.some((item) => item.id === instruction.id))
+    throw new Error("This mission instruction already exists in the chat.");
   const started = store.beginRun(
     sessionId,
-    commandNameFromMessage(message),
-    options,
+    commandNameFromMessage(instruction),
+    { ...options, instruction },
   );
   if (!started.ok) throw new Error(started.reason);
-  const runModel = useChatStore
+  const admitted = useChatStore
     .getState()
-    .sessions.find((session) => session.id === sessionId)?.run?.modelId;
-  if (runModel) recordSelectedModelUse(runModel);
+    .sessions.find((session) => session.id === sessionId)?.run;
+  const ownerCurrent = () => {
+    const current = useChatStore.getState().sessions.find((session) => session.id === sessionId)?.run;
+    return !!admitted && current?.state === "running" &&
+      sameExecution(current, admitted) && current.peerTaskId === admitted.peerTaskId;
+  };
+  if (admitted?.modelId) recordSelectedModelUse(admitted.modelId);
   try {
-    const chat = getOrCreateChat(sessionId);
-    await chat.sendMessage(message);
+    if (!admitted) throw new Error("Missing admitted mission run.");
+    await awaitRunAdmission(sessionId, admitted.startedAt);
+    if (!ownerCurrent()) throw new Error("Mission run changed before submission.");
+    if (options?.peerTaskId) {
+      if (!options.onPeerAdmission) throw new Error("Peer execution admission witness is missing.");
+      await options.onPeerAdmission(admitted);
+      if (!ownerCurrent()) throw new Error("Peer execution changed before submission.");
+    }
+    if (chat.messages[chat.messages.length - 1]?.id !== instruction.id)
+      throw new Error("Committed mission instruction is missing from the current chat.");
+    await chat.sendMessage();
     // SDK sendMessage settles after onError; a peer refusal must not become a completed task.
     if (options?.peerTaskId && chat.error) throw chat.error;
   } catch (error) {
-    recordTerminalAiFailure(sessionId, error);
+    if (ownerCurrent()) recordTerminalAiFailure(sessionId, error);
     throw error;
   }
 }
@@ -1020,19 +1158,8 @@ export async function sendMessage(text: string): Promise<boolean> {
     (session) => session.id === sessionId,
   )?.profile?.modelId;
   if (!profileModel || !hasKeyForModel(profileModel)) return false;
-  const c = getOrCreateChat(sessionId);
-  const started = state.beginRun(sessionId, commandNameFromMessage({ text }));
-  if (!started.ok) return false;
-  const runModel = useChatStore
-    .getState()
-    .sessions.find((session) => session.id === sessionId)?.run?.modelId;
-  if (runModel) recordSelectedModelUse(runModel);
-  try {
-    await c.sendMessage({ text });
-  } catch (error) {
-    recordTerminalAiFailure(sessionId, error);
-    throw error;
-  }
+  if (isModelSelectionLocked(sessionId, state)) return false;
+  await sendMessageToSession(sessionId, { text });
   return true;
 }
 
@@ -1081,8 +1208,11 @@ export async function retryInterruptedRun(sessionId: string): Promise<boolean> {
     state.pendingApprovalsBySession[sessionId]?.length
   )
     return false;
+  let recoveredMission: ReturnType<typeof recoverMission>;
+  try { recoveredMission = recoverMission(session.mission, run); } catch { return false; }
   const resumed = {
     ...run,
+    ...(recoveredMission ? { executionGeneration: recoveredMission.generation } : {}),
     state: "running" as const,
     endedAt: undefined,
     error: undefined,
@@ -1105,13 +1235,14 @@ export async function retryInterruptedRun(sessionId: string): Promise<boolean> {
     active: usePlanStore.getState().active,
     queue: usePlanStore.getState().queue,
   });
-  const originalTodos = JSON.stringify(getTodos(sessionId));
+  let originalTodos = useTodosStore.getState().hydrated.has(sessionId)
+    ? JSON.stringify(getTodos(sessionId))
+    : undefined;
   chat.clearError();
-  useChatStore.setState((current) => ({
-    sessions: current.sessions.map((item) =>
-      item.id === sessionId ? { ...item, run: resumed } : item,
-    ),
-  }));
+  const resumedSessions = state.sessions.map((item) =>
+      item.id === sessionId ? { ...item, ...(recoveredMission ? { mission: recoveredMission } : {}), run: resumed } : item,
+    );
+  useChatStore.setState({ sessions: resumedSessions });
   state.patchAgentMeta(sessionId, {
     status: "thinking",
     step: "Checking interrupted run...",
@@ -1157,17 +1288,33 @@ export async function retryInterruptedRun(sessionId: string): Promise<boolean> {
           usePreferencesStore.getState().agentWorkspacePermissions,
         ]) !== originalPermissions ||
         JSON.stringify({ active: usePlanStore.getState().active, queue: usePlanStore.getState().queue }) !== originalPlan ||
-        JSON.stringify(getTodos(sessionId)) !== originalTodos)
+        (originalTodos !== undefined && JSON.stringify(getTodos(sessionId)) !== originalTodos))
       throw new Error("Interrupted-run recovery owner, permissions or plan changed before dispatch.");
   };
   try {
     checkOwner();
+    // The same captured run may recover only from accepted durable mission
+    // state, not an optimistic cache snapshot or an unhydrated empty plan.
+    await waitForRecovery(useTodosStore.getState().hydrate(sessionId), preparation.signal);
+    checkOwner();
+    checkTranscript();
+    originalTodos ??= JSON.stringify(getTodos(sessionId));
+    await waitForRecovery(flushTodoPersistence(), preparation.signal);
+    checkOwner();
+    checkTranscript();
     const sourceRoot = run.checkoutRoot ?? run.workspaceRoot;
     const initialWorkspaceRevision = sourceRoot
       ? await waitForRecovery(native.agentWorkspaceFingerprint(sourceRoot, run.workspaceEnvironment), preparation.signal)
       : null;
     if (initialWorkspaceRevision && (!initialWorkspaceRevision.revision || initialWorkspaceRevision.qualification === "unavailable"))
       throw new Error("Interrupted-run recovery workspace revision is unavailable.");
+    checkOwner();
+    checkTranscript();
+    // The original workspace witness must predate the durable admission,
+    // including changes that occur while that write is settling.
+    await waitForRecovery(saveSessionsList(resumedSessions, state.sessions), preparation.signal);
+    checkOwner();
+    checkTranscript();
     const records = await waitForRecovery(
       executionHistory(sessionId),
       preparation.signal,
@@ -1184,7 +1331,7 @@ export async function retryInterruptedRun(sessionId: string): Promise<boolean> {
     );
     if (!current()) return false;
     await waitForRecovery(
-      saveSessionsList(useChatStore.getState().sessions),
+      saveSessionsList(useChatStore.getState().sessions, useChatStore.getState().sessions),
       preparation.signal,
     );
     if (!current()) return false;
@@ -1197,6 +1344,9 @@ export async function retryInterruptedRun(sessionId: string): Promise<boolean> {
       if (!latestWorkspace.revision || latestWorkspace.revision !== initialWorkspaceRevision.revision)
         throw new Error("Interrupted-run recovery workspace changed before dispatch.");
     }
+    await waitForRecovery(flushTodoPersistence(), preparation.signal);
+    if (unresolvedExecution(await waitForRecovery(executionHistory(sessionId), preparation.signal), run.startedAt))
+      throw new Error("Tool effects require reconciliation. No inference or tool was replayed.");
     checkOwner();
     checkTranscript();
     lifecycle.update("completed");

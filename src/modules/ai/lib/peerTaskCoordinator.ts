@@ -1,7 +1,10 @@
 import type { UIMessage } from "@ai-sdk/react";
 import type { AttachmentRecord } from "./attachments";
 import type { AttachmentMessageReference } from "./attachmentMessages";
-import { workspaceEnvironmentFromId, type SessionMeta } from "./sessions";
+import { awaitSessionWrites, transcriptExecution, workspaceEnvironmentFromId, type SessionMeta, type SessionRun } from "./sessions";
+import { sameExecution } from "./missionIdentity";
+import { validRequirementIds } from "./todos";
+import { flushTodoPersistence } from "../store/todoStore";
 import { workspacePathsEqual } from "@/modules/workspace";
 import { normalizeAiError } from "./errors";
 import {
@@ -46,12 +49,12 @@ import {
   acquireWorkspaceWriteLease,
   releaseWorkspaceWriteLeasesForSession,
 } from "./workspaceWriteLease";
-import { cancelRun, getChat, useChatStore } from "../store/chatStore";
+import { cancelRun, getChat, isObservedRun, persistCompactionSource, useChatStore } from "../store/chatStore";
 import {
   sendMessageToSession,
   sendPeerCommunicationToSession,
 } from "../store/chatRuntime";
-import { flushPeerTasks, usePeerTaskStore } from "../store/peerTaskStore";
+import { flushPeerTasks, isPeerTaskCompletionPending, usePeerTaskStore } from "../store/peerTaskStore";
 import {
   awaitPeerClarification,
   receiveQueuedPeerNotes,
@@ -76,6 +79,7 @@ export type PeerTaskRequest = {
   attachmentReferences?: AttachmentMessageReference[];
   executionMode?: PeerTaskExecutionMode;
   dependsOn?: string[];
+  requirementIds?: string[];
   awaitCompletion?: boolean;
   followUpTo?: string;
   retryOfTaskId?: string;
@@ -87,7 +91,7 @@ export type PeerTaskRequestResult =
 
 function sourceRunIdentity(session: SessionMeta) {
   const run = session.run?.state === "running" ? session.run : undefined;
-  return JSON.stringify(run ? [run.startedAt, run.agentId, run.modelId, run.workspaceId, run.workspaceRoot, run.peerTaskId] : null);
+  return JSON.stringify(run ? [run.startedAt, run.agentId, run.modelId, run.workspaceId, run.workspaceRoot, run.peerTaskId, run.missionId, run.missionRevision, run.executionGeneration, run.recoveryAttempts] : null);
 }
 
 export async function requestPeerTask(
@@ -109,6 +113,14 @@ export async function requestPeerTask(
   const { source, target, parent, rootTaskId, hopCount, dependsOn } =
     validation;
   const sourceRun = source.run?.state === "running" ? source.run : undefined;
+  if (isObservedRun(source.id)) {
+    return { ok: false, code: "peer_request_stale", message: "The source run belongs to another renderer." };
+  }
+  const sourceExecution = transcriptExecution(sourceRun);
+  if (request.requirementIds !== undefined && (!sourceExecution || !validRequirementIds(request.requirementIds) || request.retryOfTaskId))
+    return { ok: false, code: "peer_requirement_links_invalid", message: "Requirement links need unique accepted Todo IDs in the active mission. Retries inherit their original same-mission links." };
+  const requestedRequirementIds = request.requirementIds ? [...request.requirementIds].sort() : undefined;
+  const sourceParentTaskId = sourceExecution ? sourceRun?.peerTaskId ?? null : undefined;
   const capturedSourceRun = sourceRunIdentity(source);
   const capturedProfiles = JSON.stringify([source.profile, target.profile]);
   const capturedRun = target.run;
@@ -155,14 +167,32 @@ export async function requestPeerTask(
       message: error instanceof Error ? error.message : String(error),
     };
   }
+  // A retry outside its original mission retains workflow ancestry but does
+  // not inherit requirement attribution into a different Todo namespace.
+  const linkedRequirements = retry
+    ? (sourceExecution && retry.sourceExecution?.missionId === sourceExecution.missionId ? retry.requirementIds : undefined)
+    : requestedRequirementIds;
+  const requirementIds = linkedRequirements ? [...linkedRequirements] : undefined;
   const fingerprint = peerTaskFingerprint({
     ...request,
     prompt: request.prompt.trim(),
     artifactRefs: artifacts,
     dependsOn,
+    requirementIds,
   });
+  if (sourceExecution) {
+    try {
+      await awaitSessionWrites(source.id);
+      if (requirementIds) await flushTodoPersistence();
+    } catch {
+      return { ok: false, code: "peer_task_persistence_failed", message: "The source execution was not durably acknowledged." };
+    }
+  }
   const currentValidation = validateRequest(request, id);
   if (!currentValidation.ok) return currentValidation;
+  if (!usePeerTaskStore.getState().recoveryReady) {
+    return { ok: false, code: "peer_recovery_pending", message: "Peer task recovery is required before accepting new work." };
+  }
   if (
     capturedProfiles !==
       JSON.stringify([
@@ -170,6 +200,7 @@ export async function requestPeerTask(
         currentValidation.target.profile,
       ]) ||
     currentValidation.rootTaskId !== rootTaskId ||
+    isObservedRun(source.id) ||
     sourceRunIdentity(currentValidation.source) !== capturedSourceRun ||
     currentValidation.parent !== parent ||
     (retry && (currentValidation.target.run !== capturedRun || getChat(target.id)?.messages !== capturedMessages))
@@ -192,6 +223,9 @@ export async function requestPeerTask(
     schemaVersion: PEER_TASK_SCHEMA_VERSION,
     id,
     sourceSessionId: source.id,
+    ...(sourceExecution ? { sourceExecution } : {}),
+    ...(sourceParentTaskId !== undefined ? { sourceParentTaskId } : {}),
+    ...(requirementIds ? { requirementIds } : {}),
     targetSessionId: target.id,
     sourceAgentId: sourceRun?.agentId ?? source.profile?.agentId ?? "",
     sourceModelId: sourceRun?.modelId ?? source.profile?.modelId ?? "",
@@ -217,9 +251,28 @@ export async function requestPeerTask(
     createdAt: now,
     updatedAt: now,
   };
+  const persistenceFailure = (): PeerTaskRequestResult => ({
+    ok: false,
+    code: "peer_task_persistence_failed",
+    message: `Task ${task.id} could not be durably acknowledged. Reconcile the existing attempt before retrying; execution may have occurred.`,
+  });
+  try {
+    usePeerTaskStore.getState().add(task);
+  } catch (error) {
+    if (error instanceof Error && error.message === "peer_ledger_protected_capacity") {
+      return { ok: false, code: error.message, message: "Protected task history fills the durable ledger. Reconcile outstanding work before accepting another task." };
+    }
+    throw error;
+  }
   retainPeerTaskArtifactContent(artifacts);
-  usePeerTaskStore.getState().add(task);
-  useChatStore.getState().recordPeerTaskStart(source.id);
+  try {
+    await flushPeerTasks();
+  } catch {
+    return persistenceFailure();
+  }
+  const admittedSource = useChatStore.getState().sessions.find((session) => session.id === source.id);
+  if (sourceRun && admittedSource && !isObservedRun(source.id) && sourceRunIdentity(admittedSource) === capturedSourceRun)
+    useChatStore.getState().recordPeerTaskStart(source.id);
 
   const current = usePeerTaskStore
     .getState()
@@ -238,10 +291,15 @@ export async function requestPeerTask(
     if (request.awaitCompletion !== false) await dispatch;
     else void dispatch;
   }
+  try {
+    await flushPeerTasks();
+  } catch {
+    return persistenceFailure();
+  }
   const resultTask = usePeerTaskStore
     .getState()
     .tasks.find((item) => item.id === task.id);
-  return { ok: true, task: resultTask ?? task };
+  return resultTask ? { ok: true, task: resultTask } : persistenceFailure();
 }
 
 export async function dispatchPeerTask(taskId: string): Promise<void> {
@@ -286,6 +344,10 @@ export async function dispatchPeerTask(taskId: string): Promise<void> {
     peerStore.fail(taskId, { code: "peer_retry_identity_changed", message: "The captured retry Agent/model changed before dispatch. No task was replayed." });
     return;
   }
+  if (target.profile?.agentId !== task.targetAgentId || target.profile?.modelId !== task.targetModelId) {
+    peerStore.fail(taskId, { code: "peer_target_identity_changed", message: "The selected target Agent/model changed before dispatch.", }, true);
+    return;
+  }
   if (target.run?.state === "running") return;
   if (
     !target.profile?.workspaceId ||
@@ -300,12 +362,31 @@ export async function dispatchPeerTask(taskId: string): Promise<void> {
   }
   const claimed = usePeerTaskStore.getState().claim(taskId);
   if (!claimed) return;
+  const claimCurrent = () => {
+    const state = usePeerTaskStore.getState();
+    if (!state.recoveryReady) throw new Error("Peer task persistence requires recovery.");
+    const current = state.tasks.find(item => item.id === claimed.id);
+    return current?.status === "running" && current.startedAt === claimed.startedAt;
+  };
   let worktreeCreated = false;
   let captureStarted = false;
   let unresolvedSetup = false;
   let possibleEffect = false;
+  let admittedTarget: SessionRun | undefined;
+  const targetCurrent = () => {
+    const current = useChatStore.getState().sessions.find(session => session.id === claimed.targetSessionId)?.run;
+    if (!admittedTarget || !current || !sameExecution(current, admittedTarget) ||
+      current.peerTaskId !== claimed.id || current.agentId !== admittedTarget.agentId ||
+      current.modelId !== admittedTarget.modelId || current.workspaceId !== admittedTarget.workspaceId ||
+      current.workspaceRoot !== admittedTarget.workspaceRoot ||
+      (current.state !== "running" && current.state !== "completed") ||
+      isObservedRun(claimed.targetSessionId))
+      throw new Error("The delegated target execution changed; its result cannot be attributed to this task.");
+    return current;
+  };
   try {
     await flushPeerTasks();
+    if (!claimCurrent()) return;
     let checkout: { checkoutId: string; checkoutRoot: string } | undefined;
     if (claimed.executionMode === "isolated-worktree") {
       if (!claimed.workspaceId.startsWith("local:")) {
@@ -317,6 +398,7 @@ export async function dispatchPeerTask(taskId: string): Promise<void> {
         claimed.workspaceRoot,
         claimed.workspaceEnvironment,
       );
+      if (!claimCurrent()) return;
       if (!repo) {
         throw new Error(
           "This workspace is not a Git repository. Use serialized shared-workspace edits instead.",
@@ -336,15 +418,19 @@ export async function dispatchPeerTask(taskId: string): Promise<void> {
       if (!setupLease.ok) throw new Error(setupLease.message);
       const worktree = await (async () => {
         try {
+          if (!claimCurrent()) return;
           const status = await native.gitStatus(repo.repoRoot);
           if (status.truncated || status.changedFiles.length)
             throw new Error("workspace has uncommitted changes; commit or stash in Source Control");
+          await flushPeerTasks();
+          if (!claimCurrent()) return;
           unresolvedSetup = true;
           return await native.gitAgentWorktreeCreate(repo.repoRoot, claimed.id);
         } finally {
           releaseWorkspaceWriteLeasesForSession(setupLeaseId);
         }
       })();
+      if (!worktree) return;
       worktreeCreated = true;
       usePeerTaskStore.getState().setWorktree(claimed.id, worktree);
       checkout = {
@@ -352,10 +438,8 @@ export async function dispatchPeerTask(taskId: string): Promise<void> {
         checkoutRoot: worktree.checkoutRoot,
       };
     }
-    const beforeRun = usePeerTaskStore
-      .getState()
-      .tasks.find((item) => item.id === claimed.id);
-    if (beforeRun?.status === "cancelled") return;
+    await flushPeerTasks();
+    if (!claimCurrent()) return;
     const dependencyAggregate = buildPeerTaskDependencyAggregate(
       claimed,
       usePeerTaskStore.getState().tasks,
@@ -398,8 +482,10 @@ export async function dispatchPeerTask(taskId: string): Promise<void> {
               : item,
           ),
         );
-      await prepared.validate();
     }
+    await flushPeerTasks();
+    if (prepared) await prepared.validate();
+    if (!claimCurrent()) return;
     const priorMessageIds = new Set(
       prepared?.previousMessageIds ?? (getChat(claimed.targetSessionId)?.messages ?? []).map(
         (message) => message.id,
@@ -429,22 +515,27 @@ export async function dispatchPeerTask(taskId: string): Promise<void> {
         mutationMode: claimed.executionMode,
         workspaceEnvironment: claimed.workspaceEnvironment,
         ...checkout,
+        onPeerAdmission: async (run) => {
+          if (!claimCurrent()) throw new Error("The delegated task is no longer active.");
+          const execution = transcriptExecution(run);
+          if (!execution) throw new Error("Missing canonical delegated execution.");
+          admittedTarget = run;
+          targetCurrent();
+          await usePeerTaskStore.getState().updateCommunication(tasks =>
+            tasks.map(item => item.id === claimed.id ? { ...item, targetExecution: execution } : item));
+          if (!claimCurrent()) throw new Error("The delegated task is no longer active.");
+          targetCurrent();
+        },
       },
     );
     for (;;) {
       if (!usePeerTaskStore.getState().recoveryReady)
         throw new Error("Peer task persistence requires recovery.");
-      const generation = useChatStore
-        .getState()
-        .sessions.find((session) => session.id === claimed.targetSessionId)
-        ?.run?.startedAt;
+      const generation = targetCurrent().startedAt;
       const clarification = await awaitPeerClarification(claimed.id);
       if (!clarification) break;
-      if (
-        usePeerTaskStore.getState().tasks.find((item) => item.id === claimed.id)
-          ?.status !== "running"
-      )
-        return;
+      if (!claimCurrent()) return;
+      targetCurrent();
       await sendPeerCommunicationToSession(
         claimed.targetSessionId,
         clarification,
@@ -462,16 +553,14 @@ export async function dispatchPeerTask(taskId: string): Promise<void> {
       .tasks.find((item) => item.id === claimed.id);
     if (afterRun?.status !== "running") return;
     await validatePeerReview(afterRun);
-    const currentTarget = useChatStore
-      .getState()
-      .sessions.find((session) => session.id === claimed.targetSessionId);
-    if (currentTarget?.run?.budget && currentTarget.run.budget.phase !== "complete")
+    const currentTarget = targetCurrent();
+    if (currentTarget.budget?.phase !== "complete")
       throw new Error("The task stopped with unfinished required work or an exhausted continuation budget. Review its plan and effects in the task chat before continuing.");
-    const summary = latestVisibleAssistantText(
-      (getChat(claimed.targetSessionId)?.messages ?? []).filter(
-        (message) => !priorMessageIds.has(message.id),
-      ),
-    );
+    const messages = getChat(claimed.targetSessionId)?.messages;
+    const handoffIndex = messages?.findIndex(message => message.id === `peer-handoff:${claimed.id}` && message.role === "user") ?? -1;
+    if (!messages || handoffIndex < 0) throw new Error("The delegated instruction is missing from its original transcript.");
+    const response = latestVisibleAssistantText(messages.slice(handoffIndex + 1).filter(
+      message => !priorMessageIds.has(message.id)));
     let returnedArtifacts: PeerTaskArtifact[] = [];
     if (claimed.executionMode === "isolated-worktree") {
       const worktree = usePeerTaskStore
@@ -510,8 +599,8 @@ export async function dispatchPeerTask(taskId: string): Promise<void> {
           {
             sourceSessionId: claimed.targetSessionId,
             sourceTaskId: claimed.id,
-            sourceAgentId: currentTarget?.run?.agentId ?? claimed.targetAgentId,
-            sourceModelId: currentTarget?.run?.modelId ?? claimed.targetModelId,
+            sourceAgentId: currentTarget.agentId ?? claimed.targetAgentId,
+            sourceModelId: currentTarget.modelId ?? claimed.targetModelId,
             workspaceId: claimed.workspaceId,
             workspaceRoot: claimed.workspaceRoot,
           },
@@ -519,14 +608,24 @@ export async function dispatchPeerTask(taskId: string): Promise<void> {
         retainPeerTaskArtifactContent(returnedArtifacts);
       }
     }
-    usePeerTaskStore.getState().complete(claimed.id, {
-      summary: summary || "The peer run completed without a text response.",
+    if (!claimCurrent()) return;
+    targetCurrent();
+    await persistCompactionSource(claimed.targetSessionId, messages);
+    if (!claimCurrent()) return;
+    targetCurrent();
+    await awaitSessionWrites(claimed.targetSessionId);
+    if (!claimCurrent()) return;
+    targetCurrent();
+    await usePeerTaskStore.getState().complete(claimed.id, {
+      summary: response?.text || "The peer run completed without a text response.",
+      responseMessageId: response?.id ?? null,
       targetSessionId: claimed.targetSessionId,
-      targetAgentId: currentTarget?.run?.agentId ?? claimed.targetAgentId,
-      targetModelId: currentTarget?.run?.modelId ?? claimed.targetModelId,
+      targetAgentId: currentTarget.agentId ?? claimed.targetAgentId,
+      targetModelId: currentTarget.modelId ?? claimed.targetModelId,
       completedAt: Date.now(),
       artifacts: returnedArtifacts,
     });
+    await flushPeerTasks();
   } catch (error) {
     const cancelled =
       usePeerTaskStore.getState().tasks.find((item) => item.id === claimed.id)
@@ -551,7 +650,7 @@ export async function dispatchPeerTask(taskId: string): Promise<void> {
         // metadata when cleanup itself fails.
       }
     }
-    if (cancelled) return;
+    if (cancelled || !usePeerTaskStore.getState().recoveryReady) return;
     const normalized = normalizeAiError(error, { disposition: "terminal" });
     usePeerTaskStore.getState().fail(
       claimed.id,
@@ -560,7 +659,9 @@ export async function dispatchPeerTask(taskId: string): Promise<void> {
       possibleEffect || unresolvedSetup ? undefined : true,
     );
   } finally {
-    if (peerWaitingSessions.delete(claimed.targetSessionId)) {
+    const run = useChatStore.getState().sessions.find(session => session.id === claimed.targetSessionId)?.run;
+    if (admittedTarget && sameExecution(run, admittedTarget) && run?.peerTaskId === claimed.id &&
+        peerWaitingSessions.delete(claimed.targetSessionId)) {
       useChatStore.getState().finishRun(claimed.targetSessionId, "failed");
     }
   }
@@ -598,7 +699,15 @@ export async function cancelPeerTask(
     peerStore.tasks,
   );
   if (!plan.ok) return plan;
+  const persistenceFailure = (cancelledTaskIds: string[]): CancelPeerTaskResult => ({
+    ok: false,
+    code: "peer_cancellation_persistence_failed",
+    message: "Cancellation could not be durably acknowledged. Review saved task state before resuming; previously started effects may remain.",
+    cancelledTaskIds,
+  });
   if (plan.alreadyTerminal) {
+    try { await flushPeerTasks(); }
+    catch { return persistenceFailure([]); }
     return {
       ok: true,
       cancelledTaskIds: [],
@@ -620,7 +729,8 @@ export async function cancelPeerTask(
       .sessions.find((session) => session.id === task.targetSessionId)?.run;
     if (
       targetRun?.state !== "running" ||
-      targetRun.peerTaskId !== transition.taskId
+      targetRun.peerTaskId !== transition.taskId ||
+      (task.targetExecution && !sameExecution(targetRun, task.targetExecution))
     ) {
       continue;
     }
@@ -635,10 +745,12 @@ export async function cancelPeerTask(
       };
     }
   }
+  try { await flushPeerTasks(); }
+  catch { return persistenceFailure(transitions.map(item => item.taskId)); }
   return {
     ok: true,
     cancelledTaskIds: transitions.map((item) => item.taskId),
-    cancelledDescendantCount: Math.max(0, transitions.length - 1),
+    cancelledDescendantCount: transitions.filter(item => item.taskId !== taskId).length,
     alreadyTerminal: transitions.length === 0,
   };
 }
@@ -785,6 +897,16 @@ function validateRequest(
     };
   }
   const tasks = usePeerTaskStore.getState().tasks;
+  const sourceRun = source.run?.state === "running" ? source.run : undefined;
+  const sourceExecution = transcriptExecution(sourceRun);
+  if (sourceExecution && sourceRun?.peerTaskId) {
+    const requestingTask = tasks.find(task => task.id === sourceRun.peerTaskId);
+    if (requestingTask?.status !== "running" || isPeerTaskCompletionPending(requestingTask.id) ||
+      requestingTask.targetSessionId !== source.id ||
+      !sameExecution(sourceExecution, requestingTask.targetExecution)) {
+      return { ok: false, code: "peer_request_stale", message: "The requesting peer execution is no longer admitted." };
+    }
+  }
   const retry = request.retryOfTaskId ? tasks.find((task) => task.id === request.retryOfTaskId) : undefined;
   if (request.retryOfTaskId && (
     !retry || request.followUpTo ||
@@ -942,7 +1064,7 @@ function peerArtifactFailureCode(error: unknown): string {
   return "peer_run_failed";
 }
 
-function latestVisibleAssistantText(messages: readonly UIMessage[]): string {
+function latestVisibleAssistantText(messages: readonly UIMessage[]): { id: string; text: string } | undefined {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index];
     if (message?.role !== "assistant") continue;
@@ -953,7 +1075,7 @@ function latestVisibleAssistantText(messages: readonly UIMessage[]): string {
       .map((part) => part.text)
       .join("\n")
       .trim();
-    if (text) return text.slice(0, 40_000);
+    if (text) return { id: message.id, text: text.slice(0, 40_000).replace(/[\uD800-\uDBFF]$/, "") };
   }
-  return "";
+  return undefined;
 }

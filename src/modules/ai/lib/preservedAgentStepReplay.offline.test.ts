@@ -62,7 +62,15 @@ describe.skipIf(!fs.existsSync(archive))("archived 58-step Agent native-like rep
     const legacy = await conversationCompactionUnits(source, source, "chat-a");
     const finer = await conversationCompactionUnits(source, source, "chat-a", false, true);
     expect(groupCompactionUnits(legacy)).toHaveLength(2);
-    expect(groupCompactionUnits(finer).filter(g => !g.protected)).toHaveLength(50);
+    const groups = groupCompactionUnits(finer);
+    expect(groups.filter(g => !g.protected)).toHaveLength(44);
+    // Every archived accepted plan must remain intact, not merely the last.
+    const acceptedPlans = finer.flatMap((unit, index) => unit.messages.some(message =>
+      message.role === "tool" && message.content.some(part => part.type === "tool-result" &&
+        part.toolName === "todo_write" && part.output.type === "json" &&
+        (part.output.value as { ok?: boolean })?.ok === true)) ? [index] : []);
+    expect(acceptedPlans.length).toBeGreaterThan(1);
+    expect(acceptedPlans.every(index => groups.some(group => group.protected && group.start <= index && index < group.end))).toBe(true);
     expect(legacy.flatMap(u => u.messages)).toEqual(finer.flatMap(u => u.messages));
     expect(() => planCompaction({ units: legacy, system, tools, limits })).toThrowError(
       expect.objectContaining({ code: "compaction-protected-budget" }));
@@ -125,7 +133,7 @@ describe.skipIf(!fs.existsSync(archive))("archived 58-step Agent native-like rep
     expect(f.view().revision?.policyVersion).toBe("c1b-extraction-agent-steps-v1");
     expect(JSON.stringify(source)).toBe(beforeHash);
     console.log("ARCHIVED_AGENT_STEP_REPLAY=" + JSON.stringify({
-      originalGroups: 2, proposedGroups: 59, compactableGroups: 50,
+      originalGroups: 2, proposedGroups: groups.length, compactableGroups: groups.filter(g => !g.protected).length,
       afterStep: 42, firstCoverage, firstClaims, firstEvidence,
       firstBudget: resolveContextBudget(limits, measureRequest({ messages: staged, tools })).cost,
       finalBudget: finalBudget.cost, finalFits: finalBudget.fits,

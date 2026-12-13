@@ -22,7 +22,8 @@ import { updateSelfHostedProfiles, setAgentPermissionProfiles } from "@/modules/
 import { useChatStore, chats } from "@/modules/ai/store/chatStore";
 import { useAgentsStore } from "@/modules/ai/store/agentsStore";
 import { prepareSessionChat, sendMessageToSession } from "@/modules/ai/store/chatRuntime";
-import { createConversationProfile, saveSessionsList, type SessionMeta } from "@/modules/ai/lib/sessions";
+import { createConversationProfile, type SessionMeta } from "@/modules/ai/lib/sessions";
+import { saveSessionFixture as saveSessionsList } from "@/test/sessionFixture";
 import { native } from "@/modules/ai/lib/native";
 
 type Config = { mode: string; runId: string; workspace: string; server: string; model: string; digest: string; report: string };
@@ -396,6 +397,7 @@ try {
   try {
     const response = await fetch(cfg.report, { method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify(result), signal: AbortSignal.timeout(15_000) });
+    // biome-ignore lint/correctness/noUnsafeFinally: A rejected report must fail the isolated run even during teardown.
     if (!response.ok) throw new Error("Metadata-only final report rejected");
   } finally { await invoke("coworking_exit"); }
 }

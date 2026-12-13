@@ -5,6 +5,7 @@ import type { NormalizedAiError } from "./errors";
 import type { SessionMeta, SessionRun } from "./sessions";
 import { contextDigest } from "./targetContext";
 import type { WriteCheckpoint } from "./writeCheckpoint";
+import { unresolvedExecution } from "./streamRecovery";
 
 /** A reference to existing durable transcript/results, not a second tool ledger. */
 export type AgentRequestCheckpoint = {
@@ -135,12 +136,7 @@ export async function captureAgentRequestCheckpoint(
     !run.transportModelId
   )
     throw new Error("No current Agent run to checkpoint.");
-  if (
-    !Array.isArray(evidence.records) ||
-    evidence.records.some(
-      (record) => record.runId === run.startedAt || record.runId == null,
-    )
-  )
+  if (unresolvedExecution(evidence.records, run.startedAt))
     throw new Error(
       "Native custom tool effects require reconciliation; nothing was replayed.",
     );

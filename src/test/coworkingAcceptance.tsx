@@ -4,11 +4,11 @@ import { AgentRunBridge } from "@/modules/ai/components/AgentRunBridge";
 import { PeerTaskQueueBridge } from "@/modules/ai/components/PeerTaskQueueBridge";
 import {
   createConversationProfile,
-  saveSessionsList,
   awaitSessionWrites,
   loadMessages,
   saveMessages,
 } from "@/modules/ai/lib/sessions";
+import { saveSessionFixture as saveSessionsList } from "@/test/sessionFixture";
 import {
   addSelfHostedEndpoint,
   createSelfHostedEndpoint,
@@ -308,7 +308,9 @@ async function main(config: Configuration) {
     },
   ];
   await saveMessages("Architect", privateSource);
-  seedMessages.set("Architect", privateSource);
+  const hydratedParent = await loadMessages("Architect", true);
+  if (!hydratedParent) throw new Error("Missing persisted parent transcript");
+  seedMessages.set("Architect", hydratedParent);
   useChatStore.setState({
     sessions,
     sessionsHydrated: true,

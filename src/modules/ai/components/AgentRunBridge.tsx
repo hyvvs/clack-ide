@@ -6,6 +6,7 @@ import { checkReadable } from "../lib/security";
 import { resolvePath } from "../tools/tools";
 import {
   flushPersist,
+  isObservedRun,
   useChatStore,
   type AgentRunStatus,
   type PendingToolApproval,
@@ -43,7 +44,7 @@ export function AgentRunBridge(props: AgentRunBridgeProps) {
   const activeSessionId = useChatStore((s) => s.activeSessionId);
   const sessions = useChatStore((s) => s.sessions);
   const sessionIds = useMemo(
-    () => agentRunBridgeSessionIds(sessions, activeSessionId),
+    () => agentRunBridgeSessionIds(sessions, activeSessionId).filter((id) => !isObservedRun(id)),
     [activeSessionId, sessions],
   );
   return (
@@ -124,7 +125,6 @@ function Bridge({ sessionId, openAiDiffTab, closeAiDiffTab }: BridgeProps) {
   const showApprovalAttention = useChatStore((s) => s.showApprovalAttention);
   const persistMessages = useChatStore((s) => s.persistMessages);
   const setApprovalResponder = useChatStore((s) => s.setApprovalResponder);
-  const beginRun = useChatStore((s) => s.beginRun);
   const finishRun = useChatStore((s) => s.finishRun);
   const setPendingApprovals = useChatStore((s) => s.setPendingApprovals);
   const budgetPhase = useChatStore(
@@ -227,21 +227,14 @@ function Bridge({ sessionId, openAiDiffTab, closeAiDiffTab }: BridgeProps) {
       status === "streaming" ||
       Boolean(providerRetry && terminalState === "running") ||
       budgetKeepsRunActive;
-    if (active) {
-      const session = useChatStore
-        .getState()
-        .sessions.find((item) => item.id === sessionId);
-      if (!session?.run) {
-        beginRun(sessionId, session?.run?.commandName);
-      }
-    } else {
+    // Observing an SDK status is not authority to admit a new mission.
+    if (!active) {
       if (!peerWaitingSessions.has(sessionId)) finishRun(sessionId, "completed");
     }
   }, [
     status,
     approvalsPending,
     patch,
-    beginRun,
     finishRun,
     sessionId,
     budgetPhase,

@@ -4,6 +4,7 @@ use crate::modules::{
     fs::to_canon,
     workspace::{resolve_path, WorkspaceEnv, WorkspaceRegistry},
 };
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -220,7 +221,7 @@ pub(crate) fn changed(app: &tauri::AppHandle, paths: &[String]) {
     }
 }
 
-fn safe_path(path: &str) -> bool {
+pub(in crate::modules::conversation_memory) fn safe_path(path: &str) -> bool {
     !path.is_empty()
         && path.len() <= 1024
         && !path.starts_with(['/', '\\'])
@@ -440,6 +441,136 @@ fn same_checkout(baseline: &str, current: &str) -> bool {
         return false;
     };
     old_root == new_root && old_branch == new_branch && !old_branch.is_empty()
+}
+
+/// Observe only the explicitly requested artifact in the captured direct
+/// workspace. Reuse the bounded double-read and sensitive-path policy.
+/// An ended isolated checkout must never silently resolve to its base root.
+pub(in crate::modules::conversation_memory) fn completion_artifact(
+    registry: &WorkspaceRegistry,
+    originals: &Originals,
+    path: &str,
+) -> Result<(String, String)> {
+    completion_artifacts(registry, originals, &BTreeSet::from([path.to_owned()]))?
+        .remove(path)
+        .ok_or_else(|| "completion_artifact_missing".into())
+}
+
+/// One bounded observation batch for the whole deliverable set. Re-read all
+/// sources before returning a proof, rather than combining independent stale
+/// single-file receipts. This is a point-in-time observation, not a filesystem
+/// transaction or a promise that an outside writer cannot change files later.
+pub(in crate::modules::conversation_memory) fn completion_artifacts(
+    registry: &WorkspaceRegistry,
+    originals: &Originals,
+    paths: &BTreeSet<String>,
+) -> Result<BTreeMap<String, (String, String)>> {
+    if paths.is_empty()
+        || paths.len() > MAX_DEPENDENCIES
+        || paths.iter().any(|path| !safe_path(path))
+    {
+        return Err("completion_artifact_set_invalid".into());
+    }
+    let (access, root) = direct_completion_access(registry, originals)?;
+    let mut batch = Batch::new(registry, &root)?;
+    if batch.root != root {
+        return Err("completion_workspace_mismatch".into());
+    }
+    let mut observations = BTreeMap::new();
+    for path in paths {
+        let observed = batch.read(&DependencyInput {
+            path: path.clone(),
+            environment: false,
+        })?;
+        observations.insert(path.clone(), observed);
+    }
+    for (path, observed) in &observations {
+        let fresh = batch.read_uncached(&DependencyInput {
+            path: path.clone(),
+            environment: false,
+        })?;
+        if fresh.dependency.content_hash != observed.dependency.content_hash
+            || fresh.dependency.canonical != observed.dependency.canonical
+        {
+            return Err("completion_artifact_changed".into());
+        }
+    }
+    if direct_completion_access(registry, originals)? != (access, root)
+        || !registry.is_authorized(&batch.root)
+    {
+        return Err("completion_workspace_changed".into());
+    }
+    let mut proof = BTreeMap::new();
+    for (path, observed) in observations {
+        let current = fs::canonicalize(batch.root.join(path.replace('\\', "/")))
+            .map_err(|_| "completion_artifact_changed")?;
+        if !current.starts_with(&batch.root)
+            || to_canon(&current) != observed.dependency.canonical
+            || !registry.is_authorized(&current)
+        {
+            return Err("completion_workspace_changed".into());
+        }
+        proof.insert(
+            path,
+            (
+                observed.dependency.content_hash,
+                digest(observed.dependency.canonical.as_bytes()),
+            ),
+        );
+    }
+    Ok(proof)
+}
+
+fn direct_completion_access(
+    registry: &WorkspaceRegistry,
+    originals: &Originals,
+) -> Result<(Access, PathBuf)> {
+    let profile = &originals.meta["profile"];
+    let run = &originals.meta["run"];
+    let workspace_id = profile["workspaceId"]
+        .as_str()
+        .filter(|id| id.starts_with("local:"))
+        .ok_or("completion_workspace_unbound")?;
+    let root = profile["workspaceRoot"]
+        .as_str()
+        .ok_or("completion_workspace_unbound")?;
+    if run["workspaceId"].as_str() != Some(workspace_id)
+        || run["workspaceRoot"].as_str() != Some(root)
+        || !run["peerTaskId"].is_null()
+        || (!run["checkoutRoot"].is_null() && run["checkoutRoot"].as_str() != Some(root))
+        || (!run["checkoutId"].is_null() && run["checkoutId"].as_str() != Some(workspace_id))
+    {
+        return Err("completion_workspace_mismatch".into());
+    }
+    let access = bind(registry, originals)?;
+    let canonical = fs::canonicalize(root).map_err(|_| "completion_workspace_mismatch")?;
+    if access.scope.checkout != access.scope.workspace
+        || identity("local", &to_canon(&canonical)) != access.scope.workspace
+        || !registry.is_authorized(&canonical)
+    {
+        return Err("completion_workspace_mismatch".into());
+    }
+    Ok((access, canonical))
+}
+
+pub(in crate::modules::conversation_memory) fn completion_source_revision(
+    registry: &WorkspaceRegistry,
+    originals: &Originals,
+) -> Option<String> {
+    let (access, root) = direct_completion_access(registry, originals).ok()?;
+    let revision = crate::modules::conversation_memory::custom_tools::execution::native_build::source_revision(registry, &root)?;
+    (direct_completion_access(registry, originals).ok()? == (access, root)).then_some(revision)
+}
+
+/// Reuse the same direct-workspace authorization for historical native effect
+/// identity, without treating a current matching artifact as effect evidence.
+pub(in crate::modules::conversation_memory) fn completion_root(
+    registry: &WorkspaceRegistry,
+    originals: &Originals,
+) -> Option<PathBuf> {
+    direct_completion_access(registry, originals)
+        .ok()
+        .map(|(_, root)| root)
 }
 
 pub(in crate::modules::conversation_memory) fn checkpoint_observation(

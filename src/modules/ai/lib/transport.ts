@@ -241,12 +241,6 @@ export function createContextAwareTransport(deps: Deps) {
       claimedAgentRequestRecoveryRunId = scope.runId;
     }
     if (fallbackCapture?.runId !== scope?.runId) fallbackCapture = undefined;
-    if (!scope || watchdogOwner?.runId !== scope.runId)
-      watchdogOwner = {
-        runId: scope?.runId ?? crypto.randomUUID(),
-        detector: createOutputWatchdog(watchdogInstruction(options.messages)),
-      };
-    const watchdog = watchdogOwner.detector;
     if (recovery && (!captured || captured.runId !== scope?.runId))
       throw new Error(
         "Captured request settings are unavailable after restart. Send a new instruction; the partial answer remains preserved.",
@@ -258,6 +252,13 @@ export function createContextAwareTransport(deps: Deps) {
     if ((!batch.isLogicalContinuation && !agentRequestFailureRecovery) || preparedHosted?.runId !== scope?.runId)
       preparedHosted = undefined;
     const compaction = await deps.prepareCompactionContext?.(options.messages);
+    const sourceMessages = compaction?.originals ?? options.messages;
+    if (!scope || watchdogOwner?.runId !== scope.runId)
+      watchdogOwner = {
+        runId: scope?.runId ?? crypto.randomUUID(),
+        detector: createOutputWatchdog(watchdogInstruction(sourceMessages)),
+      };
+    const watchdog = watchdogOwner.detector;
     const live = deps.getLive();
     const projectMemory = await readProjectMemory(
       live.workspaceRoot,
@@ -434,7 +435,7 @@ export function createContextAwareTransport(deps: Deps) {
         "Model unavailable or not a chat model. Choose a chat model in Models & Providers.",
       );
     const messagesWithAttachments = await materializeAttachmentMessages(
-      options.messages,
+      sourceMessages,
       capabilities,
     );
     if (!recovery && scope) captured = { runId: scope.runId, configuration };
@@ -445,7 +446,7 @@ export function createContextAwareTransport(deps: Deps) {
       answerMetadataStream(async (onAnswerState) => {
         const attemptMessages = attempt
           ? await materializeAttachmentMessages(
-              options.messages,
+              sourceMessages,
               attempt.capabilities,
             )
           : messagesWithAttachments;
@@ -547,7 +548,7 @@ export function createContextAwareTransport(deps: Deps) {
           preventCompletedToolReplay: (deps.getAgentRequestRecoveryCount?.() ?? 0) > 0,
         });
         return result.toUIMessageStream({
-          originalMessages: options.messages,
+          originalMessages: sourceMessages,
           onError: (error) => {
             if (!attempt && deps.prepareFallback) {
               primaryError = error;
@@ -573,7 +574,7 @@ export function createContextAwareTransport(deps: Deps) {
         // Exact managed deployments must never silently reroute to a second
         // provider/host when their native process or artifact disappears.
         !isManagedLocalSelectionId(configuration.modelId) &&
-        safeFallbackHistory(options.messages),
+        safeFallbackHistory(sourceMessages),
       signal: options.abortSignal,
       formatError: (error) =>
         deps.onError?.(error) ?? "The AI run failed for an unexpected reason.",
@@ -581,7 +582,7 @@ export function createContextAwareTransport(deps: Deps) {
         if (primaryBody || scope?.isCurrent() === false) return null;
         const attempt = await deps.prepareFallback?.({
           primary: configuration,
-          originals: options.messages,
+          originals: sourceMessages,
           requirements,
           error,
           signal: options.abortSignal,

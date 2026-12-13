@@ -6,6 +6,7 @@ import {
 } from "@/modules/ai/store/chatStore";
 import {
   flushPeerTasks,
+  isPeerTaskCompletionPending,
   usePeerTaskStore,
 } from "@/modules/ai/store/peerTaskStore";
 import { sendPeerCommunicationToSession } from "@/modules/ai/store/chatRuntime";
@@ -113,7 +114,7 @@ export async function sendPeerCommunication(
     .sessions.find((item) => item.id === sessionId);
   const task = state.tasks.find((item) => item.id === input.taskId);
   if (
-    !task ||
+    !task || isPeerTaskCompletionPending(task.id) ||
     !state.recoveryReady ||
     session?.run?.state !== "running" ||
     session.run.startedAt !== startedAt ||
@@ -148,7 +149,7 @@ export async function sendPeerCommunication(
     if (
       run?.state !== "running" ||
       run.startedAt !== startedAt ||
-      !current ||
+      !current || isPeerTaskCompletionPending(current.id) ||
       !permitsPeerEvent(current, input.kind)
     )
       throw new Error("peer_communication_stale_run");
@@ -192,7 +193,8 @@ async function validateDelivery(event: PeerCommunicationEvent) {
     .getState()
     .tasks.find((item) => item.id === event.taskId);
   if (
-    !task ||
+    !task || isPeerTaskCompletionPending(task.id) ||
+    (event.recipientTaskId && isPeerTaskCompletionPending(event.recipientTaskId)) ||
     !permitsPeerEvent(task, event.kind) ||
     Date.now() >= event.deadline
   )
@@ -228,6 +230,7 @@ export async function blockPeerCommunication(
   taskId: string,
   message: string,
 ): Promise<void> {
+  if (isPeerTaskCompletionPending(taskId)) return;
   await usePeerTaskStore.getState().updateCommunication((tasks) =>
     tasks.map((task) =>
       task.id === taskId && activePeerTask(task)
@@ -259,7 +262,8 @@ export async function pumpPeerCommunication(): Promise<void> {
 async function dispatchQueuedCommunication(): Promise<void> {
   const store = usePeerTaskStore.getState();
   if (!PEER_COMMUNICATION_ENABLED || !store.recoveryReady) return;
-  const reconciled = reconcilePeerCommunication(store.tasks);
+  const reconciled = reconcilePeerCommunication(store.tasks).map((task, index) =>
+    isPeerTaskCompletionPending(task.id) ? store.tasks[index] : task);
   if (reconciled.some((task, index) => task !== store.tasks[index]))
     await store.updateCommunication(() => reconciled);
   for (const task of usePeerTaskStore.getState().tasks) {
@@ -267,7 +271,7 @@ async function dispatchQueuedCommunication(): Promise<void> {
     if (
       question?.state !== "queued" ||
       delivering.has(question.recipient.sessionId) ||
-      !activePeerTask(task) ||
+      !activePeerTask(task) || isPeerTaskCompletionPending(task.id) ||
       sessionInference(task.targetSessionId)
     )
       continue;
@@ -408,7 +412,7 @@ async function dispatchQueuedCommunication(): Promise<void> {
         }),
       );
     } catch (error) {
-      if (usePeerTaskStore.getState().recoveryReady)
+      if (usePeerTaskStore.getState().recoveryReady && !isPeerTaskCompletionPending(task.id))
         await blockPeerCommunication(task.id, String(error));
     } finally {
       delivering.delete(recipientId);

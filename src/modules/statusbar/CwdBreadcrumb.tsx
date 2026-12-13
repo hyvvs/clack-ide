@@ -64,67 +64,17 @@ export function CwdBreadcrumb({
   onOpenWorkspace,
   onReturnToWorkspaceRoot,
 }: Props) {
-  // File mode: dir segments navigate; filename is the terminal leaf.
-  if (filePath) {
-    const dir = dirname(filePath);
-    const name = basename(filePath);
-    const segments = segmentsFromCwd(dir, home);
-    const first = segments[0];
-    const middle = segments.slice(1);
-    return (
-      <Breadcrumb>
-        <BreadcrumbList className="gap-1 text-xs sm:gap-1.5">
-          {first ? (
-            <BreadcrumbSegment
-              label={first.label}
-              isHome={first.isHome}
-              path={first.fullPath}
-              onCd={onCd}
-              workspaceRoot={workspaceRoot}
-              onOpenWorkspace={onOpenWorkspace}
-              onReturnToWorkspaceRoot={onReturnToWorkspaceRoot}
-            />
-          ) : null}
-          {middle.length > 0 ? (
-            <CollapsedSegments
-              segments={middle}
-              onCd={onCd}
-              workspaceRoot={workspaceRoot}
-              onOpenWorkspace={onOpenWorkspace}
-              onReturnToWorkspaceRoot={onReturnToWorkspaceRoot}
-            />
-          ) : null}
-          {middle.map((s) => (
-            <span key={s.fullPath} className="contents max-md:hidden">
-              <BreadcrumbSegment
-                label={s.label}
-                isHome={s.isHome}
-                path={s.fullPath}
-                onCd={onCd}
-                workspaceRoot={workspaceRoot}
-                onOpenWorkspace={onOpenWorkspace}
-                onReturnToWorkspaceRoot={onReturnToWorkspaceRoot}
-              />
-            </span>
-          ))}
-          <BreadcrumbItem>
-            <BreadcrumbPage className="text-foreground">{name}</BreadcrumbPage>
-          </BreadcrumbItem>
-        </BreadcrumbList>
-      </Breadcrumb>
-    );
-  }
-
-  if (!cwd) {
+  if (!filePath && !cwd) {
     return (
       <span className="text-xs text-muted-foreground/70">no directory</span>
     );
   }
 
-  const segments = segmentsFromCwd(cwd, home);
+  // Both modes have the same navigable parent segments. Only the terminal
+  // leaf differs: a file name is read-only, whereas a cwd has a folder menu.
+  const segments = segmentsFromCwd(filePath ? dirname(filePath) : (cwd ?? ""), home);
   const current = segments[segments.length - 1];
-  const parents = segments.slice(0, -1);
-
+  const parents = filePath ? segments : segments.slice(0, -1);
   const firstParent = parents[0];
   const middleParents = parents.slice(1);
   return (
@@ -164,14 +114,20 @@ export function CwdBreadcrumb({
           </span>
         ))}
         <BreadcrumbItem>
-          <CurrentSegmentDropdown
-            label={current.label}
-            path={current.fullPath}
-            onCd={onCd}
-            workspaceRoot={workspaceRoot}
-            onOpenWorkspace={onOpenWorkspace}
-            onReturnToWorkspaceRoot={onReturnToWorkspaceRoot}
-          />
+          {filePath ? (
+            <BreadcrumbPage className="text-foreground">
+              {basename(filePath)}
+            </BreadcrumbPage>
+          ) : (
+            <CurrentSegmentDropdown
+              label={current.label}
+              path={current.fullPath}
+              onCd={onCd}
+              workspaceRoot={workspaceRoot}
+              onOpenWorkspace={onOpenWorkspace}
+              onReturnToWorkspaceRoot={onReturnToWorkspaceRoot}
+            />
+          )}
         </BreadcrumbItem>
       </BreadcrumbList>
     </Breadcrumb>

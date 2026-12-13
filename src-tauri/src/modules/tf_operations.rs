@@ -3,6 +3,11 @@
 //! capabilities are short-lived and require an OS-owned approval dialog.
 //! Windows Job ownership is process lifetime control, NOT a filesystem sandbox.
 
+#[cfg(windows)]
+use crate::modules::conversation_memory::custom_tools::execution::native_build;
+use crate::modules::conversation_memory::custom_tools::execution::native_build::BuildScope;
+#[cfg(windows)]
+use crate::modules::conversation_memory::custom_tools::execution::native_file;
 use crate::modules::workspace::WorkspaceRegistry;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -66,6 +71,7 @@ impl TfOperation {
                 | Self::BuildCargoBuild
         )
     }
+    #[cfg(windows)]
     fn is_repo(self) -> bool {
         matches!(
             self,
@@ -84,6 +90,7 @@ impl TfOperation {
                 | Self::RepoSwitchBranch
         )
     }
+    #[cfg(windows)]
     fn is_build(self) -> bool {
         matches!(
             self,
@@ -151,9 +158,16 @@ pub struct TfOperationReceipt {
     pub terminal: &'static str,
     pub effect_state: &'static str,
     pub before_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub intended_sha256: Option<String>,
     pub after_sha256: Option<String>,
     pub before_exists: Option<bool>,
     pub after_exists: Option<bool>,
+    /// For moves the source and destination have distinct postconditions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_after_exists: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destination_before_exists: Option<bool>,
     /// Exact byte count from a verified file create/replace/patch/delete/move.
     /// Null for directory effects, conflicts, uncertain effects and processes.
     pub bytes_affected: Option<u64>,
@@ -193,7 +207,59 @@ pub struct TfOperationReceipt {
     pub isolation: &'static str,
 }
 
+/// A private native browser evidence result. The PNG bytes never appear in
+/// this receipt; only its independent TF2-verified workspace file identity.
+#[cfg(all(windows, feature = "tf-browser-native-runtime"))]
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Tf4ScreenshotEvidence {
+    pub format: &'static str,
+    pub width: u32,
+    pub height: u32,
+    pub captured_at_ms: u64,
+    pub page_id: String,
+    pub page_generation: u64,
+    pub snapshot_id: String,
+    pub url_sha256: String,
+    pub content_sha256: String,
+    pub bytes_verified: usize,
+    pub workspace_relative_file: String,
+    pub effect_state: &'static str,
+    pub retry: &'static str,
+}
+
+/// Private bounded original-file payload read by TF2, never by renderer or
+/// the model. Only this owning process may move the bytes into one TF3 POST.
+#[cfg(all(windows, feature = "tf-browser-native-runtime"))]
+pub(crate) struct Tf4NativeUploadBytes {
+    pub bytes: Vec<u8>,
+    pub sha256: String,
+    pub relative_path: String,
+}
+
+#[cfg(all(windows, feature = "tf-browser-native-runtime"))]
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Tf4DownloadEvidence {
+    pub method: &'static str,
+    pub source_url_sha256: String,
+    pub response_sha256: String,
+    pub bytes_verified: usize,
+    pub workspace_relative_file: String,
+    pub page_id: String,
+    pub page_generation: u64,
+    pub snapshot_id: String,
+    pub tf3_request_id: String,
+    pub file_effect_state: &'static str,
+    pub retry: &'static str,
+}
+
 #[derive(Clone)]
+// Linux/macOS retain the pending approval type for portable construction and
+// cancellation tests, but never execute the Windows-only native file effect.
+// Keep its complete authority scope intact without treating unread fields in
+// those unsupported builds as a production dead-code regression.
+#[cfg_attr(not(windows), allow(dead_code))]
 struct Pending {
     request_id: String,
     request: TfOperationRequest,
@@ -202,6 +268,10 @@ struct Pending {
     canonical_paths: Vec<PathBuf>,
     expires: Instant,
     approved: bool,
+    #[cfg(windows)]
+    build_capture: Option<native_build::Capture>,
+    #[cfg(windows)]
+    file_capture: Option<native_file::Capture>,
 }
 
 #[derive(Default)]
@@ -791,7 +861,58 @@ mod windows {
         registry: &WorkspaceRegistry,
         state: &TfOperationState,
     ) -> Result<TfOperationPrepared, String> {
+        prepare_inner(req, registry, state, None, None)
+    }
+
+    pub(super) fn prepare_for_app(
+        req: TfOperationRequest,
+        registry: &WorkspaceRegistry,
+        state: &TfOperationState,
+        app: &tauri::AppHandle,
+        build_scope: Option<BuildScope>,
+        file_scope: Option<BuildScope>,
+    ) -> Result<TfOperationPrepared, String> {
+        if req.operation.is_build() != build_scope.is_some() {
+            return Err("Native build execution owner required only for build operations".into());
+        }
+        if native_file::supported(req.operation) != file_scope.is_some() {
+            return Err(
+                "Native file execution owner required only for filesystem mutations".into(),
+            );
+        }
+        prepare_inner(
+            req,
+            registry,
+            state,
+            build_scope.map(|scope| (app, scope)),
+            file_scope.map(|scope| (app, scope)),
+        )
+    }
+
+    fn prepare_inner(
+        req: TfOperationRequest,
+        registry: &WorkspaceRegistry,
+        state: &TfOperationState,
+        build: Option<(&tauri::AppHandle, BuildScope)>,
+        file: Option<(&tauri::AppHandle, BuildScope)>,
+    ) -> Result<TfOperationPrepared, String> {
         let (root, cwd, paths) = validate_request(&req, registry)?;
+        let build_capture = build
+            .map(|(app, scope)| {
+                let request = serde_json::to_vec(&req).map_err(failure)?;
+                native_build::capture(
+                    app,
+                    &scope,
+                    &req.actor,
+                    &root,
+                    req.operation,
+                    &sha(&request),
+                )
+            })
+            .transpose()?;
+        let file_capture = file
+            .map(|(app, scope)| native_file::capture(app, &scope, &req, &root, &cwd, &paths))
+            .transpose()?;
         let token = nonce()?;
         let request_id = nonce()?;
         let mut pending = state
@@ -812,6 +933,8 @@ mod windows {
                 canonical_paths: paths,
                 expires: Instant::now() + TOKEN_TTL,
                 approved: !req.operation.is_write(),
+                build_capture,
+                file_capture,
             },
         );
         Ok(TfOperationPrepared {
@@ -886,6 +1009,18 @@ mod windows {
         }
         if snapshot.request.operation.is_build() {
             summary.push_str("WARNING: Build scripts and tests can execute project code, modify arbitrary filesystem paths or use the network. No sandbox is enforced.\n");
+            let capture = snapshot
+                .build_capture
+                .as_ref()
+                .ok_or("Native build owner required")?;
+            summary.push_str(&capture.approval_summary());
+        }
+        if native_file::supported(snapshot.request.operation) {
+            let capture = snapshot
+                .file_capture
+                .as_ref()
+                .ok_or("Native file owner required")?;
+            summary.push_str(&capture.approval_summary());
         }
         summary.push_str(
             "\nFilesystem/network sandbox: UNSUPPORTED. Allow this exact single operation once?",
@@ -937,6 +1072,8 @@ mod windows {
             || p.cwd != cwd
             || p.canonical_paths != paths
             || p.request.operation != snapshot.request.operation
+            || p.build_capture != snapshot.build_capture
+            || p.file_capture != snapshot.file_capture
             || p.approved
         {
             return Err("Native approval target changed".into());
@@ -955,9 +1092,12 @@ mod windows {
         before_repo: Option<RepoSnapshot>,
         after_repo: Option<RepoSnapshot>,
         before_sha256: Option<String>,
+        intended_sha256: Option<String>,
         after_sha256: Option<String>,
         before_exists: Option<bool>,
         after_exists: Option<bool>,
+        source_after_exists: Option<bool>,
+        destination_before_exists: Option<bool>,
         bytes_affected: Option<u64>,
         stdout: String,
         stderr: String,
@@ -1023,12 +1163,287 @@ mod windows {
         // Best effort persistence on Windows; NamedTempFile is in destination directory.
         Ok(())
     }
-    fn checked_file_mutation(
+
+    /// Translate only a trusted, already-canonical internal workspace path
+    /// back to DOS spelling for the existing public TF2 lexical scope checker.
+    /// Never accepts arbitrary browser/model verbatim paths or alters TF2's
+    /// public symlink/reparse/traversal rules.
+    #[cfg(feature = "tf-browser-native-runtime")]
+    fn native_tf2_workspace_root(
+        registry: &WorkspaceRegistry,
+        approved: &Path,
+    ) -> Result<PathBuf, String> {
+        let raw = approved.to_string_lossy();
+        let scoped = if let Some(plain) = raw.strip_prefix(r"\\?\") {
+            if plain.as_bytes().get(1) != Some(&b':')
+                || plain.as_bytes().get(2) != Some(&b'\\')
+                || !plain.as_bytes()[0].is_ascii_alphabetic()
+            {
+                return Err("TF2 native canonical workspace must be a local disk".into());
+            }
+            plain.to_owned()
+        } else {
+            raw.into_owned()
+        };
+        let (root, cwd) = scope(registry, &scoped, &scoped)?;
+        if root != approved || cwd != root {
+            return Err("TF2 native workspace root changed".into());
+        }
+        Ok(root)
+    }
+
+    /// Source file bytes are obtained via TF2's existing authoritative
+    /// root/target/reparse/parent leases and read-only handle. The original
+    /// digest is shown at consent, re-read immediately before dispatch, and
+    /// the immutable returned Vec (not a live filesystem path) is sent to TF3.
+    #[cfg(feature = "tf-browser-native-runtime")]
+    pub(crate) fn read_native_browser_upload_file(
+        registry: &WorkspaceRegistry,
+        approved_workspace: &Path,
+        relative_path: &str,
+    ) -> Result<Tf4NativeUploadBytes, String> {
+        if relative_path.is_empty() || relative_path.len() > 256 {
+            return Err("TF2 browser upload exact bounded source path required".into());
+        }
+        let root = native_tf2_workspace_root(registry, approved_workspace)?;
+        let relative = check_lexical(relative_path)?;
+        if relative.is_absolute() {
+            return Err("TF2 browser upload path must be workspace relative".into());
+        }
+        let path = target(relative_path, &root, &root, false, false)?;
+        inspect_components(&path)?;
+        if fs::canonicalize(&path).map_err(failure)? != path {
+            return Err("TF2 browser upload original source path changed".into());
+        }
+        let _lease = lease_write_parents(&root, std::slice::from_ref(&path))?;
+        inspect_components(&path)?;
+        let mut options = OpenOptions::new();
+        options.read(true);
+        // A bound file handle does not share DELETE or WRITE while read,
+        // preventing junction/replace and ordinary concurrent file mutation
+        // during this exact bounded capture.
+        options.share_mode(0x00000001);
+        let mut file = options.open(&path).map_err(failure)?;
+        let metadata = file.metadata().map_err(failure)?;
+        if !metadata.is_file()
+            || metadata.file_attributes() & 0x400 != 0
+            || metadata.len() == 0
+            || metadata.len() > 64 * 1024
+        {
+            return Err("TF2 browser upload source must be regular 1..64KiB".into());
+        }
+        let mut bytes = Vec::new();
+        std::io::Read::by_ref(&mut file)
+            .take(64 * 1024 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(failure)?;
+        if bytes.is_empty() || bytes.len() > 64 * 1024 || bytes.len() as u64 != metadata.len() {
+            return Err("TF2 browser upload original file changed during read".into());
+        }
+        inspect_components(&path)?;
+        if fs::canonicalize(&path).map_err(failure)? != path {
+            return Err("TF2 browser upload source identity changed after read".into());
+        }
+        Ok(Tf4NativeUploadBytes {
+            sha256: sha(&bytes),
+            bytes,
+            relative_path: relative_path.to_owned(),
+        })
+    }
+
+    /// Final download is a real TF2 workspace file effect, distinct from TF3
+    /// HTTP transport. The original TF4 one-use native grant is MOVED here;
+    /// no server-suggested filename or model path is used.
+    #[cfg(feature = "tf-browser-native-runtime")]
+    pub(crate) fn commit_native_browser_download(
+        grant: crate::modules::net::tf_browser::NativeTransferConsent,
+        resource: crate::modules::net::tf_web::TfBrowserResource,
+        registry: &WorkspaceRegistry,
+    ) -> Result<Tf4DownloadEvidence, String> {
+        let receipt = &resource.receipt;
+        if grant.original_source().is_some()
+            || receipt.terminal != "completed"
+            || receipt.actual_method != "GET"
+            || receipt.operation
+                != crate::modules::net::tf_web::TfWebOperation::BrowserBoundDownload
+            || receipt.status_code != Some(200)
+            || receipt.content_type.as_deref().is_none_or(|c| {
+                c.split(';').next().unwrap_or("").trim() != "application/octet-stream"
+            })
+            || receipt.truncated
+            || !receipt.redirect_chain.is_empty()
+            || receipt.credential_used
+            || receipt.body.is_some()
+            || resource.bytes.is_empty()
+            || resource.bytes.len() > 64 * 1024
+            || receipt.content_sha256.as_deref() != Some(sha(&resource.bytes).as_str())
+            || receipt.requested_url.as_deref() != Some(grant.approved_url().as_str())
+            || receipt.final_url.as_deref() != Some(grant.approved_url().as_str())
+            || receipt.bytes_received != Some(resource.bytes.len() as u64)
+        {
+            return Err("TF2 download requires exact bounded TF3 one-origin bytes".into());
+        }
+        let root = native_tf2_workspace_root(registry, grant.approved_workspace())?;
+        let filename = grant.output_filename();
+        let path = target(&filename, &root, &root, true, false)?;
+        if path.exists() {
+            return Err("TF2 browser download destination already exists; replay denied".into());
+        }
+        let _lease = lease_write_parents(&root, std::slice::from_ref(&path))?;
+        inspect_components(&path)?;
+        if path.exists() {
+            return Err("TF2 browser download file appeared during commit".into());
+        }
+        let digest = sha(&resource.bytes);
+        // Even a partially persisted file is an external effect, UNKNOWN on
+        // error and NEVER_REPLAY; the server cannot choose a second pathname.
+        same_dir_write(&path, &resource.bytes, false)?;
+        inspect_components(&path)?;
+        if fs::canonicalize(&path).map_err(failure)? != path {
+            return Err("TF2 browser download postcommit target changed; outcome unknown".into());
+        }
+        let independently_read = read_small(&path)?;
+        if independently_read.len() != resource.bytes.len() || sha(&independently_read) != digest {
+            return Err("TF2 browser download final readback mismatch; outcome unknown".into());
+        }
+        Ok(Tf4DownloadEvidence {
+            method: "GET",
+            source_url_sha256: sha(grant.approved_url().as_str().as_bytes()),
+            response_sha256: digest,
+            bytes_verified: independently_read.len(),
+            workspace_relative_file: filename,
+            page_id: grant.page_id().to_owned(),
+            page_generation: grant.source_page_generation(),
+            snapshot_id: grant.snapshot_id().to_owned(),
+            tf3_request_id: receipt.request_id.clone(),
+            file_effect_state: "Observed",
+            retry: "NEVER_REPLAY",
+        })
+    }
+
+    /// The native TF4 Screenshot caller must move its genuine, consumed
+    /// application-approval witness into this existing TF2 path/lease/write
+    /// authority. No separate filesystem policy, caller-supplied destination,
+    /// browser process file handle or unapproved raw model download exists.
+    #[cfg(feature = "tf-browser-native-runtime")]
+    pub(crate) fn commit_native_screenshot_evidence(
+        grant: crate::modules::net::tf_browser::NativeScreenshotConsent,
+        capture: crate::modules::net::tf_browser_runtime::NativeScreenshotCapture,
+        registry: &WorkspaceRegistry,
+    ) -> Result<Tf4ScreenshotEvidence, String> {
+        if !grant.matches_capture(&capture)
+            || capture.png.len() < 45
+            || capture.png.len() > 64 * 1024
+            || !capture.png.starts_with(b"\x89PNG\r\n\x1a\n")
+            || !capture.png.ends_with(b"\x00\x00\x00\x00IEND\xaeB\x60\x82")
+            || !matches!(capture.width, 1..=1024)
+            || !matches!(capture.height, 1..=768)
+        {
+            return Err("TF2 native screenshot: consumed consent or PNG scope denied".into());
+        }
+        // Rust's Windows canonicalize may return a \\?\C:\... result.
+        // The existing TF2 public lexical boundary intentionally refuses
+        // device/verbatim user input. Translate ONLY this authenticated,
+        // already-canonical internal path to its plain DOS spelling, then
+        // let the identical TF2 scope()/reparse checks independently resolve
+        // it and require exact equality with the consumed grant's path.
+        let raw_root = grant.approved_workspace().to_string_lossy();
+        let scoped_root = if let Some(plain) = raw_root.strip_prefix(r"\\?\") {
+            if plain.as_bytes().get(1) != Some(&b':')
+                || plain.as_bytes().get(2) != Some(&b'\\')
+                || !plain.as_bytes()[0].is_ascii_alphabetic()
+            {
+                return Err("TF2 native screenshot canonical path is not a local disk".into());
+            }
+            plain.to_owned()
+        } else {
+            raw_root.into_owned()
+        };
+        let (root, cwd) = scope(registry, &scoped_root, &scoped_root)?;
+        if root != grant.approved_workspace() || cwd != root {
+            return Err("TF2 screenshot selected workspace identity changed".into());
+        }
+        let filename = grant.evidence_file_name();
+        let path = target(&filename, &root, &cwd, true, false)?;
+        if path.exists() {
+            return Err("TF2 screenshot evidence already exists; never replay".into());
+        }
+        let _leases = lease_write_parents(&root, std::slice::from_ref(&path))?;
+        inspect_components(&path)?;
+        if path.exists() {
+            return Err("TF2 screenshot evidence appeared before write".into());
+        }
+        let digest = sha(&capture.png);
+        if digest != capture.sha256 {
+            return Err("TF2 screenshot changed before write".into());
+        }
+        // After this point even an error may mean an external file effect.
+        // No retry-to-PASS, overwrite or second destination is ever issued.
+        same_dir_write(&path, &capture.png, false)?;
+        inspect_components(&path)?;
+        if fs::canonicalize(&path).map_err(failure)? != path {
+            return Err("TF2 screenshot final path identity changed; effect unknown".into());
+        }
+        let independently_read = read_small(&path)?;
+        if independently_read.len() != capture.png.len() || sha(&independently_read) != digest {
+            return Err("TF2 screenshot independent final digest mismatch; effect unknown".into());
+        }
+        Ok(Tf4ScreenshotEvidence {
+            format: "png",
+            width: capture.width,
+            height: capture.height,
+            captured_at_ms: capture.captured_at_ms,
+            page_id: capture.page_id,
+            page_generation: capture.page_generation,
+            snapshot_id: capture.snapshot_id,
+            url_sha256: sha(capture.url.as_bytes()),
+            content_sha256: digest,
+            bytes_verified: independently_read.len(),
+            workspace_relative_file: filename,
+            effect_state: "Observed",
+            retry: "NEVER_REPLAY",
+        })
+    }
+    fn observed_absence(path: &Path) -> Result<bool, String> {
+        match fs::symlink_metadata(path) {
+            Ok(_) => Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(error) => Err(failure(error)),
+        }
+    }
+
+    // std::fs::rename can replace an existing destination on Windows. The
+    // approved move is explicitly a no-replacement operation; a concurrent
+    // destination creation must not turn it into an unauthorized overwrite.
+    fn move_no_replace(source: &Path, destination: &Path) -> Result<(), String> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+        let source: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
+        let destination: Vec<u16> = destination
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        // SAFETY: both NUL-terminated buffers live through this call; flags
+        // deliberately omit REPLACE_EXISTING and COPY_ALLOWED.
+        if unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), 0) } == 0 {
+            return Err(failure(std::io::Error::last_os_error()));
+        }
+        Ok(())
+    }
+
+    fn checked_file_mutation_with(
         p: &Pending,
         cancelled: &AtomicBool,
         mutation_attempted: &AtomicBool,
+        before_readback: impl FnOnce(),
     ) -> Result<Outcome, String> {
         let _leases = lease_write_parents(&p.workspace_root, &p.canonical_paths)?;
+        // The parent leases protect directory identity; re-inspect the leaf
+        // after acquiring them rather than trusting pre-approval metadata.
+        for path in &p.canonical_paths {
+            inspect_components(path)?;
+        }
         let path = &p.canonical_paths[0];
         let mut result = Outcome {
             terminal: "completed",
@@ -1040,7 +1455,7 @@ mod windows {
         let mut source_bytes: Option<u64> = None;
         let op = p.request.operation;
         if matches!(op, TfOperation::FileCreate | TfOperation::DirectoryCreate) {
-            if path.exists() {
+            if !observed_absence(path)? {
                 return Err("Create target appeared after prepare".into());
             }
             result.before_exists = Some(false);
@@ -1096,24 +1511,26 @@ mod windows {
                 fs::create_dir(path).map_err(failure)?;
             }
             TfOperation::FileMove => {
-                if p.canonical_paths[1].exists() {
+                if !observed_absence(&p.canonical_paths[1])? {
                     return Err("Move destination appeared".into());
                 }
+                result.destination_before_exists = Some(false);
                 ensure_sha(&read_small(path)?, &p.request.expected_sha256)?;
                 mutation_attempted.store(true, Ordering::Release);
-                fs::rename(path, &p.canonical_paths[1]).map_err(failure)?;
+                move_no_replace(path, &p.canonical_paths[1])?;
             }
             _ => return Err("Unsupported filesystem write".into()),
         }
         // Read back the *actual* path, contents and identity. A successful
         // syscall alone is never proof of the intended filesystem effect.
         // Failed independent verification is Unknown, never Observed.
+        before_readback();
         let verify: Result<(Option<String>, Option<u64>), String> = (|| {
             for path in &p.canonical_paths {
                 inspect_components(path)?;
                 let current = fs::canonicalize(path);
-                if !(op == TfOperation::FileDelete && path == &p.canonical_paths[0])
-                    && !(op == TfOperation::FileMove && path == &p.canonical_paths[0])
+                if !(matches!(op, TfOperation::FileDelete | TfOperation::FileMove)
+                    && path == &p.canonical_paths[0])
                     && current.map_err(failure)? != *path
                 {
                     return Err("Post-effect path identity changed".into());
@@ -1137,9 +1554,10 @@ mod windows {
                     Ok((Some(digest), Some(actual.len() as u64)))
                 }
                 TfOperation::FileDelete => {
-                    if path.exists() {
+                    if !observed_absence(path)? {
                         Err("Delete target still exists".into())
                     } else {
+                        result.source_after_exists = Some(false);
                         Ok((None, source_bytes))
                     }
                 }
@@ -1151,7 +1569,7 @@ mod windows {
                     }
                 }
                 TfOperation::FileMove => {
-                    if path.exists() {
+                    if !observed_absence(path)? {
                         return Err("Move source still exists".into());
                     }
                     let actual = read_small(&p.canonical_paths[1])?;
@@ -1159,11 +1577,18 @@ mod windows {
                     if result.before_sha256.as_ref() != Some(&digest) {
                         return Err("Move destination content mismatch".into());
                     }
+                    // Re-observe absence after reading the destination. This
+                    // remains a bounded point-in-time witness, not a transaction.
+                    if !observed_absence(path)? {
+                        return Err("Move source reappeared during verification".into());
+                    }
+                    result.source_after_exists = Some(false);
                     Ok((Some(digest), Some(actual.len() as u64)))
                 }
                 _ => Err("Unsupported write verification".into()),
             }
         })();
+        result.intended_sha256 = intended_sha;
         match verify {
             Ok((actual_digest, verified_bytes)) => {
                 result.effect_state = "Observed";
@@ -1209,32 +1634,31 @@ mod windows {
         result.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
         Ok((result, false))
     }
-    fn walk(
-        path: &Path,
-        root: &Path,
-        depth: u64,
+    struct WalkScope<'a> {
+        root: &'a Path,
         max_depth: u64,
-        visited: &mut usize,
-        bytes: &mut u64,
-        req: &TfOperationRequest,
-        matches: &mut Vec<serde_json::Value>,
-        cancelled: &AtomicBool,
+        visited: usize,
+        bytes: u64,
+        req: &'a TfOperationRequest,
+        matches: Vec<serde_json::Value>,
+        cancelled: &'a AtomicBool,
         deadline: Instant,
-        truncated: &mut bool,
-    ) -> Result<(), String> {
-        if depth > max_depth || matches.len() >= 200 {
-            *truncated = true;
+        truncated: bool,
+    }
+    fn walk(path: &Path, depth: u64, scope: &mut WalkScope<'_>) -> Result<(), String> {
+        if depth > scope.max_depth || scope.matches.len() >= 200 {
+            scope.truncated = true;
             return Ok(());
         }
         for item in fs::read_dir(path).map_err(failure)? {
-            if Instant::now() >= deadline {
+            if Instant::now() >= scope.deadline {
                 return Err("Directory search wall-time budget exhausted".into());
             }
-            if cancelled.load(Ordering::Acquire) {
+            if scope.cancelled.load(Ordering::Acquire) {
                 return Err("Search cancelled".into());
             }
-            *visited += 1;
-            if *visited > SEARCH_ENTRY_CAP {
+            scope.visited += 1;
+            if scope.visited > SEARCH_ENTRY_CAP {
                 return Err("Directory search entry budget exhausted".into());
             }
             let item = item.map_err(failure)?;
@@ -1248,22 +1672,10 @@ mod windows {
                 continue;
             }
             if meta.is_dir() {
-                if depth < max_depth {
-                    walk(
-                        &p,
-                        root,
-                        depth + 1,
-                        max_depth,
-                        visited,
-                        bytes,
-                        req,
-                        matches,
-                        cancelled,
-                        deadline,
-                        truncated,
-                    )?;
+                if depth < scope.max_depth {
+                    walk(&p, depth + 1, scope)?;
                 } else {
-                    *truncated = true;
+                    scope.truncated = true;
                 }
                 continue;
             }
@@ -1271,53 +1683,55 @@ mod windows {
                 continue;
             }
             let relative = p
-                .strip_prefix(root)
+                .strip_prefix(scope.root)
                 .map_err(failure)?
                 .to_string_lossy()
                 .replace('\\', "/");
-            if req.operation == TfOperation::FileFind {
-                let glob_match = match req.pattern.as_deref() {
+            if scope.req.operation == TfOperation::FileFind {
+                let glob_match = match scope.req.pattern.as_deref() {
                     Some(pattern) => globset::Glob::new(pattern)
                         .map_err(failure)?
                         .compile_matcher()
                         .is_match(&relative),
                     None => true,
                 };
-                let query_match = req.query.as_deref().is_none_or(|q| {
+                let query_match = scope.req.query.as_deref().is_none_or(|q| {
                     relative
                         .to_ascii_lowercase()
                         .contains(&q.to_ascii_lowercase())
                 });
                 if glob_match && query_match {
-                    matches.push(serde_json::json!({"path": relative, "bytes": meta.len()}));
+                    scope
+                        .matches
+                        .push(serde_json::json!({"path": relative, "bytes": meta.len()}));
                 }
             } else {
                 if meta.len() > FILE_CAP {
                     continue;
                 }
-                *bytes += meta.len();
-                if *bytes > SEARCH_BYTES_CAP {
+                scope.bytes += meta.len();
+                if scope.bytes > SEARCH_BYTES_CAP {
                     return Err("Search scanned byte budget exhausted".into());
                 }
                 let content = read_small(&p)?;
                 if let Ok(content) = std::str::from_utf8(&content) {
-                    let needle = req.query.as_deref().ok_or("Search query missing")?;
+                    let needle = scope.req.query.as_deref().ok_or("Search query missing")?;
                     for (line, content) in content.lines().enumerate() {
                         if content.contains(needle) {
-                            matches.push(serde_json::json!({
+                            scope.matches.push(serde_json::json!({
                                 "path": relative, "line": line + 1,
                                 "text": content.chars().take(256).collect::<String>()
                             }));
-                            if matches.len() >= 200 {
-                                *truncated = true;
+                            if scope.matches.len() >= 200 {
+                                scope.truncated = true;
                                 break;
                             }
                         }
                     }
                 }
             }
-            if matches.len() >= 200 {
-                *truncated = true;
+            if scope.matches.len() >= 200 {
+                scope.truncated = true;
                 break;
             }
         }
@@ -1364,25 +1778,22 @@ mod windows {
                 Ok(out)
             }
             TfOperation::FileFind | TfOperation::TextSearch => {
-                let mut visited = 0;
-                let mut bytes = 0;
-                let mut results = Vec::new();
-                let mut truncated = false;
-                walk(
-                    path,
-                    path,
-                    0,
-                    p.request.depth.unwrap_or(4),
-                    &mut visited,
-                    &mut bytes,
-                    &p.request,
-                    &mut results,
+                let mut scope = WalkScope {
+                    root: path,
+                    max_depth: p.request.depth.unwrap_or(4),
+                    visited: 0,
+                    bytes: 0,
+                    req: &p.request,
+                    matches: Vec::new(),
                     cancelled,
-                    Instant::now() + Duration::from_millis(p.request.timeout_ms.unwrap_or(5_000)),
-                    &mut truncated,
-                )?;
-                let mut out = Outcome::no_effect(serde_json::to_string(&results).map_err(failure)?);
-                out.stdout_truncated = truncated;
+                    deadline: Instant::now()
+                        + Duration::from_millis(p.request.timeout_ms.unwrap_or(5_000)),
+                    truncated: false,
+                };
+                walk(path, 0, &mut scope)?;
+                let mut out =
+                    Outcome::no_effect(serde_json::to_string(&scope.matches).map_err(failure)?);
+                out.stdout_truncated = scope.truncated;
                 Ok(out)
             }
             _ => Err("Unsupported filesystem read".into()),
@@ -2137,9 +2548,12 @@ mod windows {
             terminal: out.terminal,
             effect_state: out.effect_state,
             before_sha256: out.before_sha256,
+            intended_sha256: out.intended_sha256,
             after_sha256: out.after_sha256,
             before_exists: out.before_exists,
             after_exists: out.after_exists,
+            source_after_exists: out.source_after_exists,
+            destination_before_exists: out.destination_before_exists,
             bytes_affected: out.bytes_affected,
             before_head: before.head,
             after_head: after.head,
@@ -2194,6 +2608,70 @@ mod windows {
         registry: &WorkspaceRegistry,
         state: &TfOperationState,
     ) -> Result<TfOperationReceipt, String> {
+        execute_inner(token, registry, state, None, |_| {}, || {})
+    }
+
+    pub(super) fn execute_for_app(
+        token: &str,
+        registry: &WorkspaceRegistry,
+        state: &TfOperationState,
+        app: &tauri::AppHandle,
+    ) -> Result<TfOperationReceipt, String> {
+        execute_inner(token, registry, state, Some(app), |_| {}, || {})
+    }
+
+    #[cfg(test)]
+    pub(crate) fn execute_file_fixture(
+        token: &str,
+        registry: &WorkspaceRegistry,
+        state: &TfOperationState,
+        before_effect: impl FnOnce(&AtomicBool),
+        before_readback: impl FnOnce(),
+    ) -> Result<TfOperationReceipt, String> {
+        execute_inner(token, registry, state, None, before_effect, before_readback)
+    }
+
+    fn file_receipt(
+        pending: Pending,
+        cancelled: &AtomicBool,
+        started_at: u64,
+        before_readback: impl FnOnce(),
+    ) -> (TfOperationReceipt, bool) {
+        let attempted = AtomicBool::new(false);
+        let out = match checked_file_mutation_with(&pending, cancelled, &attempted, before_readback)
+        {
+            Ok(out) => out,
+            Err(error) => {
+                let attempted = attempted.load(Ordering::Acquire);
+                Outcome {
+                    terminal: if attempted {
+                        "failed"
+                    } else if cancelled.load(Ordering::Acquire) {
+                        "cancelled_before_effect"
+                    } else {
+                        "conflict"
+                    },
+                    effect_state: if attempted { "Unknown" } else { "NoEffect" },
+                    stderr: error,
+                    uncertainty: if attempted { "effect_failed" } else { "none" },
+                    ..Outcome::default()
+                }
+            }
+        };
+        (
+            receipt(pending, out, started_at),
+            attempted.load(Ordering::Acquire),
+        )
+    }
+
+    fn execute_inner(
+        token: &str,
+        registry: &WorkspaceRegistry,
+        state: &TfOperationState,
+        app: Option<&tauri::AppHandle>,
+        before_effect: impl FnOnce(&AtomicBool),
+        before_readback: impl FnOnce(),
+    ) -> Result<TfOperationReceipt, String> {
         let cancelled = Arc::new(AtomicBool::new(false));
         let pending = {
             // Atomic handoff matches TF1: cancel observes either pending or active.
@@ -2219,12 +2697,33 @@ mod windows {
         };
         let started_at = epoch_ms();
         let result = (|| {
+            before_effect(&cancelled);
             let (root, cwd, paths) = validate_request(&pending.request, registry)?;
             if pending.workspace_root != root
                 || pending.cwd != cwd
                 || pending.canonical_paths != paths
             {
                 return Err("Operation selected workspace/path identity changed".into());
+            }
+            if pending.request.operation.is_build()
+                && app.is_some() != pending.build_capture.is_some()
+            {
+                return Err("Native build execution owner mismatch".into());
+            }
+            if native_file::supported(pending.request.operation)
+                && app.is_some() != pending.file_capture.is_some()
+            {
+                return Err("Native file execution owner mismatch".into());
+            }
+            if let Some(capture) = pending.file_capture.clone() {
+                let app = app.ok_or("Native file execution owner missing")?;
+                let request_id = pending.request_id.clone();
+                return native_file::dispatch(app, &capture, &request_id, || {
+                    file_receipt(pending, &cancelled, started_at, before_readback)
+                });
+            }
+            if native_file::supported(pending.request.operation) {
+                return Ok(file_receipt(pending, &cancelled, started_at, before_readback).0);
             }
             if cancelled.load(Ordering::Acquire) {
                 return Ok(receipt(
@@ -2238,38 +2737,36 @@ mod windows {
                     started_at,
                 ));
             }
-            let mutation_attempted = AtomicBool::new(false);
+            // A consumed native approval alone is not a durable observation.
+            // Admit the possible effect before the actual process can spawn.
+            let build_id = app
+                .zip(pending.build_capture.as_ref())
+                .map(|(app, capture)| native_build::begin(app, capture, &pending.request_id))
+                .transpose()?;
             let effect =
                 if pending.request.operation.is_repo() || pending.request.operation.is_build() {
                     process_effect(&pending, cancelled.clone())
-                } else if pending.request.operation.is_write() {
-                    checked_file_mutation(&pending, &cancelled, &mutation_attempted)
                 } else {
                     read_effect(&pending, &cancelled)
                 };
             let out = match effect {
                 Ok(out) => out,
                 Err(e) => Outcome {
-                    terminal: if mutation_attempted.load(Ordering::Acquire) {
-                        "failed"
-                    } else {
-                        "conflict"
-                    },
-                    effect_state: if mutation_attempted.load(Ordering::Acquire) {
-                        "Unknown"
-                    } else {
-                        "NoEffect"
-                    },
+                    terminal: "conflict",
+                    effect_state: "NoEffect",
                     stderr: e,
-                    uncertainty: if mutation_attempted.load(Ordering::Acquire) {
-                        "effect_failed"
-                    } else {
-                        "none"
-                    },
+                    uncertainty: "none",
                     ..Outcome::default()
                 },
             };
-            Ok(receipt(pending, out, started_at))
+            let capture = pending.build_capture.clone();
+            let receipt = receipt(pending, out, started_at);
+            if let (Some(app), Some(capture), Some(id)) =
+                (app, capture.as_ref(), build_id.as_deref())
+            {
+                native_build::finish(app, id, capture, &receipt)?;
+            }
+            Ok(receipt)
         })();
         state
             .active
@@ -2280,22 +2777,31 @@ mod windows {
     }
 }
 
+#[cfg(all(windows, feature = "tf-browser-native-runtime"))]
+pub(crate) use windows::commit_native_screenshot_evidence;
+#[cfg(all(test, windows))]
+pub(crate) use windows::execute_file_fixture;
 #[cfg(windows)]
 pub use windows::{approve, execute, prepare};
+#[cfg(all(windows, feature = "tf-browser-native-runtime"))]
+pub(crate) use windows::{commit_native_browser_download, read_native_browser_upload_file};
 
 #[tauri::command]
 pub fn tf_operation_prepare(
     request: TfOperationRequest,
+    build_scope: Option<BuildScope>,
+    file_scope: Option<BuildScope>,
+    app: tauri::AppHandle,
     registry: tauri::State<'_, WorkspaceRegistry>,
     state: tauri::State<'_, TfOperationState>,
 ) -> Result<TfOperationPrepared, String> {
     #[cfg(windows)]
     {
-        prepare(request, &registry, &state)
+        windows::prepare_for_app(request, &registry, &state, &app, build_scope, file_scope)
     }
     #[cfg(not(windows))]
     {
-        let _ = (request, registry, state);
+        let _ = (request, build_scope, file_scope, app, registry, state);
         Err("UNSUPPORTED: native TF operations require Windows".into())
     }
 }
@@ -2324,7 +2830,7 @@ pub async fn tf_operation_execute(
             use tauri::Manager;
             let registry = app.state::<WorkspaceRegistry>();
             let state = app.state::<TfOperationState>();
-            execute(&token, &registry, &state)
+            windows::execute_for_app(&token, &registry, &state, &app)
         })
         .await
         .map_err(|_| "Native operation worker unavailable".to_owned())?

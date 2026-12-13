@@ -25,12 +25,18 @@ static MEMORY_EPOCH: LazyLock<String> =
 pub mod checkpoint;
 pub mod custom_tools;
 pub mod fallback;
+mod mission;
+mod mission_completion;
+mod mission_context;
+mod mission_criteria;
+pub(crate) mod mission_decisions;
 pub mod peer_ledger;
 pub mod project;
 pub mod reasoning_effort;
 pub mod retrieval;
 mod session_file;
 pub mod target_context;
+mod todo_ledger;
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -38,7 +44,9 @@ type Result<T> = std::result::Result<T, String>;
 pub struct MemoryState {
     owners: Arc<Mutex<HashMap<String, Weak<Mutex<()>>>>>,
     metadata: Arc<Mutex<()>>,
+    session_process_owner: Arc<session_file::SessionProcessOwner>,
     sessions: Arc<session_file::SessionFile>,
+    todos: Arc<todo_ledger::TodoFile>,
     peers: Arc<session_file::SessionFile>,
     custom_tools: Arc<session_file::SessionFile>,
     tool_calls: Arc<Mutex<HashMap<String, Arc<custom_tools::execution::Prepared>>>>,
@@ -393,6 +401,9 @@ fn provenance(meta: &Value) -> Value {
         "transportModelId",
         "customEndpointId",
         "peerTaskId",
+        "missionId",
+        "missionRevision",
+        "executionGeneration",
         "startedAt",
         "endedAt",
     ] {
@@ -506,30 +517,42 @@ fn check_owner(originals: &Originals, owner: &Owner) -> Result<()> {
 }
 
 fn agent_step_ranges(message: &Value) -> Option<Vec<(usize, usize)>> {
-    if message["role"] != "assistant" { return None; }
+    if message["role"] != "assistant" {
+        return None;
+    }
     let id = message["id"].as_str()?;
     // Reserve the suffix for the deterministic synthetic unit identity.
-    if id.len() > 225 || id.is_empty() || id.chars().any(char::is_control) { return None; }
+    if id.len() > 225 || id.is_empty() || id.chars().any(char::is_control) {
+        return None;
+    }
     let parts = message["parts"].as_array()?;
-    if parts.is_empty() || parts[0]["type"] != "step-start" { return None; }
+    if parts.is_empty() || parts[0]["type"] != "step-start" {
+        return None;
+    }
     let mut result = vec![];
     let mut start = 0;
-    for index in 1..parts.len() {
-        if parts[index]["type"] == "step-start" {
-            result.push((start,index));
+    for (index, part) in parts.iter().enumerate().skip(1) {
+        if part["type"] == "step-start" {
+            result.push((start, index));
             start = index;
         }
     }
-    result.push((start,parts.len()));
+    result.push((start, parts.len()));
     Some(result)
 }
 
 fn agent_step_value(message: &Value, step_index: usize) -> Result<Value> {
     let ranges = agent_step_ranges(message).ok_or("memory_invalid_agent_steps")?;
-    let (start,end) = *ranges.get(step_index).ok_or("memory_missing_agent_step")?;
-    let id = message["id"].as_str().ok_or("memory_missing_message_identity")?;
-    let parts = message["parts"].as_array().ok_or("memory_invalid_agent_steps")?;
-    Ok(json!({"id": format!("agent-step:{id}:{step_index}"), "role": "assistant", "parts": &parts[start..end]}))
+    let (start, end) = *ranges.get(step_index).ok_or("memory_missing_agent_step")?;
+    let id = message["id"]
+        .as_str()
+        .ok_or("memory_missing_message_identity")?;
+    let parts = message["parts"]
+        .as_array()
+        .ok_or("memory_invalid_agent_steps")?;
+    Ok(
+        json!({"id": format!("agent-step:{id}:{step_index}"), "role": "assistant", "parts": &parts[start..end]}),
+    )
 }
 
 /// Canonical virtual source projection. Only the opt-in memory revision uses
@@ -541,22 +564,28 @@ fn coverage_units(messages: &[Value], mode: Option<&str>) -> Result<Vec<Value>> 
             let mut result = vec![];
             for message in messages {
                 if let Some(ranges) = agent_step_ranges(message) {
-                    for i in 0..ranges.len() { result.push(agent_step_value(message,i)?); }
-                } else { result.push(message.clone()); }
+                    for i in 0..ranges.len() {
+                        result.push(agent_step_value(message, i)?);
+                    }
+                } else {
+                    result.push(message.clone());
+                }
             }
             // Synthetic identities must not shadow another durable message or
             // another virtual unit. Both the frontend grouping and the native
             // commit/reload contract reject collisions independently.
             let mut ids = BTreeSet::new();
             for source in &result {
-                let id = source["id"].as_str().ok_or("memory_missing_message_identity")?;
+                let id = source["id"]
+                    .as_str()
+                    .ok_or("memory_missing_message_identity")?;
                 valid_id(id)?;
                 if !ids.insert(id) {
                     return Err("memory_duplicate_message_identity".into());
                 }
             }
             Ok(result)
-        },
+        }
         _ => Err("memory_unknown_coverage_mode".into()),
     }
 }
@@ -567,7 +596,9 @@ fn source_value(
     locator: &SourceLocator,
 ) -> Result<(Value, Vec<String>)> {
     match locator {
-        SourceLocator::Message { message_id } | SourceLocator::Part { message_id, .. } | SourceLocator::AgentStep { message_id, .. } => {
+        SourceLocator::Message { message_id }
+        | SourceLocator::Part { message_id, .. }
+        | SourceLocator::AgentStep { message_id, .. } => {
             let message = originals
                 .messages
                 .iter()
@@ -579,8 +610,11 @@ fn source_value(
                     .and_then(|parts| parts.get(*part_index))
                     .ok_or("memory_missing_part")?,
                 SourceLocator::AgentStep { step_index, .. } => {
-                    return Ok((agent_step_value(message, *step_index)?, vec![owner.session_id.clone()]));
-                },
+                    return Ok((
+                        agent_step_value(message, *step_index)?,
+                        vec![owner.session_id.clone()],
+                    ));
+                }
                 _ => message,
             };
             Ok((value.clone(), vec![owner.session_id.clone()]))
@@ -772,7 +806,7 @@ fn read_revision(root: &Path, session_id: &str, id: &str) -> Result<Revision> {
         || revision.policy_version.is_empty()
         || revision.policy_version.len() > 128
         || !valid_hash(&revision.coverage.digest)
-        || (revision.coverage.unit_mode.as_deref() != None
+        || (revision.coverage.unit_mode.is_some()
             && revision.coverage.unit_mode.as_deref() != Some(AGENT_STEP_UNITS))
         || !valid_hash(&revision.preparation.source.transcript_hash)
         || !valid_hash(&revision.preparation.source.profile_hash)
@@ -931,7 +965,8 @@ fn prepare_revision(
     }
     let source_units = coverage_units(&originals.messages, candidate.unit_mode.as_deref())?;
     if (candidate.unit_mode.as_deref() == Some(AGENT_STEP_UNITS))
-        != (candidate.policy_version == "c1b-extraction-agent-steps-v1") {
+        != (candidate.policy_version == "c1b-extraction-agent-steps-v1")
+    {
         return Err("memory_coverage_policy_mismatch".into());
     }
     if candidate.start >= candidate.end
@@ -1251,19 +1286,59 @@ async fn blocking<T: Send + 'static>(
 }
 
 fn session_path(app: &tauri::AppHandle) -> Result<PathBuf> {
-    Ok(app
-        .path()
-        .app_data_dir()
-        .map_err(|e| e.to_string())?
-        .join(SESSION_STORE))
+    let directory = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    app.state::<MemoryState>()
+        .session_process_owner
+        .acquire(&directory)?;
+    Ok(directory.join(SESSION_STORE))
+}
+
+/// Establish the native profile owner before production windows can invoke
+/// any mission, transcript or related store mutation.
+pub(crate) fn session_startup(app: &tauri::AppHandle) -> Result<()> {
+    let state = app.state::<MemoryState>();
+    let _metadata = state.metadata.lock().map_err(|e| e.to_string())?;
+    session_path(app)?;
+    reconcile_session_startup(app, &state)
+}
+
+// Caller holds the native metadata lock. Memory publication and tool checks
+// already use the same per-session owner locks.
+fn reconcile_session_startup(app: &tauri::AppHandle, state: &MemoryState) -> Result<()> {
+    if !state.sessions.startup_recovery_pending()? {
+        return Ok(());
+    }
+    let path = session_path(app)?;
+    let sessions = state.sessions.get(&path, "sessions")?.unwrap_or(json!([]));
+    let entries = sessions.as_array().ok_or("memory_invalid_sessions")?;
+    validate_session_entries(entries)?;
+    let ids: BTreeSet<_> = entries
+        .iter()
+        .filter(|entry| entry["run"]["state"] == "running")
+        .filter_map(|entry| entry["id"].as_str())
+        .collect();
+    let locks = ids
+        .iter()
+        .map(|id| state.owner(id))
+        .collect::<Result<Vec<_>>>()?;
+    let _guards = locks
+        .iter()
+        .map(|lock| lock.lock().map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>>>()?;
+    state.sessions.recover_startup(&path, now())?;
+    for id in ids {
+        let _ = app.emit("clack:conversation-memory", id);
+    }
+    Ok(())
 }
 
 #[tauri::command]
 pub async fn conversation_session_entries(app: tauri::AppHandle) -> Result<Vec<(String, Value)>> {
     blocking(move || {
-        app.state::<MemoryState>()
-            .sessions
-            .entries(&session_path(&app)?)
+        let state = app.state::<MemoryState>();
+        let _metadata = state.metadata.lock().map_err(|e| e.to_string())?;
+        reconcile_session_startup(&app, &state)?;
+        state.sessions.entries(&session_path(&app)?)
     })
     .await
 }
@@ -1271,6 +1346,29 @@ pub async fn conversation_session_entries(app: tauri::AppHandle) -> Result<Vec<(
 #[tauri::command]
 pub async fn conversation_session_get(app: tauri::AppHandle, key: String) -> Result<Option<Value>> {
     blocking(move || {
+        if let Some(scope) = todo_ledger::Scope::parse(&key)? {
+            let path = session_path(&app)?.with_file_name("terax-ai-todos.json");
+            let snapshot = app.state::<MemoryState>().todos.get(&path, &scope)?;
+            return serde_json::to_value(snapshot)
+                .map(Some)
+                .map_err(|e| e.to_string());
+        }
+        if let Some(id) = key.strip_prefix("transcript:") {
+            return app
+                .state::<MemoryState>()
+                .sessions
+                .transcript(&session_path(&app)?, id)
+                .map(Some);
+        }
+        if let Some(id) = key.strip_prefix("mission-context:") {
+            return mission_context::read(&app, id).map(Some);
+        }
+        if let Some(id) = key.strip_prefix("mission-restoration:") {
+            return mission_context::read_restoration(&app, id).map(Some);
+        }
+        if let Some(id) = key.strip_prefix("mission-completion:") {
+            return mission_context::read_completion(&app, id).map(Some);
+        }
         app.state::<MemoryState>()
             .sessions
             .get(&session_path(&app)?, &key)
@@ -1524,15 +1622,74 @@ pub async fn conversation_memory_cancel(
 
 // Session writes share owner locks with memory publication. No memory command
 // writes the original transcript; legacy readers keep their existing layout.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CompletionRequest {
+    session_id: String,
+    transcript_revision: u64,
+}
+
 #[tauri::command]
 pub async fn conversation_source_set(
     app: tauri::AppHandle,
     state: tauri::State<'_, MemoryState>,
     key: String,
     value: Value,
-) -> Result<()> {
+    expected: Option<Value>,
+    admission: Option<mission::AdmissionSource>,
+    completion: Option<CompletionRequest>,
+) -> Result<Option<Value>> {
     let state = state.inner().clone();
     blocking(move || {
+        if key != "sessions" && (admission.is_some() || completion.is_some()) {
+            return Err("mission_instruction_source_mismatch".into());
+        }
+        if let Some(scope) = todo_ledger::Scope::parse(&key)? {
+            // Same lock order as metadata admissions and native session deletion.
+            let _metadata = state.metadata.lock().map_err(|e| e.to_string())?;
+            reconcile_session_startup(&app, &state)?;
+            let lock = state.owner(scope.session)?;
+            let _owner = lock.lock().map_err(|e| e.to_string())?;
+            let path = session_path(&app)?;
+            let sessions = state.sessions.get(&path, "sessions")?.unwrap_or(json!([]));
+            let entries = sessions.as_array().ok_or("memory_invalid_sessions")?;
+            validate_session_entries(entries)?;
+            let current = entries
+                .iter()
+                .find(|entry| entry["id"].as_str() == Some(scope.session));
+            let todo_path = path.with_file_name("terax-ai-todos.json");
+            if value.is_null() {
+                let (root, _) = paths(&app)?;
+                if expected.is_some()
+                    || current.is_some()
+                    || !read_manifest(&root, scope.session)?
+                        .is_some_and(|manifest| manifest.deleted)
+                {
+                    return Err("todo_delete_requires_committed_session_removal".into());
+                }
+                return state.todos.delete(&todo_path, &scope).map(|_| None);
+            }
+            let expected: todo_ledger::Expected =
+                serde_json::from_value(expected.ok_or("todo_expected_owner_missing")?)
+                    .map_err(|_| "todo_expected_owner_invalid")?;
+            let current = current.ok_or("todo_session_missing")?;
+            todo_ledger::guard_owner(current, &scope, &expected)?;
+            if scope.mission.is_some() {
+                let sources = state
+                    .sessions
+                    .verified_transcripts(&path, &BTreeSet::from([scope.session]))?;
+                let transcript = sources
+                    .get(scope.session)
+                    .ok_or("todo_admission_source_missing")?;
+                let instructions = mission::reconstruction_instructions(current, &transcript["messages"])?;
+                let criteria = mission_criteria::reconstruct(current, &instructions)?;
+                mission_criteria::guard_todos(&criteria, &value)?;
+            }
+            return state
+                .todos
+                .compare_owned(&todo_path, &scope, &expected, value, current)
+                .map(|_| None);
+        }
         let _metadata = if key == "sessions" {
             Some(state.metadata.lock().map_err(|e| e.to_string())?)
         } else {
@@ -1540,10 +1697,17 @@ pub async fn conversation_source_set(
         };
         let path = session_path(&app)?;
         let ids: BTreeSet<String> = if key == "sessions" {
+            reconcile_session_startup(&app, &state)?;
             let old = state.sessions.get(&path, "sessions")?.unwrap_or(json!([]));
+            if expected.as_ref() != Some(&old) {
+                return Err("session_source_stale: reload before changing session metadata".into());
+            }
             let old = old.as_array().ok_or("memory_invalid_sessions")?;
             let next = value.as_array().ok_or("memory_invalid_sessions")?;
+            validate_session_entries(old)?;
+            validate_session_entries(next)?;
             target_context::guard_session_updates(old, next)?;
+            mission::guard_updates(old, next)?;
             old.iter()
                 .chain(next)
                 .filter(|meta| !old.contains(meta) || !next.contains(meta))
@@ -1567,34 +1731,123 @@ pub async fn conversation_source_set(
             .iter()
             .map(|lock| lock.lock().map_err(|e| e.to_string()))
             .collect::<Result<Vec<_>>>()?;
-        let _collection = CONTENT_COLLECTION.read().map_err(|e| e.to_string())?;
-        let (root, _) = paths(&app)?;
-        for id in &ids {
-            if read_manifest(&root, id)
-                .ok()
-                .flatten()
-                .is_some_and(|manifest| manifest.deleted)
-                && (key != "sessions"
-                    || value.as_array().is_some_and(|sessions| {
-                        sessions.iter().any(|meta| meta["id"].as_str() == Some(id))
-                    }))
-            {
-                return Err("memory_session_deleted".into());
-            }
-        }
-        state.sessions.set(&path, &key, Some(value))?;
-        for id in ids {
-            if let Ok(originals) = originals(&app, &id) {
-                // A damaged derived store must not block saving the original chat.
-                if let Err(error) = synchronize(&root, &originals) {
-                    log::warn!("Conversation memory unavailable: {error}");
+        // For a completion review the native tool gate must precede the
+        // collection lock, just as on execution. Keep the existing collection
+        // fence across the original metadata/transcript CAS and synchronization.
+        let commit = |value: Value| -> Result<()> {
+            let _collection = CONTENT_COLLECTION.read().map_err(|e| e.to_string())?;
+            let (root, _) = paths(&app)?;
+            for id in &ids {
+                if read_manifest(&root, id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|manifest| manifest.deleted)
+                    && (key != "sessions"
+                        || value.as_array().is_some_and(|sessions| {
+                            sessions.iter().any(|meta| meta["id"].as_str() == Some(id))
+                        }))
+                {
+                    return Err("memory_session_deleted".into());
                 }
-                let _ = app.emit("clack:conversation-memory", &id);
+            }
+            if key == "sessions" {
+                let expected = expected.as_ref().ok_or("session_source_expected_missing")?;
+                if let Some(source) = admission.as_ref() {
+                    state
+                        .sessions
+                        .admit_session(&path, expected, value, source)?;
+                } else {
+                    state.sessions.compare_sessions(&path, expected, value)?;
+                }
+            } else if let Some(id) = key.strip_prefix("messages:") {
+                let expected: session_file::TranscriptExpected =
+                    serde_json::from_value(expected.clone().ok_or("transcript_expected_missing")?)
+                        .map_err(|_| "transcript_expected_invalid")?;
+                // The target owner lock also fences peer-result admission. Read
+                // only its retained evidence references before entering SessionFile.
+                let sources = peer_ledger::result_sources(&app, id)?;
+                state
+                    .sessions
+                    .compare_transcript_with_evidence(&path, id, &expected, value, &sources)?;
+            }
+            for id in &ids {
+                if let Ok(originals) = originals(&app, id) {
+                    // A damaged derived store must not block saving the original chat.
+                    if let Err(error) = synchronize(&root, &originals) {
+                        log::warn!("Conversation memory unavailable: {error}");
+                    }
+                    let _ = app.emit("clack:conversation-memory", id);
+                }
+            }
+            Ok(())
+        };
+        // The SDK stop remains a transport state. A requested review is
+        // native-derived and returned only after the actual metadata CAS;
+        // stale/unreadable evidence never certifies fulfillment. The terminal
+        // response must still be allowed to settle without verification.
+        if let Some(request) = completion.as_ref().filter(|_| admission.is_none()) {
+            if let (Some(old), Some(next)) = (
+                expected.as_ref().and_then(Value::as_array),
+                value.as_array(),
+            ) {
+                let prior = old.iter().find(|entry| entry["id"] == request.session_id);
+                let ended = next.iter().find(|entry| entry["id"] == request.session_id);
+                if let (Some(prior), Some(ended)) = (prior, ended) {
+                    if mission_completion::terminal_transition(prior, ended)
+                        && ids.len() == 1
+                        && ids.contains(&request.session_id)
+                    {
+                        let reviewed = mission_context::with_snapshot_locked(
+                            &app,
+                            &request.session_id,
+                            old,
+                            &ids,
+                            true,
+                            |_, projection, transcript| {
+                                mission_completion::commit_review(
+                                    ended,
+                                    &projection,
+                                    transcript,
+                                    request.transcript_revision,
+                                    Some(
+                                        &app.state::<crate::modules::workspace::WorkspaceRegistry>(
+                                        ),
+                                    ),
+                                    || commit(value.clone()),
+                                )
+                            },
+                        );
+                        // Outer error is snapshot acquisition failure, before
+                        // the callback; a failed commit is never retried here.
+                        match reviewed {
+                            Ok(committed) => return committed,
+                            Err(error)
+                                if error.starts_with("mission_completion_root_not_durable") =>
+                            {
+                                return Err(error)
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
             }
         }
-        Ok(())
+        commit(value)?;
+        Ok(None)
     })
     .await
+}
+
+fn validate_session_entries(entries: &[Value]) -> Result<()> {
+    let mut ids = BTreeSet::new();
+    for entry in entries {
+        let id = entry["id"].as_str().ok_or("memory_invalid_session")?;
+        valid_id(id)?;
+        if !ids.insert(id) {
+            return Err("memory_duplicate_session".into());
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1605,16 +1858,25 @@ pub async fn conversation_source_delete(
 ) -> Result<()> {
     let state = state.inner().clone();
     blocking(move || {
+        let _metadata = state.metadata.lock().map_err(|e| e.to_string())?;
         let lock = state.owner(&session_id)?;
         let _owner = lock.lock().map_err(|e| e.to_string())?;
+        let path = session_path(&app)?;
+        let sessions = state.sessions.get(&path, "sessions")?.unwrap_or(json!([]));
+        let sessions = sessions.as_array().ok_or("memory_invalid_sessions")?;
+        validate_session_entries(sessions)?;
+        if sessions
+            .iter()
+            .any(|entry| entry["id"].as_str() == Some(session_id.as_str()))
+        {
+            return Err("session_source_delete_requires_committed_removal".into());
+        }
         let _collection = CONTENT_COLLECTION.write().map_err(|e| e.to_string())?;
         let (root, _) = paths(&app)?;
         tombstone(&root, &session_id)?;
-        state.sessions.set(
-            &session_path(&app)?,
-            &format!("messages:{session_id}"),
-            None,
-        )?;
+        state
+            .sessions
+            .set(&path, &format!("messages:{session_id}"), None)?;
         let _ = app.emit("clack:conversation-memory", &session_id);
         Ok(())
     })

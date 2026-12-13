@@ -44,5 +44,5 @@ export async function captureSessionTools(sessionId: string, ctx: ToolContext) {
       : s,
   );
   useChatStore.setState({ sessions });
-  await saveSessionsList(sessions);
+  await saveSessionsList(sessions, state.sessions);
 }

@@ -11,7 +11,7 @@ const todos = [{ title: "Inspect environment", status: "in_progress" }, { title:
 ];
 const call = (id: string, toolName: string, input: unknown): ModelMessage => ({ role: "assistant", content: [{ type: "tool-call", toolCallId: id, toolName, input }] });
 const result = (id: string, toolName: string, value: JSONValue): ModelMessage => ({ role: "tool", content: [{ type: "tool-result", toolCallId: id, toolName, output: { type: "json", value } }] });
-const plan = (id: string, updated = false): ModelMessage[] => [call(id, "todo_write", { todos: updated ? todos.map((todo, index) => ({ ...todo, status: index === 0 ? "completed" : index === 1 ? "in_progress" : "pending" })) : todos }), result(id, "todo_write", { ok: true, count: todos.length })];
+const plan = (id: string, updated = false, bound = true): ModelMessage[] => [call(id, "todo_write", { todos: todos.map((todo, index) => ({ ...todo, ...(bound ? { id: `requirement-${index}` } : {}), ...(updated ? { status: index === 0 ? "completed" : index === 1 ? "in_progress" : "pending" } : {}) })) }), result(id, "todo_write", { ok: true, count: todos.length })];
 const units = [{ messageId: "original-spec", role: "user" as const, messages: [{ role: "user" as const, content: objective }], hasContentReferences: false }];
 const system: ModelMessage[] = [{ role: "system", content: "Preserve permissions, source provenance and uncertain effects. Never replay completed effects." }];
 function prepare(extra: ModelMessage[], tools: unknown = []) {
@@ -30,14 +30,14 @@ function fitCost(target: number, measure: (value: string) => number) {
 }
 
 describe("superseded full-plan working projection", () => {
-  it("reproduces the 32K protected overflow and retains all requirements/effects after retiring only a superseded plan", () => {
+  it.each(["identical", "changed-progress", "unbound"])("reproduces the 32K protected overflow; retires only a proven redundant plan (%s)", variant => {
     const tools = [{ type: "function", function: { name: "read_file", description: "Read authorized files", parameters: { type: "object" } } }];
     const frame: ModelMessage[] = [{ role: "system", content: fitCost(3617, text => measureRequest({ messages: [{ role: "system", content: text }] }).system) }];
     const schemaText = fitCost(7250, text => measureRequest({ tools: [{ ...tools[0], function: { ...tools[0].function, description: text } }] }).tools);
     tools[0].function.description = schemaText;
-    const history = [...plan("old-plan"),
+    const history = [...plan("old-plan", false, variant !== "unbound"),
       call("failed-command", "bash_run", { command: "bad PowerShell quoting" }), result("failed-command", "bash_run", { exit_code: 1, stderr: "Keep this debugging evidence." }),
-      ...plan("current-plan", true),
+      ...plan("current-plan", variant === "changed-progress", variant !== "unbound"),
       call("write", "bash_run", { command: "Write verified scaffold once." }), result("write", "bash_run", { exit_code: 0, stdout: "" }),
       call("uncertain", "custom_fixture", { effect: "unknown" }), result("uncertain", "custom_fixture", { effect: "unknown", error: "Do not replay." }),
     ];
@@ -49,17 +49,20 @@ describe("superseded full-plan working projection", () => {
     const before = JSON.stringify({ units, history });
     const raw = resolveContextBudget(limits, measureRequest({ messages: [...frame, ...units[0].messages, ...history], tools }));
     expect(raw).toMatchObject({ ceiling: 32768, reserve: 2048, margin: 2829, working: 17024, fits: false, cost: { system: 3617, tools: 7250, conversation: 17423 } });
-    const prepared = planCompaction({ units, limits, system: frame, tools, extra: history });
+    if (variant !== "identical") {
+      expect(() => planCompaction({ units, limits, system: frame, tools, extra: history })).toThrow(expect.objectContaining({ code: "compaction-protected-budget" }));
+    }
+    const prepared = planCompaction({ units, limits: variant === "identical" ? limits : { ...limits, deployed: 65536 }, system: frame, tools, extra: history });
     expect(prepared.budget.fits).toBe(true);
     const output = JSON.stringify(prepared.messages);
-    expect(output).not.toContain('"toolCallId":"old-plan"');
+    expect(output.includes('"toolCallId":"old-plan"')).toBe(variant !== "identical");
     for (const id of ["current-plan", "failed-command", "write", "uncertain"]) expect(output).toContain(`"toolCallId":"${id}"`);
     expect(output).toContain(objective);
     expect(output).toContain("Keep this debugging evidence.");
     expect(JSON.stringify({ units, history })).toBe(before);
   });
   it("removes only the old full-plan call/result, not narrative, mutations or failures", () => {
-    const extra = [...plan("old"), call("effect", "bash_run", { command: "Write once" }), result("effect", "bash_run", { exit_code: 1, stderr: "Unresolved" }), ...plan("new", true)];
+    const extra = [...plan("old"), call("effect", "bash_run", { command: "Write once" }), result("effect", "bash_run", { exit_code: 1, stderr: "Unresolved" }), ...plan("new")];
     (extra[0].content as unknown[]).unshift({ type: "text", text: "Keep this earlier unresolved architecture observation." });
     const before = JSON.stringify(extra);
     const prepared = prepare(extra).messages;
@@ -69,7 +72,7 @@ describe("superseded full-plan working projection", () => {
     expect(JSON.stringify(extra)).toBe(before);
   });
   it.each(["failed", "unresolved", "wrong-count", "provider", "duplicate", "parallel", "approval", "new-user"])("never retires an unproven replacement or protected relationship: %s", variant => {
-    let extra = [...plan("old"), ...plan("new", true)];
+    let extra = [...plan("old"), ...plan("new")];
     if (variant === "failed") extra[3] = result("new", "todo_write", { error: "Not saved" });
     if (variant === "unresolved") extra.pop();
     if (variant === "wrong-count") extra[3] = result("new", "todo_write", { ok: true, count: 0 });

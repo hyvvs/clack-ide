@@ -131,10 +131,9 @@ describe("campaign07-sized protected same-run context (offline synthetic, no his
     expect(failedBudget).toBeDefined();
     if (!failedBudget) throw new Error("Expected a measured protected budget");
     const projectedInput = failedBudget.cost.system + failedBudget.cost.tools + failedBudget.cost.conversation;
-    // Approximation of the saved 33,212 only; it includes production's
-    // acknowledged-plan projection, which legitimately retires the old plan.
-    expect(projectedInput + failedBudget.reserve + failedBudget.margin).toBeGreaterThanOrEqual(32900);
-    expect(projectedInput + failedBudget.reserve + failedBudget.margin).toBeLessThanOrEqual(33500);
+    // The synthetic plans record distinct progress states. Neither can be
+    // retired as redundant; the protected budget must charge all source.
+    expect(projectedInput + failedBudget.reserve + failedBudget.margin).toBe(total);
   });
 
   it("never mutates the same-run source; keeps latest plan, failed commands and current writes", () => {
@@ -152,16 +151,16 @@ describe("campaign07-sized protected same-run context (offline synthetic, no his
     expect(text).toContain("ETARGET @types/supertest"); // second failed bash
     expect(text).toContain("campaign07-step-22"); // most recent edit
     expect(text).toContain("campaign07-step-17"); // current generated source
-    expect(text.includes('"toolCallId":"campaign07-step-2"')).toBe(false); // only superseded acknowledged plan
+    expect(text).toContain('"toolCallId":"campaign07-step-2"'); // earlier progress evidence
     for (const step of [18, 19, 20, 21, 22]) expect(text).toContain(`campaign07-step-${step}`);
     const ids = (kind: "tool-call" | "tool-result") => result.messages.flatMap(message =>
       typeof message.content === "string" ? [] : message.content.flatMap(part =>
         part.type === kind && "toolCallId" in part ? [part.toolCallId] : []));
     const callIds = ids("tool-call");
     expect(ids("tool-result")).toEqual(callIds);
-    expect(callIds).toHaveLength(21); // 22 pairs minus only the superseded acknowledged plan
+    expect(callIds).toHaveLength(22);
     for (let step = 1; step <= 22; step++) {
-      expect(callIds.includes(`campaign07-step-${step}`)).toBe(step !== 2);
+      expect(callIds[step - 1]).toBe(`campaign07-step-${step}`);
     }
     expect(result.toolReceipts).toEqual([]); // no fabricated verified-write checkpoint
     expect(JSON.stringify(user)).toBe(frozenUser);
@@ -226,7 +225,7 @@ describe("campaign07-sized protected same-run context (offline synthetic, no his
     expect(prepared.messages[0]).toEqual(currentSystem[0]); // entire current trusted prompt, not a slice
     expect(prepared.messages).toContainEqual(user.messages[0]); // exact original user requirements
     expect(projected).toContain(mission);
-    for (const step of [14, 17, 18, 19, 20, 21, 22]) expect(projected).toContain(`campaign07-step-${step}`);
+    for (const step of [2, 14, 17, 18, 19, 20, 21, 22]) expect(projected).toContain(`campaign07-step-${step}`);
     expect(prepared.messages.some(message => message.role === "tool")).toBe(true);
     expect(prepared.messages.some(message => message.role === "system" &&
       typeof message.content === "string" && message.content.includes(coder.instructions))).toBe(true);

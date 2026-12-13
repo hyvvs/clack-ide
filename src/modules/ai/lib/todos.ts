@@ -1,4 +1,4 @@
-import { LazyStore } from "@tauri-apps/plugin-store";
+import { invoke } from "@tauri-apps/api/core";
 
 export type TodoStatus =
   | "pending"
@@ -15,6 +15,8 @@ export type NativeTodoCheck = {
   purpose: string;
   command: string;
   sessionId: string;
+  missionId?: string;
+  executionGeneration?: number;
   workspaceId: string;
   runStartedAt: number;
   userTurnCount: number;
@@ -48,6 +50,14 @@ export type Todo = {
   superseded?: boolean;
 };
 
+// Explicit links use the same identity and count bounds as the Todo ledger.
+// Absent links are historical/undeclared, not an empty verified obligation set.
+export function validRequirementIds(value: unknown): value is string[] {
+  return Array.isArray(value) && value.length > 0 && value.length <= 16 &&
+    Array.from(value).every(id => typeof id === "string" && id.trim().length > 0 && id.length <= 128) &&
+    new Set(value).size === value.length;
+}
+
 /** Preserve unrelated obligations; only explicit replacement identities can retire one. */
 export function reconcileTodos(
   previous: readonly Todo[],
@@ -69,8 +79,12 @@ export function reconcileTodos(
       throw new Error(
         "a changed obligation needs a new id and explicit supersedesIds; stable ids cannot silently change requirements",
       );
+    if (old && t.supersedesIds !== undefined &&
+      JSON.stringify(t.supersedesIds) !== JSON.stringify(old.supersedesIds ?? []))
+      throw new Error("a stable Todo cannot rewrite or remove its recorded supersession lineage");
     return {
       ...t,
+      ...(old?.supersedesIds?.length ? { supersedesIds: old.supersedesIds } : {}),
       ...(old?.title === t.title &&
       old.description === t.description &&
       old.nativeChecks
@@ -93,25 +107,58 @@ export type TodoTerminalState =
   | "interrupted"
   | "failed";
 
-const STORE_PATH = "terax-ai-todos.json";
-const todosKey = (sessionId: string) => `todos:${sessionId}`;
+const todosKey = (sessionId: string, missionId?: string) =>
+  missionId ? `mission-todos:${sessionId}:${missionId}` : `todos:${sessionId}`;
 
-const store = new LazyStore(STORE_PATH, { defaults: {}, autoSave: 200 });
+export type TodoWriteOwner = {
+  runStartedAt: number;
+  executionGeneration?: number;
+  agentId: string;
+  workspaceId: string | null;
+};
 
-export async function loadTodos(sessionId: string): Promise<Todo[]> {
-  return (await store.get<Todo[]>(todosKey(sessionId))) ?? [];
+// Authority belongs to the exact snapshot the caller reconciled, not the
+// most recent observational load of a session or mission.
+const predecessors = new WeakMap<Todo[], { key: string; revision: number; bytes: string }>();
+
+export async function loadTodos(sessionId: string, missionId?: string): Promise<Todo[]> {
+  const key = todosKey(sessionId, missionId);
+  const source = await invoke<{ revision: number; todos: unknown }>("conversation_session_get", { key });
+  if (!source || !Number.isSafeInteger(source.revision) || source.revision < 0 ||
+      !validStoredTodos(source.todos, sessionId, missionId))
+    throw new Error("todo-ledger-corrupt: persisted mission obligations require review");
+  predecessors.set(source.todos, { key, revision: source.revision, bytes: JSON.stringify(source.todos) });
+  return source.todos;
 }
 
 export async function saveTodos(
   sessionId: string,
   todos: Todo[],
+  missionId?: string,
+  previous?: Todo[],
+  owner?: TodoWriteOwner,
 ): Promise<void> {
-  await store.set(todosKey(sessionId), todos);
-  await store.save();
+  if (!validStoredTodos(todos, sessionId, missionId))
+    throw new Error("todo-ledger-invalid: refusing a corrupt mission snapshot");
+  const key = todosKey(sessionId, missionId);
+  const base = previous && predecessors.get(previous);
+  if (!base || base.key !== key || base.bytes !== JSON.stringify(previous))
+    throw new Error("todo-ledger-predecessor-missing: reload the actual accepted snapshot");
+  if (!owner || !Number.isSafeInteger(owner.runStartedAt) || owner.runStartedAt < 1 ||
+      (missionId !== undefined && (!Number.isSafeInteger(owner.executionGeneration) ||
+        (owner.executionGeneration ?? 0) < 1)))
+    throw new Error("todo-execution-owner-missing");
+  const value = structuredClone(todos);
+  const bytes = JSON.stringify(value);
+  await invoke("conversation_source_set", {
+    key, value, expected: { revision: base.revision, ...owner },
+  });
+  predecessors.set(todos, { key, revision: base.revision + 1, bytes });
 }
 
-export async function deleteTodos(sessionId: string): Promise<void> {
-  await store.delete(todosKey(sessionId));
+export async function deleteTodos(sessionId: string, missionId?: string): Promise<void> {
+  // The native source owner requires committed session removal and tombstone.
+  await invoke("conversation_source_set", { key: todosKey(sessionId, missionId), value: null });
 }
 
 export function newTodoId(): string {
@@ -146,6 +193,60 @@ export function validateTodos(todos: Todo[]): string | null {
   if (inProgress > 1)
     return `only one todo may be in_progress at a time (got ${inProgress})`;
   return null;
+}
+
+/** Durable source is untrusted until its shape and owning session's native
+ * verification receipts are checked. Corrupt records cannot be interpreted as
+ * an empty requirement ledger or silently replaced by the next model plan. */
+export function validStoredTodos(value: unknown, sessionId: string, missionId?: string): value is Todo[] {
+  const statuses: readonly string[] = [
+    "pending", "in_progress", "blocked", "completed", "cancelled", "interrupted", "failed",
+  ];
+  const checkStatuses: readonly string[] = [
+    "passed", "failed", "timed-out", "blocked", "not-started", "permission-denied", "cancelled",
+  ];
+  if (typeof sessionId !== "string" || !sessionId || !Array.isArray(value) || value.length > 16)
+    return false;
+  try {
+    if (value.some((todo: unknown) => {
+      if (!todo || typeof todo !== "object" || Array.isArray(todo)) return true;
+      const item = todo as Record<string, unknown>;
+      return typeof item.id !== "string" || typeof item.title !== "string" ||
+        !statuses.includes(item.status as string) ||
+        (item.description !== undefined && typeof item.description !== "string") ||
+        (item.superseded !== undefined && typeof item.superseded !== "boolean") ||
+        (item.supersedesIds !== undefined &&
+          (!Array.isArray(item.supersedesIds) || item.supersedesIds.length > 8 ||
+          new Set(item.supersedesIds).size !== item.supersedesIds.length ||
+          item.supersedesIds.some((id: unknown) =>
+            typeof id !== "string" || !id || id.length > 128 || id === item.id))) ||
+        (item.nativeChecks !== undefined &&
+          (!Array.isArray(item.nativeChecks) || item.nativeChecks.length > 4 ||
+          item.nativeChecks.some((check: unknown) => {
+            if (!check || typeof check !== "object" || Array.isArray(check)) return true;
+            const receipt = check as Record<string, unknown>;
+            return receipt.sessionId !== sessionId ||
+              receipt.missionId !== missionId ||
+              (missionId !== undefined && (typeof receipt.executionGeneration !== "number" ||
+                !Number.isSafeInteger(receipt.executionGeneration) || receipt.executionGeneration < 1)) ||
+              !checkStatuses.includes(receipt.status as string) ||
+              ["id", "purpose", "command", "workspaceId", "qualification"].some(key =>
+                typeof receipt[key] !== "string" || !(receipt[key] as string)) ||
+              ["runStartedAt", "userTurnCount", "startedAt", "finishedAt"].some(key =>
+                typeof receipt[key] !== "number" || !Number.isSafeInteger(receipt[key]) ||
+                (receipt[key] as number) < 0) ||
+              (receipt.finishedAt as number) < (receipt.startedAt as number) ||
+              (receipt.exitCode !== null &&
+                (typeof receipt.exitCode !== "number" || !Number.isSafeInteger(receipt.exitCode))) ||
+              ["beforeRevision", "afterRevision"].some(key =>
+                receipt[key] !== null && typeof receipt[key] !== "string") ||
+              (receipt.reason !== undefined && typeof receipt.reason !== "string");
+          })));
+    })) return false;
+    return validateTodos(value as Todo[]) === null;
+  } catch {
+    return false;
+  }
 }
 
 export function terminalizeTodos(

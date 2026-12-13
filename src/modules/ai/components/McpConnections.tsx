@@ -15,6 +15,7 @@ import { useAgentsStore } from "@/modules/ai/store/agentsStore";
 import type { SessionMeta } from "@/modules/ai/lib/sessions";
 import {
   mcpClient,
+  reconcileMcpRegistryView,
   type McpConfig,
   type McpConnection,
   type McpView,
@@ -22,10 +23,18 @@ import {
 } from "@/modules/ai/lib/mcpConnections";
 
 export function McpConnections({ session }: { session: SessionMeta }) {
-  const [view, setView] = useState<McpView>();
+  const workspaceId = session.profile?.workspaceId ?? null;
+  const [observed, setObserved] = useState<{
+    workspaceId: string;
+    view: McpView;
+  }>();
+  // Do not display a prior workspace's controls even for a single render if
+  // this conversation is rebound while a native observation is in flight.
+  const view = observed?.workspaceId === workspaceId ? observed.view : undefined;
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [editor, setEditor] = useState<{
+    workspaceId: string;
     config: McpConfig;
     id?: string;
     revision: number;
@@ -36,16 +45,33 @@ export function McpConnections({ session }: { session: SessionMeta }) {
     void mcpClient(session.id)
       .load()
       .then((value) => {
-        if (requested === generation.current) setView(value);
+        if (requested !== generation.current) return;
+        const checked = reconcileMcpRegistryView(undefined, value, workspaceId);
+        if (checked.kind === "invalid" || !workspaceId) {
+          setObserved(undefined);
+          setError("MCP registry returned an invalid or mismatched workspace view.");
+          return;
+        }
+        setObserved((previous) => {
+          const current = previous?.workspaceId === workspaceId ? previous.view : undefined;
+          const next = reconcileMcpRegistryView(current, checked.view, workspaceId);
+          return next.kind === "stale" ? previous : { workspaceId, view: checked.view };
+        });
+        setError((message) => message === "MCP connection registry unavailable." ||
+          message === "MCP registry returned an invalid or mismatched workspace view."
+          ? "" : message);
       })
       .catch(() => {
         if (requested === generation.current) {
-          setView(undefined);
+          setObserved(undefined);
           setError("MCP connection registry unavailable.");
         }
       });
-  }, [session.id]);
+  }, [session.id, workspaceId]);
   useEffect(() => {
+    // A draft created under an earlier conversation workspace is never reused
+    // if this same conversation is rebound while its manager remains mounted.
+    setEditor(undefined);
     refresh();
     const pending = listen("clack:custom-tools-changed", refresh);
     return () => {
@@ -79,8 +105,9 @@ export function McpConnections({ session }: { session: SessionMeta }) {
           variant="outline"
           disabled={!view || busy}
           onClick={() => {
-            if (!view) return;
+            if (!view || !workspaceId) return;
             setEditor({
+              workspaceId,
               revision: view.revision,
               config: {
                 name: "",
@@ -114,13 +141,15 @@ export function McpConnections({ session }: { session: SessionMeta }) {
             key={connection.id}
             connection={connection}
             busy={busy}
-            onEdit={() =>
+            onEdit={() => {
+              if (!workspaceId) return;
               setEditor({
+                workspaceId,
                 id: connection.id,
                 revision: view.revision,
                 config: structuredClone(connection.current.config),
-              })
-            }
+              });
+            }}
             onChange={(action) => change({ action, id: connection.id })}
             onConnect={() =>
               run(() =>
@@ -142,7 +171,7 @@ export function McpConnections({ session }: { session: SessionMeta }) {
           />
         ))}
       </ul>
-      {editor && (
+      {editor && editor.workspaceId === workspaceId && (
         <McpConnectionEditor
           session={session}
           initial={editor.config}

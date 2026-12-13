@@ -23,6 +23,8 @@ import { captureAgentRequestCheckpoint, eligibleAgentRequestFailure, sameAgentRe
 import { normalizeAiError } from "@/modules/ai/lib/errors";
 import { InferenceTransportError } from "@/modules/ai/lib/inferenceErrors";
 import { createRunBudget, recordRunBatch } from "@/modules/ai/lib/runBudget";
+import { loadMissionContext } from "@/modules/ai/lib/missionContext";
+import { transcriptExecution } from "@/modules/ai/lib/sessions";
 import type { SessionMeta, SessionRun } from "@/modules/ai/lib/sessions";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -211,6 +213,199 @@ afterEach(() => {
 });
 
 describe("Automatic Agent long-horizon native runtime integration (offline)", () => {
+  it.each(["stable", "renewal-change", "charge-change", "permission-revoked", "replaced", "cancelled", "commit-interrupted"] as const)(
+    "reconstructs a revised mission across long-horizon preparation: %s", async scenario => {
+      const { history } = completedHistory();
+      const criterion = { id: "deliverable-exact", condition: { kind: "artifact-exists", path: "README.md" } };
+      const requirement = { id: "verify", title: "VERIFY_REQUIRED_DELIVERABLE",
+        description: "Build the app and preserve all earlier completed files", criteria: [criterion] };
+      history[0] = textMessage("objective", "user", JSON.stringify({ clackAcceptance: 2,
+        workspaceId: "local:/long-horizon", requirements: [requirement] }));
+      const decision = { clackDecision: 1, id: "verify-decision", content: "THIRD_ACCEPTED_ORIGINAL: independently verify every deliverable.",
+        requirementIds: ["verify"], taskIds: ["prerequisite"], verificationCriterionIds: [criterion.id] };
+      const final = textMessage("third", "user", JSON.stringify(decision));
+      const continued = textMessage("fourth", "user", "Continue under the confirmed contract; reconcile the remaining effects.");
+      history.splice(3, 0, final, continued);
+      const accepted = [history[0], history[2], final, continued];
+      const owner = { sessionId: "long-horizon", workspaceId: "local:/long-horizon" };
+      const missionId = "11111111-1111-4111-8111-111111111111";
+      const session: SessionMeta = {
+        id: owner.sessionId, title: "Long-lived mission", createdAt: NOW, updatedAt: NOW,
+        mission: { id: missionId, revision: 4, generation: 5, runStarts: [NOW - 4, NOW - 3, NOW - 2, NOW],
+          instructionIds: accepted.map(message => message.id), recoveryStarts: [NOW - 4] },
+        missionHistory: [],
+        run: { state: "running", startedAt: NOW, missionId, missionRevision: 4, executionGeneration: 5,
+          modelId: "captured-model" },
+      };
+      const initialExecution = { missionId, missionRevision: 1, executionGeneration: 1, startedAt: NOW - 4 };
+      const priorExecution = { missionId, missionRevision: 2, executionGeneration: 3, startedAt: NOW - 3 };
+      const decisionExecution = { missionId, missionRevision: 3, executionGeneration: 4, startedAt: NOW - 2 };
+      const criterionDigest = "b".repeat(64);
+      const durable = {
+        sessionId: session.id, mission: structuredClone(session.mission), execution: transcriptExecution(session.run),
+        transcriptRevision: 18, instructions: accepted.map((original, index) => ({ revision: index + 1, original })),
+        requirements: { revision: 9, todos: [{ id: "verify", title: requirement.title, description: requirement.description, status: "pending" }],
+          admissions: { verify: { execution: initialExecution, instructionId: accepted[0].id } },
+          criteria: [{ ...requirement, supersedesIds: [], criteria: [{ ...criterion, requiredTaskIds: [], taskAssociationStatus: "resolved" }],
+            workspaceId: owner.workspaceId, sourceDigest: criterionDigest, instructionId: accepted[0].id, execution: initialExecution,
+            authority: "admitted-user-role", acceptance: "not-attested", state: "active", materialization: "todo-recorded" }] },
+        decisions: [{ id: decision.id, content: decision.content, requirementIds: decision.requirementIds, taskIds: decision.taskIds,
+          verificationCriterionIds: decision.verificationCriterionIds,
+          supersedes: [], contradicts: [], execution: decisionExecution, instructionId: final.id,
+          sourceDigest: "a".repeat(64), authority: "admitted-user-role", acceptance: "native-user-confirmed",
+          confirmation: { kind: "native-decision-contract-confirmation-v2", sessionId: session.id, decisionId: decision.id,
+            instructionId: final.id, sourceDigest: "a".repeat(64), confirmationExecution: decisionExecution, confirmedAt: NOW - 1,
+            contractSources: [{ instructionId: accepted[0].id, sourceDigest: criterionDigest }] },
+          state: "active", associationStatus: "resolved" }],
+        peerRevision: 6, tasks: [
+          { id: "prerequisite", status: "completed", resultSource: "revalidated-original",
+            sourceSessionId: owner.sessionId, sourceExecution: priorExecution, requirementIds: ["verify"],
+            resultTextStatus: "available", resultText: "AUTHORIZED_PEER_ORIGINAL" },
+          { id: "dependent", status: "waiting", dependsOn: ["prerequisite"], resultSource: "not-completed" },
+        ],
+        unattributedTaskIds: [],
+        toolEffects: [{ id: "UNCERTAIN_EXTERNAL_RECEIPT", state: "interrupted", effect: "unknown" }],
+        unattributedToolEffects: [],
+      };
+      let permitted = true;
+      let current = true;
+      const controller = new AbortController();
+      vi.mocked(invoke).mockImplementation(async (command, args) => {
+        expect(command).toBe("conversation_session_get");
+        expect(args).toEqual({ key: "mission-context:long-horizon" });
+        return structuredClone(durable);
+      });
+      const f = compactionFixture(history, owner);
+      f.call.mockImplementation(async options => {
+        const request = JSON.parse(options.messages[1].content as string) as {
+          sources: { sourceIndex: number; passages: string[] }[];
+        };
+        return { text: JSON.stringify({ claims: request.sources.map(source => ({
+          sourceIndex: source.sourceIndex, section: "decisions", text: "Retain the original effect",
+          quote: source.passages[0].slice(0, 30), status: "unresolved", contradicts: [],
+        })) }), usage: { inputTokens: 100, outputTokens: 50, cachedInputTokens: 0 } };
+      });
+      const before = JSON.stringify(history);
+      const context = (captured: SessionMeta, originals: UIMessage[]) => ({
+        owner, originals, ready: f.ready, remainingCalls: () => 10, chargeCall: f.chargeCall,
+        protectedInstructionIds: (captured.mission?.instructionIds ?? []).filter((id): id is string => id !== null),
+        loadMissionContext: () => loadMissionContext(captured, originals, () => permitted),
+      });
+      const limits = async () => ({ deployed: TIER, workingTarget: 9000, maxOutput: 4096, outputReserve: 4096 });
+      const changeRequirement = () => {
+        durable.requirements.revision++;
+        durable.requirements.todos[0].status = "blocked";
+      };
+      f.chargeCall.mockImplementation(async () => {
+        if (scenario === "charge-change") changeRequirement();
+        if (scenario === "permission-revoked") permitted = false;
+        if (scenario === "replaced") current = false;
+        if (scenario === "cancelled") controller.abort(new DOMException("Cancelled", "AbortError"));
+      });
+      if (scenario === "commit-interrupted")
+        f.memory.commit.mockRejectedValueOnce(new Error("memory_stale_preparation"));
+      const c = await f.start({
+        context: context(session, structuredClone(history)),
+        scope: { sessionId: session.id, runId: "generation-5", isCurrent: () => current },
+        signal: controller.signal, limits,
+        beforeModelAttempt: async () => { if (scenario === "renewal-change") changeRequirement(); },
+        extractionRoute: async () => ({ model: {} as LanguageModel,
+          limits: async () => ({ deployed: TIER, maxOutput: 1024, outputReserve: 1024 }) }),
+      });
+      if (scenario !== "stable") {
+        const pending = c.prepare();
+        if (scenario === "renewal-change" || scenario === "charge-change" || scenario === "permission-revoked")
+          await expect(pending).rejects.toMatchObject({ code: "compaction-stale" });
+        else if (scenario === "cancelled")
+          await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+        else
+          await expect(pending).rejects.toThrow();
+        if (scenario !== "commit-interrupted") {
+          expect(f.call).not.toHaveBeenCalled();
+          expect(f.memory.commit).not.toHaveBeenCalled();
+        } else {
+          expect(f.call).toHaveBeenCalled();
+          expect(f.memory.commit).toHaveBeenCalledTimes(1);
+        }
+        expect(f.view().revision).toBeNull();
+        expect(JSON.stringify(history)).toBe(before);
+        return;
+      }
+      const prepared = await c.prepare();
+      expect(f.memory.commit).toHaveBeenCalled();
+      const userText = JSON.stringify(prepared.filter(message => message.role === "user"));
+      for (const original of accepted)
+        expect(userText).toContain(JSON.stringify((original.parts[0] as { text: string }).text).slice(1, -1));
+      const packet = JSON.stringify(prepared.filter(message => message.role === "system"));
+      for (const marker of ["VERIFY_REQUIRED_DELIVERABLE", "AUTHORIZED_PEER_ORIGINAL", "dependent", "prerequisite", "UNCERTAIN_EXTERNAL_RECEIPT", "verify-decision", "deliverable-exact", "native-user-confirmed"])
+        expect(packet).toContain(marker);
+      await c.validateEvidence();
+      // Reconstruct from the serialized acknowledged source, not the old
+      // compactor. Explicit recovery retains the captured model and adds
+      // exactly one generation for the same accepted logical run.
+      current = false;
+      const replacement = structuredClone(session);
+      if (!replacement.mission || !replacement.run?.executionGeneration)
+        throw new Error("Missing captured mission identity");
+      replacement.mission.generation++;
+      replacement.mission.recoveryStarts = [...(replacement.mission.recoveryStarts ?? []), NOW];
+      replacement.run.executionGeneration++;
+      replacement.run.recoveryAttempts = 1;
+      durable.mission = structuredClone(replacement.mission);
+      durable.execution = transcriptExecution(replacement.run);
+      permitted = false;
+      await expect(c.validateEvidence()).rejects.toThrow();
+      const reopened = JSON.parse(before) as UIMessage[];
+      const next = await f.start({
+        context: context(replacement, reopened), limits,
+        model: { modelId: "captured-model" } as LanguageModel,
+        scope: { sessionId: session.id, runId: "generation-6", isCurrent: () => true },
+      });
+      const restored = await next.prepare();
+      const restoredText = JSON.stringify(restored);
+      for (const marker of ["VERIFY_REQUIRED_DELIVERABLE", "dependent", "UNCERTAIN_EXTERNAL_RECEIPT", "THIRD_ACCEPTED_ORIGINAL", "verify-decision", "deliverable-exact", "native-user-confirmed"])
+        expect(restoredText).toContain(marker);
+      expect(restoredText).not.toContain("AUTHORIZED_PEER_ORIGINAL");
+      expect(restoredText).toContain("permission-denied");
+      await next.validateEvidence();
+      // A model change is a new accepted follow-up, not a way to bypass the
+      // existing explicit-recovery identity rules. Start a fresh compactor
+      // with only the reopened originals and authoritative mission packet.
+      const followup = textMessage("fifth", "user", "FIFTH_ACCEPTED_ORIGINAL: use the replacement model for remaining work.");
+      const switched = structuredClone(replacement);
+      if (!switched.mission || !switched.run)
+        throw new Error("Missing recovered mission");
+      switched.mission.revision++;
+      switched.mission.generation++;
+      switched.mission.runStarts.push(NOW + 1);
+      switched.mission.instructionIds = [...(switched.mission.instructionIds ?? []), followup.id];
+      switched.run = { ...switched.run, modelId: "replacement-model", startedAt: NOW + 1,
+        missionRevision: 5, executionGeneration: 7, recoveryAttempts: 0 };
+      durable.mission = structuredClone(switched.mission);
+      durable.execution = transcriptExecution(switched.run);
+      durable.instructions.push({ revision: 5, original: followup });
+      durable.transcriptRevision++;
+      const switchedOriginals = [...reopened, followup];
+      const fresh = compactionFixture(switchedOriginals, owner);
+      const switchedCompactor = await fresh.start({
+        context: { ...context(switched, switchedOriginals), ready: fresh.ready, chargeCall: fresh.chargeCall },
+        limits, call: f.call, model: { modelId: "replacement-model" } as LanguageModel,
+        scope: { sessionId: session.id, runId: "generation-7", isCurrent: () => true },
+      });
+      const switchedMessages = await switchedCompactor.prepare();
+      const switchedText = JSON.stringify(switchedMessages.filter(message => message.role === "user"));
+      for (const original of [...accepted, followup])
+        expect(switchedText).toContain(JSON.stringify((original.parts[0] as { text: string }).text).slice(1, -1));
+      expect(JSON.stringify(switchedMessages)).toContain("verify-decision");
+      expect(JSON.stringify(switchedMessages)).toContain("deliverable-exact");
+      expect(JSON.stringify(switchedMessages)).toContain("native-user-confirmed");
+      expect(JSON.stringify(switchedMessages)).toContain("UNCERTAIN_EXTERNAL_RECEIPT");
+      expect(JSON.stringify(switchedMessages)).not.toContain("AUTHORIZED_PEER_ORIGINAL");
+      await switchedCompactor.validateEvidence();
+      expect(JSON.stringify(history)).toBe(before);
+    },
+  );
+
   it("admits exact 32K proof, checkpoints many effects, renews, retries bounded extraction, resumes coding and follows up", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(NOW);

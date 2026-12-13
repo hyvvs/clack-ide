@@ -30,8 +30,8 @@ import {
   loadMessages,
   type SessionMeta,
   saveMessages,
-  saveSessionsList,
 } from "@/modules/ai/lib/sessions";
+import { saveSessionFixture as saveSessionsList } from "@/test/sessionFixture";
 import { loadTodos } from "@/modules/ai/lib/todos";
 import { useAgentsStore } from "@/modules/ai/store/agentsStore";
 import {
@@ -730,7 +730,7 @@ export async function runRealLocalProduct(config: Configuration) {
         messages: await loadMessages(session.id),
         todos:
           phase === "restart"
-            ? await loadTodos(session.id)
+            ? await loadTodos(session.id, session.mission?.id)
             : getTodos(session.id),
         memory: await loadConversationMemory({
           sessionId: session.id,

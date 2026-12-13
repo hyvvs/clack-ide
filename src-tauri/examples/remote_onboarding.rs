@@ -65,6 +65,9 @@ async fn run(app: tauri::AppHandle, root: std::path::PathBuf) -> Result<(), Stri
         app.state::<conversation_memory::MemoryState>(),
         "sessions".into(),
         json!([saved]),
+        Some(json!([])),
+        None,
+        None,
     )
     .await?;
     conversation_memory::conversation_source_set(
@@ -72,6 +75,9 @@ async fn run(app: tauri::AppHandle, root: std::path::PathBuf) -> Result<(), Stri
         app.state::<conversation_memory::MemoryState>(),
         "messages:remote-lifecycle-saved-chat".into(),
         history.clone(),
+        Some(json!({"revision":0})),
+        None,
+        None,
     )
     .await?;
     let settings = app.store("terax-settings.json").unwrap();

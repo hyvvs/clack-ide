@@ -66,6 +66,7 @@ fn wasi_module_ownership_history_retention_and_collection_use_existing_store() {
         workspace: "local:/work".into(),
         agent: "builtin:coder".into(),
         run: Some(1),
+        mission: None,
     };
     let mut definition = super::super::tests::definition();
     let first = put_content_in(root.path(), &wat::parse_str("(module)").unwrap())

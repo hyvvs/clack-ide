@@ -1,7 +1,7 @@
 import type { UIMessage } from "ai";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
-import { targetContextFixture } from "@/modules/ai/store/targetContext.fixture";
+import { installMissionContextFixture, targetContextFixture } from "@/modules/ai/store/targetContext.fixture";
 import { usePreferencesStore } from "@/modules/settings/preferences";
 import { EMPTY_PROVIDER_KEYS } from "@/modules/ai/lib/keyring";
 import {
@@ -65,6 +65,7 @@ vi.mock("@/modules/ai/lib/todos", async (original) => ({
   ...(await original<typeof import("@/modules/ai/lib/todos")>()),
   loadTodos: vi.fn().mockResolvedValue([]),
   saveTodos: vi.fn(),
+  deleteTodos: vi.fn().mockResolvedValue(undefined),
 }));
 
 const preferences = usePreferencesStore.getState();
@@ -240,6 +241,13 @@ it("restores the conversation agent binding after serialization and restart reco
   await sendMessageToSession("chat-a", { text: "Hello" });
   const recovered = recoverInterruptedSessions(JSON.parse(JSON.stringify(useChatStore.getState().sessions)));
   expect(recovered.sessions[0].profile?.agentId).toBe(pooper.id);
+  const persisted = structuredClone(chats.get("chat-a")?.messages ?? []);
+  const previousInvoke = vi.mocked(invoke).getMockImplementation();
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === "conversation_session_get" && (args as { key?: string }).key === "transcript:chat-a")
+      return { revision: 1, messages: persisted } as never;
+    return previousInvoke?.(command, args) as never;
+  });
   capturedAgentPersonas.clear();
   chats.clear();
   seedMessages.clear();
@@ -312,6 +320,7 @@ function probe(modelId: string): ProbeSnapshot {
 }
 
 beforeEach(() => {
+  installMissionContextFixture();
   capturedAgentPersonas.clear();
   capturedProviderModelEvidence.clear();
   requests.length = 0;

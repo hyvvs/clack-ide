@@ -317,7 +317,7 @@ fn sensitive(value: &Value) -> bool {
     }
 }
 
-fn possible_secret(text: &str) -> bool {
+pub(super) fn possible_secret(text: &str) -> bool {
     text.contains("-----BEGIN")
         || text.contains("AKIA")
         || text.match_indices("sk-").any(|(index, _)| {

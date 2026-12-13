@@ -1,7 +1,7 @@
 import type { UIMessage } from "ai";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
-import { targetContextFixture } from "@/modules/ai/store/targetContext.fixture";
+import { installMissionContextFixture, targetContextFixture } from "@/modules/ai/store/targetContext.fixture";
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
 vi.mock("@/modules/settings/store", async (importOriginal) => ({
@@ -20,6 +20,7 @@ vi.mock("@/modules/ai/lib/todos", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/modules/ai/lib/todos")>()),
   loadTodos: vi.fn().mockResolvedValue([]),
   saveTodos: vi.fn(),
+  deleteTodos: vi.fn().mockResolvedValue(undefined),
 }));
 
 vi.mock("@/modules/ai/tools/tools", () => ({ buildTools: () => ({}) }));
@@ -31,6 +32,7 @@ import {
   savedProviderModelSelectionId,
 } from "@/modules/ai/lib/savedProviderModels";
 import type { SessionMeta, SessionRunState } from "@/modules/ai/lib/sessions";
+import { saveMessages, saveSessionsList } from "@/modules/ai/lib/sessions";
 import { getOrCreateChat, sendMessageToSession } from "./chatRuntime";
 import {
   cancelRun,
@@ -150,6 +152,7 @@ function session(id: string, modelId: string): SessionMeta {
 }
 
 beforeEach(() => {
+  installMissionContextFixture();
   vi.mocked(invoke).mockImplementation(targetContextFixture);
   chats.clear();
   seedMessages.clear();
@@ -209,6 +212,148 @@ afterEach(() => {
 });
 
 describe("model switching in an existing chat", () => {
+  it("requests native fulfillment review at the actual terminal run boundary", async () => {
+    const chat = getOrCreateChat("chat-a");
+    await sendMessageToSession("chat-a", { text: "Build and verify the app" });
+    expect(chat.error).toBeUndefined();
+    const previous = useChatStore.getState().sessions[0].run;
+    expect(previous?.state).toBe("running");
+    useChatStore.getState().finishRun("chat-a", "completed");
+    const ended = useChatStore.getState().sessions[0].run;
+    expect(ended?.state).toBe("completed");
+    const calls = vi.mocked(saveSessionsList).mock.calls;
+    const request = calls[calls.length - 1]?.[3];
+    expect(request?.sessionId).toBe("chat-a");
+    expect(await request?.ready).toBe(true);
+    const writes = vi.mocked(saveMessages).mock.calls;
+    expect(writes[writes.length - 1]?.[1]).toEqual(chat.messages);
+    expect(useChatStore.getState().runtimeBySession["chat-a"].completionReview).toBeNull();
+    if (!ended || !request) throw new Error("Missing terminal review request");
+    const receipt = {
+      sessionId: "chat-a", execution: {
+        missionId: ended.missionId, missionRevision: ended.missionRevision,
+        executionGeneration: ended.executionGeneration, startedAt: ended.startedAt,
+      }, endedAt: ended.endedAt, transcriptRevision: 1, requirementRevision: 0,
+      peerRevision: 0, sourceDigest: "a".repeat(64), outcome: "uncertain-external-outcome",
+      obligations: [{ kind: "native-effect", id: "receipt", state: "uncertain-external-outcome", reason: "external effect" }],
+      verification: null,
+    };
+    request.onReview(receipt);
+    expect(useChatStore.getState().runtimeBySession["chat-a"].completionReview).toEqual(receipt);
+    await sendMessageToSession("chat-a", { text: "A new objective" });
+    request.onReview({ ...receipt, sourceDigest: "b".repeat(64) });
+    expect(useChatStore.getState().runtimeBySession["chat-a"].completionReview?.sourceDigest).not.toBe("b".repeat(64));
+  });
+
+  it.each(["restore", "stale", "concurrent", "cancelled"] as const)("handles %s of a lost accepted original before persisting and dispatching a follow-up", async (policy) => {
+    const chat = getOrCreateChat("chat-a");
+    await sendMessageToSession("chat-a", { text: "ORIGINAL_RESTORATION_MARKER" });
+    expect(chat.error).toBeUndefined();
+    useChatStore.getState().finishRun("chat-a", "completed");
+    const previous = structuredClone(chat.messages);
+    const original = previous[0];
+    const mission = useChatStore.getState().sessions[0].mission;
+    if (!mission) throw new Error("Missing test admission");
+    await saveMessages("chat-a", previous);
+    const save = vi.mocked(saveMessages).getMockImplementation();
+    if (!save) throw new Error("Missing test persistence");
+    vi.mocked(saveMessages).mockImplementation(async (id, messages, execution) => {
+      if (!messages.some(message => message.id === original.id))
+        throw new Error("mission_instruction_missing");
+      await save(id, messages, execution);
+    });
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      const source = await targetContextFixture(command, args);
+      if (command === "conversation_session_get" && (args as { key?: string }).key?.startsWith("mission-restoration:") && source && typeof source === "object") {
+        if (policy === "stale") return { ...source, revision: 1 };
+        if (policy === "concurrent") chat.messages = [...chat.messages, { id: "concurrent-tail", role: "assistant", parts: [] }];
+        if (policy === "cancelled") {
+          useChatStore.getState().finishRun("chat-a", "cancelled");
+          await chat.stop();
+        }
+      }
+      return source;
+    });
+    chat.messages = chat.messages.filter(message => message.id !== original.id);
+    await sendMessageToSession("chat-a", { text: "Follow-up after context loss" }, {
+      missionIntent: { kind: "follow-up", id: mission.id, revision: mission.revision },
+    });
+    if (policy !== "restore") {
+      expect(requests).toHaveLength(1);
+      expect(chat.messages.some(message => message.id === original.id)).toBe(false);
+      if (policy === "concurrent") expect(chat.messages.some(message => message.id === "concurrent-tail")).toBe(true);
+      if (policy === "cancelled") expect(useChatStore.getState().sessions[0].run?.state).toBe("cancelled");
+      return;
+    }
+    expect(chat.error).toBeUndefined();
+    expect(requests).toHaveLength(2);
+    expect(requests[1].messages).toEqual(expect.arrayContaining([
+      expect.objectContaining({ role: "user", content: expect.stringContaining("ORIGINAL_RESTORATION_MARKER") }),
+    ]));
+    expect(chat.messages[0]).toEqual(original);
+  });
+  it("requires acknowledged mission context before an actual provider request", async () => {
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "conversation_session_get" && (args as { key?: string }).key?.startsWith("mission-context:")) return null;
+      return targetContextFixture(command, args);
+    });
+    const chat = getOrCreateChat("chat-a");
+    await sendMessageToSession("chat-a", { text: "Retain this instruction" });
+    expect(chat.error?.message).toContain("Native mission context is missing");
+    expect(requests).toHaveLength(0);
+  });
+  it("carries native pending approvals and uncertain receipts into a real SDK provider request", async () => {
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      const source = await targetContextFixture(command, args);
+      if (command === "conversation_session_get" && (args as { key?: string }).key?.startsWith("mission-context:") && source && typeof source === "object") {
+        return { ...source, toolEffects: [
+          { id: "native-pending-approval", state: "awaiting-approval", effect: "none", attribution: "mission" },
+          { id: "native-interrupted-http", state: "interrupted", effect: "unknown", attribution: "mission" },
+        ], unattributedToolEffects: [
+          { id: "native-older-mission", state: "interrupted", effect: "unknown", attribution: "other-mission" },
+        ] };
+      }
+      return source;
+    });
+    const chat = getOrCreateChat("chat-a");
+    await sendMessageToSession("chat-a", { text: "Reconcile the unfinished work" });
+    expect(chat.error).toBeUndefined();
+    expect(requests).toHaveLength(1);
+    const wire = JSON.stringify(requests[0]);
+    expect(wire).toContain("native-pending-approval");
+    expect(wire).toContain("native-interrupted-http");
+    expect(wire).toContain("native-older-mission");
+    expect(wire).toContain("Never replay a possible or unknown effect");
+  });
+  it.each(["allow", "deny", "revoke"] as const)("enforces %s of hydrated peer evidence on the provider wire", async (policy) => {
+    const setPermission = (allowed: boolean) => usePreferencesStore.setState({
+      agentPermissionProfiles: { "builtin:coder": { mode: allowed ? "full-access" : "chat-only", categories: {} } },
+    });
+    setPermission(policy !== "deny");
+    let reads = 0;
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      const source = await targetContextFixture(command, args);
+      if (command === "conversation_session_get" && (args as { key?: string }).key?.startsWith("mission-context:") && source && typeof source === "object") {
+        if (++reads === 2 && policy === "revoke") setPermission(false);
+        return { ...source, tasks: [{ id: "retained-peer", status: "completed", resultSource: "revalidated-original", resultTextStatus: "available", resultText: "PRIVATE_PEER_EVIDENCE_WIRE_MARKER", resultWitness: { responseDigest: "a".repeat(64) } }] };
+      }
+      return source;
+    });
+    const chat = getOrCreateChat("chat-a");
+    await sendMessageToSession("chat-a", { text: "Reconcile the retained evidence" });
+    if (policy === "revoke") {
+      expect(reads).toBeGreaterThanOrEqual(2);
+      expect(chat.error?.message).toContain("accepted mission state changed");
+      expect(requests).toHaveLength(0);
+    } else {
+      expect(chat.error).toBeUndefined();
+      expect(requests).toHaveLength(1);
+      const wire = JSON.stringify(requests[0]);
+      expect(wire).toContain("retained-peer");
+      expect(wire.includes("PRIVATE_PEER_EVIDENCE_WIRE_MARKER")).toBe(policy === "allow");
+      if (policy === "deny") expect(wire).toContain("permission-denied");
+    }
+  });
   it("switches real provider requests while retaining text, tool history and instructions", async () => {
     const openrouterFetch = vi.mocked(fetch).getMockImplementation();
     if (!openrouterFetch) throw new Error("Missing OpenRouter test transport");
@@ -269,6 +414,7 @@ describe("model switching in an existing chat", () => {
 
     await sendMessageToSession("chat-a", { text: "First message" });
     expect(chat.error).toBeUndefined();
+    expect(JSON.stringify(outgoing[0].body)).toContain("Clack deterministic mission context");
     useChatStore.getState().finishRun("chat-a", "completed");
     const toAnthropic = await prepareModelSwitch("chat-a", "claude-sonnet-4-6");
     expect(toAnthropic.assessment.status).toBe("compatible");

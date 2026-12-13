@@ -65,7 +65,7 @@ describe("revision-pinned write provider projection", () => {
     expect((await projectCheckpointWrites(f.blocks, f.snapshot, owner, ["latest"])).blocks).toEqual(f.blocks);
   });
   it("refuses modified, failed and provider-tagged tool representations", async () => {
-    for (const change of ["failed", "signature", "duplicate"]) {
+    for (const change of ["failed", "signature", "duplicate", "executed-result"]) {
       const f = await fixture();
       const old = f.blocks.flat().find(m => Array.isArray(m.content) && m.content.some(p => p.type === "tool-call" && p.toolCallId === "old"));
       if (!old || !Array.isArray(old.content)) throw new Error("fixture call missing");
@@ -73,11 +73,47 @@ describe("revision-pinned write provider projection", () => {
       if (part?.type !== "tool-call") throw new Error("fixture call missing");
       if (change === "signature") part.providerOptions = { vendor: { signature: "protected" } };
       if (change === "duplicate") (old.content as unknown[]).push(part);
+      if (change === "executed-result") {
+        const result = f.blocks.flat().find(m => m.role === "tool" && m.content.some(p => p.type === "tool-result" && p.toolCallId === "old"));
+        const receipt = result?.role === "tool" ? result.content.find(p => p.type === "tool-result" && p.toolCallId === "old") : undefined;
+        if (receipt?.type !== "tool-result") throw new Error("fixture result missing");
+        (receipt as typeof receipt & { providerExecuted?: boolean }).providerExecuted = true;
+      }
       if (change === "failed") {
         const result = f.blocks.flat().find(m => m.role === "tool" && m.content.some(p => p.type === "tool-result" && p.toolCallId === "old"));
         if (result?.role === "tool") result.content[0] = { type: "tool-result", toolCallId: "old", toolName: "write_file", output: { type: "error-text", value: "denied" } };
       }
       expect((await projectCheckpointWrites(f.blocks, f.snapshot, owner)).receipts.map(r => r.toolCallId)).not.toContain("old");
+    }
+  });
+  it("never projects older source writes without a completed, ordered, untagged latest write", async () => {
+    for (const change of ["reordered-result", "foreign-result-role", "foreign-call-role", "provider-call", "provider-result", "executed-call", "executed-result"]) {
+      const f = await fixture();
+      const flat = f.blocks.flat();
+      const callIndex = flat.findIndex(m => m.role === "assistant" && Array.isArray(m.content) &&
+        m.content.some(p => p.type === "tool-call" && p.toolCallId === "latest"));
+      const resultIndex = flat.findIndex(m => m.role === "tool" && Array.isArray(m.content) &&
+        m.content.some(p => p.type === "tool-result" && p.toolCallId === "latest"));
+      if (callIndex < 0 || resultIndex < 0) throw new Error("latest write fixture not found");
+      const callMessage = flat[callIndex], resultMessage = flat[resultIndex];
+      if (!Array.isArray(callMessage.content) || !Array.isArray(resultMessage.content)) throw new Error("latest write content missing");
+      const call = callMessage.content.find(p => p.type === "tool-call" && p.toolCallId === "latest");
+      const result = resultMessage.content.find(p => p.type === "tool-result" && p.toolCallId === "latest");
+      if (call?.type !== "tool-call" || result?.type !== "tool-result") throw new Error("latest write pair missing");
+      if (change === "reordered-result") {
+        flat.splice(resultIndex, 1);
+        flat.splice(callIndex, 0, resultMessage);
+      }
+      if (change === "foreign-result-role") (resultMessage as { role: string }).role = "assistant";
+      if (change === "foreign-call-role") (callMessage as { role: string }).role = "tool";
+      if (change === "provider-call") call.providerOptions = { provider: { signature: "invisible" } };
+      if (change === "provider-result") result.providerOptions = { provider: { signature: "invisible" } };
+      if (change === "executed-call") (call as typeof call & { providerExecuted?: boolean }).providerExecuted = true;
+      if (change === "executed-result") (result as typeof result & { providerExecuted?: boolean }).providerExecuted = true;
+      const blocks = change === "reordered-result" ? [flat] : f.blocks;
+      const projected = await projectCheckpointWrites(blocks, f.snapshot, owner);
+      expect(projected.receipts, change).toHaveLength(0);
+      expect(projected.blocks, change).toEqual(blocks);
     }
   });
   it("keeps reasoning, current partial and textual pseudo-tools byte-exact", async () => {
