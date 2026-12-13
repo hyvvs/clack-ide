@@ -396,6 +396,26 @@ pub(super) fn assess_with_registry(
         );
     }
     let tasks = array(projection, "tasks")?;
+    if let Some(decisions) = projection.get("decisions") {
+        for decision in decisions
+            .as_array()
+            .ok_or("mission_completion_invalid_decisions")?
+        {
+            let (state, reason) = match decision["state"].as_str() {
+                Some("superseded") => continue,
+                Some("conflicted") => (State::Blocked, "unresolved-decision-contradiction"),
+                Some("active") if decision["associationStatus"] != "resolved" => {
+                    (State::Blocked, "decision-association-unresolved")
+                }
+                Some("active") => (
+                    State::Unverified,
+                    "decision-declaration-not-independent-proof",
+                ),
+                _ => return Err("mission_completion_invalid_decision_state".into()),
+            };
+            push("decision", &decision["id"], state, reason);
+        }
+    }
     let reconciled = reconciled_tasks(tasks)?;
     let mut unresolved_requirements = BTreeSet::new();
     for task in tasks {

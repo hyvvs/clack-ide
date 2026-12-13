@@ -446,6 +446,29 @@ pub(super) fn reconstruction_instructions(meta: &Value, messages: &Value) -> Res
         .collect())
 }
 
+/// Original admission generation, not a later recovery or replacement.
+pub(super) fn admission_execution_at(meta: &Value, revision: u64) -> Result<Value> {
+    let (mission, history) = lineage(meta)?.ok_or("mission_context_identity_missing")?;
+    let index = revision
+        .checked_sub(1)
+        .ok_or("mission_decision_revision_invalid")? as usize;
+    let started = *mission
+        .run_starts
+        .get(index)
+        .ok_or("mission_decision_revision_invalid")?;
+    let generation = history.last().map_or(0, |previous| previous.generation)
+        + revision
+        + mission
+            .recovery_starts
+            .iter()
+            .filter(|start| **start < started)
+            .count() as u64;
+    Ok(
+        serde_json::json!({"missionId":mission.id,"missionRevision":revision,
+        "executionGeneration":generation,"startedAt":started}),
+    )
+}
+
 /// Accepted instructions cannot be removed, duplicated, reordered or edited
 /// by a later full transcript replacement, including a stale renderer write.
 pub(super) fn guard_transcript(meta: &Value, old: &Value, next: &Value) -> Result<()> {

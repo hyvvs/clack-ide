@@ -507,6 +507,10 @@ impl SessionFile {
             // Validate every bound original (including historical objectives)
             // before acknowledging another instruction.
             mission::guard_transcript(meta, messages, messages)?;
+            // Validate explicit decisions inside the original admission CAS;
+            // recovery and later observations cannot publish a separate claim.
+            let instructions = mission::reconstruction_instructions(meta, messages)?;
+            super::mission_decisions::reconstruct(meta, &instructions)?;
             candidate.insert(
                 format!("transcript-revision:{}", source.session_id),
                 revision.into(),
@@ -622,6 +626,172 @@ mod tests {
             "missionRevision":1,"executionGeneration":generation,"startedAt":10
         }}))
         .unwrap()
+    }
+
+    #[test]
+    fn decision_admission_rejects_forward_or_foreign_supersession_before_persistence() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sessions.json");
+        let store = SessionFile::default();
+        let base = json!([{"id":"a"}]);
+        store
+            .compare_sessions(&path, &json!([]), base.clone())
+            .unwrap();
+        let source = instruction(
+            "new",
+            r#"{"clackDecision":1,"id":"choice","content":"Choose A","supersedes":["foreign"]}"#,
+        );
+        assert!(store
+            .admit_session(&path, &base, bound_mission(10, "new"), &source)
+            .is_err());
+        assert_eq!(
+            SessionFile::default().get(&path, "sessions").unwrap(),
+            Some(base)
+        );
+    }
+
+    #[test]
+    fn decision_originals_share_the_admission_failure_and_generation_boundary() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sessions.json");
+        let store = SessionFile::default();
+        let base = json!([{"id":"a"}]);
+        store
+            .compare_sessions(&path, &json!([]), base.clone())
+            .unwrap();
+        let first = instruction(
+            "one",
+            r#"{"clackDecision":1,"id":"first","content":"Use A"}"#,
+        );
+        let admitted = bound_mission(10, "one");
+        store
+            .admit_session(&path, &base, admitted.clone(), &first)
+            .unwrap();
+        let mut interrupted = admitted.clone();
+        interrupted[0]["run"]["state"] = json!("interrupted");
+        mission::guard_updates(
+            admitted.as_array().unwrap(),
+            interrupted.as_array().unwrap(),
+        )
+        .unwrap();
+        store
+            .compare_sessions(&path, &admitted, interrupted.clone())
+            .unwrap();
+        let mut recovered = interrupted.clone();
+        recovered[0]["run"]["state"] = json!("running");
+        recovered[0]["run"]["executionGeneration"] = json!(2);
+        recovered[0]["run"]["recoveryAttempts"] = json!(1);
+        recovered[0]["mission"]["generation"] = json!(2);
+        recovered[0]["mission"]["recoveryStarts"] = json!([10]);
+        mission::guard_updates(
+            interrupted.as_array().unwrap(),
+            recovered.as_array().unwrap(),
+        )
+        .unwrap();
+        store
+            .compare_sessions(&path, &interrupted, recovered.clone())
+            .unwrap();
+        let mut changed = first.message.clone();
+        changed["parts"][0]["text"] = json!("Changed decision");
+        assert!(store
+            .compare_transcript(
+                &path,
+                "a",
+                &transcript_expected(1, 1),
+                json!([first.message])
+            )
+            .is_err());
+        assert!(store
+            .compare_transcript(&path, "a", &transcript_expected(1, 2), json!([changed]))
+            .is_err());
+        let mut ended = recovered.clone();
+        ended[0]["run"]["state"] = json!("completed");
+        store
+            .compare_sessions(&path, &recovered, ended.clone())
+            .unwrap();
+        let mut next = ended.clone();
+        next[0]["mission"]["revision"] = json!(2);
+        next[0]["mission"]["generation"] = json!(3);
+        next[0]["mission"]["runStarts"] = json!([10, 20]);
+        next[0]["mission"]["instructionIds"] = json!(["one", "two"]);
+        next[0]["run"] = json!({"state":"running","startedAt":20,"missionId":next[0]["mission"]["id"],
+            "missionRevision":2,"executionGeneration":3,"modelId":"replacement"});
+        mission::guard_updates(ended.as_array().unwrap(), next.as_array().unwrap()).unwrap();
+        let mut second = instruction(
+            "two",
+            r#"{"clackDecision":1,"id":"second","content":"Use B","contradicts":["first"]}"#,
+        );
+        second.expected_transcript_revision = 1;
+        assert!(store
+            .compare_sessions_and_instruction_with(
+                &path,
+                &ended,
+                next.clone(),
+                Some(&second),
+                |_, _| Err("simulated disk full".into())
+            )
+            .is_err());
+        let reopen = |expected: &Value| {
+            let fresh = SessionFile::default();
+            assert_eq!(
+                fresh.get(&path, "sessions").unwrap().as_ref(),
+                Some(expected)
+            );
+            let transcript = fresh
+                .verified_transcripts(&path, &std::collections::BTreeSet::from(["a"]))
+                .unwrap()
+                .remove("a")
+                .unwrap();
+            let instructions =
+                mission::reconstruction_instructions(&expected[0], &transcript["messages"])
+                    .unwrap();
+            super::super::mission_decisions::reconstruct(&expected[0], &instructions).unwrap()
+        };
+        assert_eq!(reopen(&ended).len(), 1);
+        assert!(store
+            .compare_sessions_and_instruction_with(
+                &path,
+                &ended,
+                next.clone(),
+                Some(&second),
+                |path, bytes| {
+                    atomic_write(path, bytes)?;
+                    Err("simulated post-replace failure".into())
+                }
+            )
+            .is_err());
+        let decisions = reopen(&next);
+        assert_eq!(decisions.len(), 2);
+        assert_eq!(decisions[0]["execution"]["executionGeneration"], 1);
+        assert_eq!(decisions[1]["execution"]["executionGeneration"], 3);
+        assert!(decisions
+            .iter()
+            .all(|decision| decision["state"] == "conflicted"));
+        assert!(store
+            .admit_session(&path, &ended, next.clone(), &second)
+            .is_err());
+        // A new mission cannot supersede a decision in the retained old one.
+        let mut settled = next.clone();
+        settled[0]["run"]["state"] = json!("completed");
+        store
+            .compare_sessions(&path, &next, settled.clone())
+            .unwrap();
+        let mut foreign = settled.clone();
+        foreign[0]["missionHistory"] = json!([settled[0]["mission"]]);
+        foreign[0]["mission"] = json!({"id":"22222222-2222-4222-8222-222222222222",
+            "revision":1,"generation":4,"runStarts":[30],"instructionIds":["three"]});
+        foreign[0]["run"] = json!({"state":"running","startedAt":30,"missionId":foreign[0]["mission"]["id"],
+            "missionRevision":1,"executionGeneration":4});
+        mission::guard_updates(settled.as_array().unwrap(), foreign.as_array().unwrap()).unwrap();
+        let mut third = instruction(
+            "three",
+            r#"{"clackDecision":1,"id":"third","content":"Use C","supersedes":["first"]}"#,
+        );
+        third.expected_transcript_revision = 2;
+        assert!(store
+            .admit_session(&path, &settled, foreign, &third)
+            .is_err());
+        assert_eq!(reopen(&settled), decisions);
     }
 
     #[test]

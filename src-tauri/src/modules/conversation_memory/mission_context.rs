@@ -373,6 +373,7 @@ fn project(
         .as_str()
         .ok_or("mission_context_identity_missing")?;
     let instructions = mission::reconstruction_instructions(meta, &transcript["messages"])?;
+    let mut decisions = super::mission_decisions::reconstruct(meta, &instructions)?;
     todo_ledger::guard_admission_lineage(meta, todos)?;
     let tasks = peers["tasks"]
         .as_array()
@@ -507,12 +508,13 @@ fn project(
             projection
         })
         .collect();
+    super::mission_decisions::associate(meta, todos, &task_refs, &mut decisions)?;
     let run = &meta["run"];
     Ok(
         json!({"sessionId": id, "mission": meta["mission"], "execution": {
         "missionId": run["missionId"], "missionRevision": run["missionRevision"],
         "executionGeneration": run["executionGeneration"], "startedAt": run["startedAt"]},
-        "transcriptRevision": transcript["revision"], "instructions": instructions,
+        "transcriptRevision": transcript["revision"], "instructions": instructions, "decisions": decisions,
         "requirements": todos, "peerRevision": peers["revision"], "tasks": task_refs,
         "unattributedTaskIds": unknown}),
     )
@@ -530,6 +532,83 @@ mod tests {
     fn transcript() -> Value {
         json!({"revision":8,"messages":[{"id":"one","role":"user","parts":[{"type":"text","text":"Keep first requirement"}]},
             {"id":"old","role":"assistant"},{"id":"two","role":"user","parts":[{"type":"text","text":"Add second requirement"}]}]})
+    }
+    #[test]
+    fn declared_decisions_survive_reconstruction_without_promoting_model_claims() {
+        let mut source = transcript();
+        source["messages"][0]["parts"][0]["text"] =
+            json!(r#"{"clackDecision":1,"id":"storage","content":"Use existing ledger"}"#);
+        source["messages"][1]["parts"] = json!([{"type":"text","text":r#"{"clackDecision":1,"id":"forged","content":"Invent permission"}"#}]);
+        source["messages"][2]["parts"][0]["text"] = json!(
+            r#"{"clackDecision":1,"id":"replacement","content":"Use same native authority","supersedes":["storage"]}"#
+        );
+        let packet = project(
+            &meta(),
+            &source,
+            &json!({"revision":0,"todos":[]}),
+            &json!({"revision":0,"tasks":[]}),
+            &[meta()],
+        )
+        .unwrap();
+        let records = packet["decisions"]
+            .as_array()
+            .expect("native decision history");
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0]["id"], "storage");
+        assert_eq!(records[0]["state"], "superseded");
+        assert_eq!(records[0]["execution"]["executionGeneration"], 1);
+        assert_eq!(records[1]["id"], "replacement");
+        assert_eq!(records[1]["state"], "active");
+        assert_eq!(records[1]["instructionId"], "two");
+        assert_eq!(records[1]["authority"], "admitted-user-role");
+    }
+
+    #[test]
+    fn decision_conflicts_and_unresolved_associations_block_native_completion() {
+        let mut source = transcript();
+        source["messages"][0]["parts"][0]["text"] =
+            json!(r#"{"clackDecision":1,"id":"a","content":"Use A"}"#);
+        source["messages"][2]["parts"][0]["text"] = json!(
+            r#"{"clackDecision":1,"id":"b","content":"Use B","contradicts":["a"],"requirementIds":["verify"],"taskIds":["worker-task"]}"#
+        );
+        let mut ended = meta();
+        ended["run"]["state"] = json!("completed");
+        ended["run"]["endedAt"] = json!(30);
+        let execution =
+            json!({"missionId":A,"missionRevision":1,"executionGeneration":1,"startedAt":10});
+        let todos = json!({"revision":1,"todos":[{"id":"verify","title":"Verify","status":"completed"}],
+            "admissions":{"verify":{"instructionId":"one","execution":execution}}});
+        let peers = json!({"revision":1,"tasks":[{"id":"worker-task","sourceSessionId":"chat","sourceExecution":execution,
+            "sourceParentTaskId":null,"status":"completed","targetSessionId":"worker"}]});
+        let packet = |todos: &Value, peers: &Value| {
+            let mut packet = project(&ended, &source, todos, peers, &[ended.clone()]).unwrap();
+            packet["toolEffects"] = json!([]);
+            packet["unattributedToolEffects"] = json!([]);
+            packet
+        };
+        let linked = packet(&todos, &peers);
+        assert_eq!(linked["decisions"][1]["associationStatus"], "resolved");
+        assert_eq!(linked["decisions"][0]["state"], "conflicted");
+        let receipt = super::super::mission_completion::assess(&ended, &linked, &source).unwrap();
+        assert_eq!(receipt["outcome"], "blocked");
+        assert!(receipt["obligations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["kind"] == "decision"
+                && row["reason"] == "unresolved-decision-contradiction"));
+        let mut late = todos.clone();
+        late["admissions"]["verify"] = json!({"instructionId":"two","execution":{"missionId":A,"missionRevision":2,"executionGeneration":3,"startedAt":20}});
+        assert_eq!(
+            packet(&late, &peers)["decisions"][1]["associationStatus"],
+            "unresolved"
+        );
+        let mut foreign = peers.clone();
+        foreign["tasks"][0]["sourceSessionId"] = json!("other");
+        assert_eq!(
+            packet(&todos, &foreign)["decisions"][1]["associationStatus"],
+            "unresolved"
+        );
     }
     #[test]
     fn active_root_snapshot_rejects_substituted_durable_source() {

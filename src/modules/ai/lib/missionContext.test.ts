@@ -22,6 +22,51 @@ const snapshot = () => ({
 });
 
 describe("deterministic mission context", () => {
+  it("rejects a native snapshot that omits an explicitly declared decision", () => {
+    const source = snapshot();
+    const decision: UIMessage = { id: "one", role: "user", parts: [{ type: "text", text: JSON.stringify({ clackDecision: 1, id: "storage", content: "Use existing ledger" }) }] };
+    source.instructions[0].original = decision;
+    expect(() => compileMissionContext(source, session, [decision, originals[1]])).toThrow(/decision/i);
+  });
+  it("preserves explicit conflict history and rejects forged consent or retroactive decision links", () => {
+    const first = { clackDecision: 1, id: "storage", content: "Use existing ledger" };
+    const second = { clackDecision: 1, id: "alternative", content: "Use alternative", contradicts: ["storage"],
+      requirementIds: ["retained"], taskIds: ["child"] };
+    const messages = [first, second].map((body, index): UIMessage => ({
+      id: originals[index].id, role: "user", parts: [{ type: "text", text: JSON.stringify(body) }],
+    }));
+    const initial = { missionId: id, missionRevision: 1, executionGeneration: 1, startedAt: 10 };
+    const later = { missionId: id, missionRevision: 2, executionGeneration: 3, startedAt: 20 };
+    const common = { authority: "admitted-user-role", acceptance: "not-attested", sourceDigest: "a".repeat(64),
+      state: "conflicted", associationStatus: "resolved", supersedes: [] };
+    const records = [
+      { ...common, id: first.id, content: first.content, instructionId: "one", execution: initial,
+        requirementIds: [], taskIds: [], contradicts: [] },
+      { ...common, id: second.id, content: second.content, instructionId: "two", execution: later,
+        requirementIds: second.requirementIds, taskIds: second.taskIds, contradicts: second.contradicts },
+    ];
+    const source = snapshot();
+    const linked = { ...source, instructions: messages.map((original, index) => ({ original, revision: index + 1 })),
+      requirements: { ...source.requirements, admissions: { retained: { execution: initial, instructionId: "one" } } },
+      tasks: [{ ...source.tasks[0], sourceSessionId: session.id, sourceExecution: initial }], decisions: records };
+    const packet = compileMissionContext(linked, session, messages);
+    expect(packet).toContain('"id":"storage"');
+    expect(packet).toContain('"state":"conflicted"');
+    expect(packet).not.toContain(first.content);
+    expect(packet).toContain('"acceptance":"not-attested"');
+    expect(compileMissionContext(JSON.parse(JSON.stringify(linked)), session, messages)).toBe(packet);
+    for (const invalid of [
+      { ...records[1], acceptance: "user-approved" },
+      { ...records[1], content: "Modified content" },
+      { ...records[1], state: "active" },
+      { ...records[1], execution: { ...later, missionId: "foreign" } },
+      { ...records[1], sourceDigest: "invalid" },
+    ]) expect(() => compileMissionContext({ ...linked, decisions: [records[0], invalid] }, session, messages)).toThrow(/decision/i);
+    const late = { ...linked, tasks: [{ ...linked.tasks[0], sourceExecution: later }] };
+    expect(() => compileMissionContext(late, session, messages)).toThrow(/decision/i);
+    const unresolved = { ...late, decisions: [records[0], { ...records[1], associationStatus: "unresolved" }] };
+    expect(compileMissionContext(unresolved, session, messages)).toContain('"associationStatus":"unresolved"');
+  });
   it("restores only missing protected originals into an exact durable prefix, with a retained SDK tail", () => {
     const middle: UIMessage = { id: "middle", role: "assistant", parts: [{ type: "text", text: "Earlier result" }] };
     const tail: UIMessage = { id: "tail", role: "assistant", parts: [] };

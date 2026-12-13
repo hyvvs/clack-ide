@@ -216,7 +216,9 @@ describe("Automatic Agent long-horizon native runtime integration (offline)", ()
   it.each(["stable", "renewal-change", "charge-change", "permission-revoked", "replaced", "cancelled", "commit-interrupted"] as const)(
     "reconstructs a revised mission across long-horizon preparation: %s", async scenario => {
       const { history } = completedHistory();
-      const final = textMessage("third", "user", "THIRD_ACCEPTED_ORIGINAL: independently verify every deliverable.");
+      const decision = { clackDecision: 1, id: "verify-decision", content: "THIRD_ACCEPTED_ORIGINAL: independently verify every deliverable.",
+        requirementIds: ["verify"], taskIds: ["prerequisite"] };
+      const final = textMessage("third", "user", JSON.stringify(decision));
       history.splice(3, 0, final);
       const accepted = [history[0], history[2], final];
       const owner = { sessionId: "long-horizon", workspaceId: "local:/long-horizon" };
@@ -229,12 +231,20 @@ describe("Automatic Agent long-horizon native runtime integration (offline)", ()
         run: { state: "running", startedAt: NOW, missionId, missionRevision: 3, executionGeneration: 4,
           modelId: "captured-model" },
       };
+      const initialExecution = { missionId, missionRevision: 1, executionGeneration: 1, startedAt: NOW - 3 };
+      const priorExecution = { missionId, missionRevision: 2, executionGeneration: 3, startedAt: NOW - 2 };
       const durable = {
         sessionId: session.id, mission: structuredClone(session.mission), execution: transcriptExecution(session.run),
         transcriptRevision: 18, instructions: accepted.map((original, index) => ({ revision: index + 1, original })),
-        requirements: { revision: 9, todos: [{ id: "verify", title: "VERIFY_REQUIRED_DELIVERABLE", status: "pending" }] },
+        requirements: { revision: 9, todos: [{ id: "verify", title: "VERIFY_REQUIRED_DELIVERABLE", status: "pending" }],
+          admissions: { verify: { execution: initialExecution, instructionId: accepted[0].id } } },
+        decisions: [{ id: decision.id, content: decision.content, requirementIds: decision.requirementIds, taskIds: decision.taskIds,
+          supersedes: [], contradicts: [], execution: transcriptExecution(session.run), instructionId: final.id,
+          sourceDigest: "a".repeat(64), authority: "admitted-user-role", acceptance: "not-attested",
+          state: "active", associationStatus: "resolved" }],
         peerRevision: 6, tasks: [
           { id: "prerequisite", status: "completed", resultSource: "revalidated-original",
+            sourceSessionId: owner.sessionId, sourceExecution: priorExecution, requirementIds: ["verify"],
             resultTextStatus: "available", resultText: "AUTHORIZED_PEER_ORIGINAL" },
           { id: "dependent", status: "waiting", dependsOn: ["prerequisite"], resultSource: "not-completed" },
         ],
@@ -310,9 +320,9 @@ describe("Automatic Agent long-horizon native runtime integration (offline)", ()
       expect(f.memory.commit).toHaveBeenCalled();
       const userText = JSON.stringify(prepared.filter(message => message.role === "user"));
       for (const original of accepted)
-        expect(userText).toContain((original.parts[0] as { text: string }).text);
+        expect(userText).toContain(JSON.stringify((original.parts[0] as { text: string }).text).slice(1, -1));
       const packet = JSON.stringify(prepared.filter(message => message.role === "system"));
-      for (const marker of ["VERIFY_REQUIRED_DELIVERABLE", "AUTHORIZED_PEER_ORIGINAL", "dependent", "prerequisite", "UNCERTAIN_EXTERNAL_RECEIPT"])
+      for (const marker of ["VERIFY_REQUIRED_DELIVERABLE", "AUTHORIZED_PEER_ORIGINAL", "dependent", "prerequisite", "UNCERTAIN_EXTERNAL_RECEIPT", "verify-decision"])
         expect(packet).toContain(marker);
       await c.validateEvidence();
       // Reconstruct from the serialized acknowledged source, not the old
@@ -338,7 +348,7 @@ describe("Automatic Agent long-horizon native runtime integration (offline)", ()
       });
       const restored = await next.prepare();
       const restoredText = JSON.stringify(restored);
-      for (const marker of ["VERIFY_REQUIRED_DELIVERABLE", "dependent", "UNCERTAIN_EXTERNAL_RECEIPT", "THIRD_ACCEPTED_ORIGINAL"])
+      for (const marker of ["VERIFY_REQUIRED_DELIVERABLE", "dependent", "UNCERTAIN_EXTERNAL_RECEIPT", "THIRD_ACCEPTED_ORIGINAL", "verify-decision"])
         expect(restoredText).toContain(marker);
       expect(restoredText).not.toContain("AUTHORIZED_PEER_ORIGINAL");
       expect(restoredText).toContain("permission-denied");
@@ -370,7 +380,8 @@ describe("Automatic Agent long-horizon native runtime integration (offline)", ()
       const switchedMessages = await switchedCompactor.prepare();
       const switchedText = JSON.stringify(switchedMessages.filter(message => message.role === "user"));
       for (const original of [...accepted, followup])
-        expect(switchedText).toContain((original.parts[0] as { text: string }).text);
+        expect(switchedText).toContain(JSON.stringify((original.parts[0] as { text: string }).text).slice(1, -1));
+      expect(JSON.stringify(switchedMessages)).toContain("verify-decision");
       expect(JSON.stringify(switchedMessages)).toContain("UNCERTAIN_EXTERNAL_RECEIPT");
       expect(JSON.stringify(switchedMessages)).not.toContain("AUTHORIZED_PEER_ORIGINAL");
       await switchedCompactor.validateEvidence();
